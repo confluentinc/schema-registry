@@ -2200,11 +2200,12 @@ public final class TypeAlter {
 
   // A definition of a document referred to is no type of that document as it is read by
   // itself, nor of this type as the registry gives it: it is what the schema read with its
-  // references has under the definition's name. Known so where it is not known otherwise.
+  // references has under the definition's name. Known so where it is not known otherwise,
+  // and as a type referred to: what it says of a null is the document's, and is written.
   private static KnownTypes withDefinitions(KnownTypes known, Map<String, Schema> read) {
     read.forEach((name, type) -> {
       if (known.get(name) == null) {
-        known.put(name, type);
+        known.putReferred(name, type, known);
       }
     });
     return known;

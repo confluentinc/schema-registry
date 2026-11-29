@@ -915,6 +915,28 @@ class TypeAlterMoreEdgeCasesTest {
         + "to version 2, and at that version branch a of the UNION of attribute u is of a "
         + "type that takes a null of its own", "tg", new AddAttribute("w", "g"));
     assertThat(version("tg")).isEqualTo(1);
+    // As is a branch that is a definition of the document, which takes a null as the
+    // document's version says it does; one that takes none moves with the document.
+    String document = "{\"type\":\"object\",\"title\":\"gd\",\"properties\":{\"k\":{\"type\":"
+        + "\"integer\"}},\"additionalProperties\":false,\"$defs\":{\"N\":{\"type\":%s,"
+        + "\"properties\":{\"p\":{\"type\":\"integer\"}},\"additionalProperties\":false}}}";
+    json("gd", String.format(document, "\"object\""));
+    for (String draft : List.of(later("td1"), head("td1"))) {
+      String subject = draft.contains("$schema") ? "td1" : "td2";
+      json(subject, draft + "\"u\":{\"oneOf\":[{\"type\":\"null\"},{\"$ref\":\"gd#/$defs/N\"},"
+          + "{\"type\":\"boolean\"}]}" + CLOSED, "gd");
+    }
+    json("gd", String.format(document, "\"object\"").replace("\"k\"", "\"k2\""));
+    registry.alter("td1", new AddAttribute("w", "gd"));
+    assertThat(registry.latest("td1").getReferences())
+        .containsExactly(new SchemaReference("gd", "gd", 2));
+    json("gd", String.format(document, "[\"object\",\"null\"]"));
+    for (String subject : List.of("td1", "td2")) {
+      assertThatThrownBy(() -> registry.alter(subject, new AddAttribute("w2", "gd")))
+          .as(subject).isInstanceOf(TypeRefusedException.class)
+          .hasMessageContaining("its reference would move, type gd from version ")
+          .hasMessageContaining("is of a type that takes a null of its own");
+    }
   }
 
   // A definition of a document an attribute is of moves with the document's version: one
