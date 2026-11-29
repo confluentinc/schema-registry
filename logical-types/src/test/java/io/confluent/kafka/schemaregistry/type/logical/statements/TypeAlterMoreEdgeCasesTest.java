@@ -406,6 +406,54 @@ class TypeAlterMoreEdgeCasesTest {
     assertThat(fields("m10")).isEqualTo("a=6 b=7 id=1 z=3");
   }
 
+  // An attribute's name that is no Protobuf identifier is refused with what Protobuf says
+  // of it, where a type is altered and where one is created.
+  @Test
+  void aNameThatIsNoProtobufIdentifierIsRefusedWithWhatIsWrongWithIt() {
+    create("pi", SchemaType.PROTOBUF, "(id INT NOT NULL, a INT)");
+    for (AlterAction action : List.of(new AddAttribute("a-b", "INT"),
+        new RenameAttribute("a", "1a"))) {
+      assertThatThrownBy(() -> registry.alter("pi", action))
+          .isInstanceOf(TypeRefusedException.class)
+          .hasMessageContaining("no PROTOBUF schema can be made of it: Failed to translate "
+              + "the provided schema to a Protobuf descriptor: ")
+          .hasMessageContaining("is not a valid identifier");
+    }
+    assertThat(version("pi")).isEqualTo(1);
+    // The registry answers a script with the same words, of which the mock keeps none.
+    assertThatThrownBy(() -> Formats.toNative(SchemaType.PROTOBUF,
+        TypeScripts.parse("STRUCT pj (id INT NOT NULL, `$x` INT); TYPE pj;"), "pj"))
+        .hasStackTraceContaining("\"$x\" is not a valid identifier");
+  }
+
+  // A column dropped by a statement is given no other attribute in it, in whatever case
+  // the statement says its name: a statement names columns in any case.
+  @Test
+  void aDroppedColumnsNameIsGivenToNoOtherInAnyCase() {
+    TypeAlter.Options columns = new TypeAlter.Options().columns(true);
+    for (SchemaType format : List.of(SchemaType.PROTOBUF, SchemaType.AVRO, SchemaType.JSON)) {
+      String subject = "dc" + format;
+      create(subject, format, "(id INT NOT NULL, a INT, b INT)");
+      List<List<AlterAction>> statements = new ArrayList<>(List.of(
+          List.<AlterAction>of(new DropAttribute("b", false), new AddAttribute("B", "INT")),
+          List.<AlterAction>of(new DropAttribute("B", false), new AddAttribute("b", "INT"))));
+      // A JSON attribute is renamed by no statement.
+      if (format != SchemaType.JSON) {
+        statements.add(List.of(new DropAttribute("b", false), new RenameAttribute("a", "B")));
+      }
+      for (List<AlterAction> actions : statements) {
+        assertThatThrownBy(() -> registry.alter(subject, columns,
+            actions.toArray(new AlterAction[0]))).as(subject + " " + actions)
+            .isInstanceOf(TypeRefusedException.class)
+            .hasMessageContaining("is dropped by this statement");
+      }
+      assertThat(version(subject)).isEqualTo(1);
+      // An attribute of a type is another of another case, as it is everywhere else.
+      registry.alter(subject, new DropAttribute("b", false), new AddAttribute("B", "INT"));
+      assertThat(version(subject)).isEqualTo(2);
+    }
+  }
+
   // A message's fields with their numbers, and those of the messages of its file that
   // they are of.
   private static String shape(Descriptor message) {

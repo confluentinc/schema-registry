@@ -1795,7 +1795,8 @@ public final class TypeAlter {
   // Read as one change, a name dropped and given again would make the new attribute the old one,
   // so its data would carry over (Avro, JSON) or the version could not read it (Avro aliases).
   private void refuseDroppedName(String name) {
-    if (dropped.contains(name)) {
+    // In whatever case, where a statement names columns so.
+    if (dropped.contains(name) || columns && dropped.stream().anyMatch(name::equalsIgnoreCase)) {
       throw new TypeRefusedException("Attribute " + Formats.segment(name)
           + " is dropped by this statement, so its "
           + "name cannot be given to another attribute in it; use two statements");

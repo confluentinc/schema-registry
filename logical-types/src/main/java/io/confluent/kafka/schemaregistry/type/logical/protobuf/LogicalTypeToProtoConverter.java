@@ -807,8 +807,10 @@ public class LogicalTypeToProtoConverter {
               .toArray(FileDescriptor[]::new))
           .getFile();
     } catch (DescriptorValidationException e) {
+      // With what Protobuf says is wrong, as a name that is no identifier of its.
       throw new ValidationException(
-          "Failed to translate the provided schema to a Protobuf descriptor", e);
+          "Failed to translate the provided schema to a Protobuf descriptor: "
+              + e.getMessage(), e);
     }
   }
 
