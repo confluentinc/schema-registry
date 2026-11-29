@@ -431,6 +431,18 @@ public class JsonToLogicalTypeConverter {
         && !placeOf(definition, "#", ctx).startsWith("#");
   }
 
+  // Whether a place is a definition of its document's root, under either word.
+  private static boolean isRootDefinition(String place) {
+    int hash = place.indexOf('#');
+    String part = hash < 0 ? "" : place.substring(hash);
+    for (String word : new String[] {"#/$defs/", "#/definitions/"}) {
+      if (part.startsWith(word) && part.indexOf('/', word.length()) < 0) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   // The key of a definition a place is, or null for a place that is none.
   private static String keyAt(String place) {
     int at = place.indexOf("#/$defs/");
@@ -677,10 +689,16 @@ public class JsonToLogicalTypeConverter {
         // original URI stashed in externalImports — the writer materializes
         // those as a local #/$defs/Ref<N> passthrough at emit time.
         String typeName = extractCanonicalDefsKey(refValue);
-        boolean synthetic = (typeName == null);
         // Where the name is first read from, and where each $ref of the schema itself
         // that is read by it is to.
         String place = placeOf(refSchema, refValue, ctx);
+        // A definition within a part of another document is no definition of that
+        // document's: it has no name there, and is told by its place as any part is.
+        if (typeName != null && !place.startsWith("#") && !isRootDefinition(place)
+            && !(refSchema.getReferredSchema() instanceof ReferenceSchema)) {
+          typeName = null;
+        }
+        boolean synthetic = (typeName == null);
         if (synthetic) {
           // In a document referred to a $ref is said from that document: by its place
           // it is the same from the schema, and no other document's of the same words.

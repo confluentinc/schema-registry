@@ -1164,6 +1164,25 @@ class TypeAlterMoreEdgeCasesTest {
     }
   }
 
+  // A definition within a part of another document is no definition of that document's
+  // and has no name there: a $ref to it is read as a name for the place, and written so.
+  @Test
+  void aRefIntoADefinitionWithinAPartOfADocumentIsANameForThePlace() throws Exception {
+    json("nlib", "{\"type\":\"object\",\"title\":\"nlib\",\"properties\":{\"y\":{\"type\":"
+        + "\"object\",\"properties\":{\"k\":{\"type\":\"integer\"}},\"$defs\":{\"NE\":" + P
+        + "}}},\"additionalProperties\":false}");
+    for (String draft : List.of(later("d1"), head("d1"))) {
+      String subject = draft.contains("$schema") ? "d1" : "d2";
+      json(subject, draft + "\"x\":{\"$ref\":\"nlib#/properties/y/$defs/NE\"}},"
+          + "\"additionalProperties\":false}", "nlib");
+      registry.alteredTo(subject,
+          TestRegistry.alias("Ref1", "nlib#/properties/y/$defs/NE"));
+      JsonSchema written = (JsonSchema) registry.schema(subject);
+      assertThat(takes(written, "{\"x\":{\"p\":1}}")).as(subject).isTrue();
+      assertThat(takes(written, "{\"x\":{\"k\":1}}")).as(subject).isFalse();
+    }
+  }
+
   // A definition written by hand that is only a $ref to another document's is a name for
   // that, as one the writer writes is: read through whichever draft's loader.
   @Test
