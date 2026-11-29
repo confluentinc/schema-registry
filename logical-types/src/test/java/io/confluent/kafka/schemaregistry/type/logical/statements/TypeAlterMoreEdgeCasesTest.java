@@ -876,14 +876,26 @@ class TypeAlterMoreEdgeCasesTest {
   }
 
   // A document with one key under $defs and under definitions has two definitions of it:
-  // a type of either cannot say which, and is refused.
+  // a type of either alone is of the one its $ref says, and is written with that $ref.
   @Test
   void aDocumentsKeyUnderBothWordsIsTwoDefinitions() throws Exception {
     json("bw", "{\"type\":\"object\",\"title\":\"bw\",\"additionalProperties\":false,"
         + "\"$defs\":{\"Loc\":" + Q + "},\"definitions\":{\"Loc\":" + P + "}}");
-    json("tb", head("tb") + "\"x\":{\"$ref\":\"bw#/definitions/Loc\"}" + CLOSED, "bw");
-    refused("Type tb cannot be changed so: no JSON schema can be made of it: Duplicate named "
-        + "type: Loc", "tb", new AddAttribute("z", "INT"));
+    String[][] either = {{"definitions", "{\"x\":{\"p\":1}}", "{\"x\":{\"q\":\"s\"}}"},
+        {"$defs", "{\"x\":{\"q\":\"s\"}}", "{\"x\":{\"p\":1}}"}};
+    for (String draft : List.of(later("tb"), head("tb"))) {
+      for (String[] word : either) {
+        String subject = "tb" + (draft.contains("$schema") ? "l" : "o") + word[0].length();
+        json(subject, draft + "\"x\":{\"$ref\":\"bw#/" + word[0] + "/Loc\"}" + CLOSED, "bw");
+        registry.alteredTo(subject, TestRegistry.alias("Loc", "bw#/" + word[0] + "/Loc"));
+        // And again, as the statement wrote it.
+        registry.alter(subject, new AddAttribute("z2", "INT"));
+        assertThat(version(subject)).as(subject).isEqualTo(3);
+        JsonSchema written = (JsonSchema) registry.schema(subject);
+        assertThat(takes(written, word[1])).as(subject).isTrue();
+        assertThat(takes(written, word[2])).as(subject).isFalse();
+      }
+    }
   }
 
   // In an older draft a part of a document that is no definition is said by the same $ref

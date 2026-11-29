@@ -443,6 +443,21 @@ public class JsonToLogicalTypeConverter {
     return false;
   }
 
+  // A key another document has under both $defs and definitions is told by its place,
+  // though it is the only one of the two read: by the key alone it would be either's.
+  private static void tellByPlaceWhereDefinedTwice(String name, String place,
+      ToLogicalContext<String> ctx) {
+    int hash = place.indexOf('#');
+    if (hash <= 0 || !isRootDefinition(place) || ctx.getExternalImports().containsKey(name)) {
+      return;
+    }
+    String part = place.substring(hash);
+    if (ctx.isDefinedTwice(place.substring(0, hash),
+        part.substring(part.indexOf('/', 2) + 1).replace("~1", "/").replace("~0", "~"))) {
+      ctx.registerSyntheticExternal(name, asRef(place));
+    }
+  }
+
   // The key of a definition a place is, or null for a place that is none.
   private static String keyAt(String place) {
     int at = place.indexOf("#/$defs/");
@@ -736,6 +751,9 @@ public class JsonToLogicalTypeConverter {
           }
           typeName = ctx.synthesizeRefName(asRef(place));
           synthetic = true;
+        }
+        if (!synthetic) {
+          tellByPlaceWhereDefinedTwice(typeName, place, ctx);
         }
         boolean wasKnown = ctx.hasNamedType(typeName);
         if (!wasKnown || !ctx.isForeign()) {
