@@ -156,6 +156,7 @@ public class JsonToLogicalTypeConverter {
   private static LogicalType toLogicalTypeInternal(
       final JsonSchema schema, final ToLogicalContext<String> ctx) {
     nameDocuments(schema, ctx);
+    keysDefinedTwice(schema, ctx);
     // Recover named types from $defs (entries are keyed by qualified name).
     recoverNamedTypesFromDefs(schema, ctx);
     final Schema logicalType =
@@ -323,11 +324,57 @@ public class JsonToLogicalTypeConverter {
     }
     int hash = place.indexOf('#');
     String document = ctx.documentName(hash < 0 ? place : place.substring(0, hash));
-    String part = hash < 0 ? "" : place.substring(hash);
+    String part = hash < 0 ? "" : withoutJsonEscapes(place.substring(hash));
     if (!document.isEmpty() && part.startsWith("#/definitions/")) {
-      part = "#/$defs/" + part.substring("#/definitions/".length());
+      String key = part.substring("#/definitions/".length());
+      int end = key.indexOf('/');
+      // But for a key the document has under $defs as well, which is another definition.
+      if (!ctx.isDefinedTwice(document, (end < 0 ? key : key.substring(0, end))
+          .replace("~1", "/").replace("~0", "~"))) {
+        part = "#/$defs/" + key;
+      }
     }
     return document + part;
+  }
+
+  // A place without the escapes of a JSON string, which the loader writes the backslashes
+  // and quotes of a name with: the place is then a JSON pointer, and its names the keys.
+  private static String withoutJsonEscapes(String part) {
+    if (part.indexOf('\\') < 0) {
+      return part;
+    }
+    StringBuilder plain = new StringBuilder();
+    for (int i = 0; i < part.length(); i++) {
+      char c = part.charAt(i);
+      if (c == '\\' && i + 1 < part.length() && "\\\"".indexOf(part.charAt(i + 1)) >= 0) {
+        c = part.charAt(++i);
+      }
+      plain.append(c);
+    }
+    return plain.toString();
+  }
+
+  // The keys each document referred to has under both $defs and definitions: two
+  // definitions, where the loader's place for a key under definitions is told as $defs.
+  private static void keysDefinedTwice(JsonSchema schema, ToLogicalContext<String> ctx) {
+    if (schema.resolvedReferences() == null) {
+      return;
+    }
+    schema.resolvedReferences().forEach((name, text) -> {
+      if (text == null || !text.contains("\"definitions\"") || !text.contains("\"$defs\"")) {
+        return;
+      }
+      try {
+        JsonNode document = new JsonSchema(text).toJsonNode();
+        document.path("definitions").fieldNames().forEachRemaining(key -> {
+          if (document.path("$defs").has(key)) {
+            ctx.addDefinedTwice(name, key);
+          }
+        });
+      } catch (RuntimeException e) {
+        // A document that is no JSON has no definitions.
+      }
+    });
   }
 
   // The names the schema has for the documents it refers to, by what the loader calls
@@ -519,6 +566,9 @@ public class JsonToLogicalTypeConverter {
       if (named != null) {
         org.everit.json.schema.Schema referredSchema = resolveReference(defSchema);
         if (!(referredSchema instanceof ReferenceSchema)) {
+          // What the logical type cannot express fails only where it is used, as any
+          // other definition: nothing of the attempt is kept.
+          Runnable undo = ctx.checkpoint();
           ctx.putNamedType(entry.getKey(), Schema.createStruct(new ArrayList<>()));
           boolean outer = ctx.setForeign(!named.startsWith("#"));
           try {
@@ -528,6 +578,8 @@ public class JsonToLogicalTypeConverter {
                 () -> convertWithCycleDetection(
                     referredSchema, false, ctx, Collections.emptyList()));
             ctx.putNamedType(entry.getKey(), body);
+          } catch (ValidationException e) {
+            undo.run();
           } finally {
             ctx.setForeign(outer);
           }

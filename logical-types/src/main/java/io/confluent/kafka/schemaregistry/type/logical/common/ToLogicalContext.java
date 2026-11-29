@@ -95,6 +95,8 @@ public final class ToLogicalContext<T> extends CycleContext<T> {
   private final Map<String, Set<String>> placesReferredTo = new LinkedHashMap<>();
   // The names the schema has for the documents it refers to, by what its loader calls them.
   private final Map<String, String> documentNames = new LinkedHashMap<>();
+  // The keys a document referred to has under both $defs and definitions, by its name.
+  private final Set<String> definedTwice = new LinkedHashSet<>();
 
   public ToLogicalContext(ParsedSchema parsedSchema) {
     this(parsedSchema, Map.of(), LogicalTypeVersion.V2);
@@ -214,6 +216,18 @@ public final class ToLogicalContext<T> extends CycleContext<T> {
    */
   public String documentName(String document) {
     return documentNames.getOrDefault(document, document);
+  }
+
+  /**
+   * Records a key a document referred to has under both {@code $defs} and
+   * {@code definitions}: two definitions, where a key under either is else told as one.
+   */
+  public void addDefinedTwice(String document, String key) {
+    definedTwice.add(document + "#" + key);
+  }
+
+  public boolean isDefinedTwice(String document, String key) {
+    return definedTwice.contains(document + "#" + key);
   }
 
   /**

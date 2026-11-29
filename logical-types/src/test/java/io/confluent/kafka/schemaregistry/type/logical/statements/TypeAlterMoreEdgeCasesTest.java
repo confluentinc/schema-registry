@@ -1095,6 +1095,75 @@ class TypeAlterMoreEdgeCasesTest {
     registry.alteredTo("c1", "{\"$ref\":\"lib2\"}");
   }
 
+  // A name for what the logical type cannot express is left out where no attribute is of
+  // it, as any other such definition is: the type is read, and altered.
+  @Test
+  void aNameForWhatCannotBeReadIsLeftOutWhereNoAttributeIsOfIt() throws Exception {
+    json("libn", String.format(LIBS, "libn", P).replace("\"Loc\":",
+        "\"Not\":{\"not\":{\"type\":\"string\"}},\"Loc\":"));
+    for (String draft : List.of(later("u1"), head("u1"))) {
+      String subject = draft.contains("$schema") ? "u1" : "u2";
+      json(subject, draft + "\"y\":{\"$ref\":\"libn#/$defs/Loc\"}},\"additionalProperties\":"
+          + "false,\"$defs\":{\"A\":{\"$ref\":\"libn#/$defs/Not\"}}}", "libn");
+      registry.alteredTo(subject, "{\"$ref\":\"libn#/$defs/Loc\"}");
+    }
+  }
+
+  // A key a document has under both $defs and definitions is two definitions, and each
+  // is read as what it is: the attribute of the one takes none of the other's values.
+  @Test
+  void aDocumentsKeyUnderBothDefsAndDefinitionsIsTwoTypes() throws Exception {
+    json("bw", "{\"type\":\"object\",\"title\":\"bw\",\"additionalProperties\":false,"
+        + "\"$defs\":{\"Loc\":" + Q + "},\"definitions\":{\"Loc\":" + P + "}}");
+    for (String draft : List.of(later("b1"), head("b1"))) {
+      String subject = draft.contains("$schema") ? "b1" : "b2";
+      json(subject, draft + "\"x\":{\"$ref\":\"bw#/definitions/Loc\"},\"y\":{\"$ref\":"
+          + "\"bw#/$defs/Loc\"}},\"additionalProperties\":false}", "bw");
+      LogicalType lt = read(subject);
+      assertThat(of(lt, lt.getRootSchema().getField("x").getSchema()).getField("p"))
+          .as(subject).isNotNull();
+      assertThat(of(lt, lt.getRootSchema().getField("y").getSchema()).getField("q"))
+          .as(subject).isNotNull();
+      registry.alter(subject, new AddAttribute("z", "INT"));
+      JsonSchema written = (JsonSchema) registry.schema(subject);
+      assertThat(takes(written, "{\"x\":{\"p\":1},\"y\":{\"q\":\"s\"}}")).as(subject).isTrue();
+      assertThat(takes(written, "{\"y\":{\"p\":1}}")).as(subject).isFalse();
+      assertThat(takes(written, "{\"x\":{\"q\":\"s\"}}")).as(subject).isFalse();
+    }
+    // A key under definitions alone is the one a $ref to it under $defs is to.
+    json("lib", String.format(LIBS, "lib", P).replace("\"$defs\":{\"o5s\"", "\"definitions\":{\"o5s\"")
+        .replace("#/$defs/", "#/definitions/"));
+    json("b3", head("b3") + "\"x\":{\"$ref\":\"lib#/definitions/Loc\"},\"y\":{\"$ref\":"
+        + "\"lib#/definitions/Loc\"}},\"additionalProperties\":false}", "lib");
+    registry.alter("b3", new AddAttribute("z", "INT"));
+    assertThat(version("b3")).isEqualTo(2);
+  }
+
+  // A definition's key with a quote or a backslash in it is read by the key, whatever the
+  // loader writes the place as: a statement leaves the one definition and its $ref as
+  // they were, however many follow.
+  @Test
+  void aDefinitionsKeyWithAQuoteOrABackslashIsReadByItsKey() throws Exception {
+    String[][] keys = {{"a\\\"b", "a%22b"}, {"a\\\\b", "a%5Cb"}};
+    int n = 0;
+    for (String draft : List.of(later("k"), head("k"))) {
+      for (String[] key : keys) {
+        String subject = "k" + n++;
+        json(subject, draft.replace("\"title\":\"k\"", "\"title\":\"" + subject + "\"")
+            + "\"x\":{\"$ref\":\"#/$defs/" + key[1] + "\"}},\"additionalProperties\":false,"
+            + "\"$defs\":{\"" + key[0] + "\":" + Q + "}}");
+        registry.alter(subject, new AddAttribute("z", "INT"));
+        registry.alter(subject, new MoveAttribute("z", Position.first()));
+        String text = registry.schema(subject).canonicalString();
+        assertThat(version(subject)).as(subject).isEqualTo(3);
+        assertThat(text).as(subject).contains("{\"$ref\":\"#/$defs/" + key[1] + "\"}")
+            .contains("\"$defs\":{\"" + key[0] + "\":{");
+        assertThat(new ObjectMapper().readTree(text).path("$defs").size()).as(subject)
+            .isEqualTo(1);
+      }
+    }
+  }
+
   // A definition written by hand that is only a $ref to another document's is a name for
   // that, as one the writer writes is: read through whichever draft's loader.
   @Test
