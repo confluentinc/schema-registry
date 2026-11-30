@@ -20,6 +20,7 @@ import io.confluent.kafka.schemaregistry.ParsedSchema;
 import io.confluent.kafka.schemaregistry.client.SchemaMetadata;
 import io.confluent.kafka.schemaregistry.client.rest.entities.Config;
 import io.confluent.kafka.schemaregistry.type.logical.LogicalType;
+import java.io.UncheckedIOException;
 import java.util.List;
 
 /**
@@ -47,6 +48,9 @@ public interface TypeLookup {
 
   /**
    * The logical type of a stored version, as the registry gives it for {@code format=logical}.
+   * A registry that could not be reached throws an {@link UncheckedIOException}: a referred
+   * version that cannot be read as a type is left out of what a statement is judged by, and
+   * one that could not be asked for fails the statement.
    */
   LogicalType logicalType(String subject, SchemaMetadata version);
 

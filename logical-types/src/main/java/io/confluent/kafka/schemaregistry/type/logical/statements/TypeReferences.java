@@ -26,6 +26,7 @@ import io.confluent.kafka.schemaregistry.type.logical.LogicalType;
 import io.confluent.kafka.schemaregistry.type.logical.SchemaType;
 import io.confluent.kafka.schemaregistry.type.logical.protobuf.ProtoToLogicalTypeConverter;
 import io.confluent.kafka.schemaregistry.utils.QualifiedSubject;
+import java.io.UncheckedIOException;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -279,12 +280,14 @@ public final class TypeReferences {
       Referred referred = read.get(key);
       // One that refers back to a type being read is left out.
       if (referred == null && within.add(key)) {
-        // A registry that cannot be asked fails the statement; a version that is not
+        // A registry that cannot be reached fails the statement; a version that is not
         // there, or cannot be read as a type, is left out.
         SchemaMetadata md = lookup.version(subject, ref.getVersion());
         LogicalType type;
         try {
           type = md == null ? null : lookup.logicalType(subject, md);
+        } catch (UncheckedIOException e) {
+          throw e;
         } catch (RuntimeException e) {
           type = null;
         }

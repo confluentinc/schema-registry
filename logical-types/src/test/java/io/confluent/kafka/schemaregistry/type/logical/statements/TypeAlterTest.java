@@ -60,6 +60,8 @@ import io.confluent.kafka.schemaregistry.type.logical.statements.AlterAction.Set
 import io.confluent.kafka.schemaregistry.type.logical.statements.AlterAction.SetDataType;
 import io.confluent.kafka.schemaregistry.type.logical.statements.AlterAction.SetWith;
 import io.confluent.kafka.schemaregistry.type.logical.statements.TypeScripts.BodyKind;
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -2833,6 +2835,62 @@ class TypeAlterTest {
         .isInstanceOf(TypeRefusedException.class)
         .hasMessageContaining("cannot have branches x and y");
     create("nu4", SchemaType.JSON, "(u UNION(x INT, y nu2))");
+  }
+
+  // A referred type the registry could not be asked for fails the statement: left out, as
+  // one that cannot be read as a type is, the union would be judged without it and accepted.
+  @Test
+  void aReferredTypeTheRegistryCouldNotBeAskedForFailsTheStatement() {
+    registry.create("ur", SchemaType.JSON, BodyKind.STRUCT, "(a INT)");
+    create("uu", SchemaType.JSON, "(id INT, u UNION(x ur, y STRUCT(b STRING)))");
+    registry.alter("ur", new AddAttribute("b", "STRING"));
+    List<AlterAction> add = List.of(new AddAttribute("z", "ur"));
+    UncheckedIOException reset = new UncheckedIOException(new IOException("Connection reset"));
+    assertThatThrownBy(() -> TypeAlter.alter(failing("ur", reset), "uu", add,
+        new TypeAlter.Options())).isSameAs(reset);
+    assertThatThrownBy(() -> TypeCreate.create(failing("ur", reset), "uc", "uc",
+        BodyKind.STRUCT, "(u UNION(x ur, y STRUCT(a INT)))", "",
+        Map.of(TypeAlter.FORMAT, "JSON"), null)).isSameAs(reset);
+    assertThat(TypeAlter.alter(failing("ur", new IllegalStateException("no type")), "uu", add,
+        new TypeAlter.Options()).request()).isNotNull();
+  }
+
+  // The registry, but for a subject whose versions are not read as types.
+  private TypeLookup failing(String unread, RuntimeException failure) {
+    return new TypeLookup() {
+      @Override
+      public SchemaMetadata latest(String subject) {
+        return registry.latest(subject);
+      }
+
+      @Override
+      public SchemaMetadata version(String subject, int version) {
+        return registry.version(subject, version);
+      }
+
+      @Override
+      public ParsedSchema parse(SchemaMetadata version) {
+        return registry.parse(version);
+      }
+
+      @Override
+      public List<Integer> versions(String subject, boolean deleted) {
+        return registry.versions(subject, deleted);
+      }
+
+      @Override
+      public LogicalType logicalType(String subject, SchemaMetadata version) {
+        if (subject.equals(unread)) {
+          throw failure;
+        }
+        return registry.logicalType(subject, version);
+      }
+
+      @Override
+      public Config config(String subject) {
+        return registry.config(subject);
+      }
+    };
   }
 
   // A name of a document the type refers to whole is of that document, though another it
