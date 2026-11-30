@@ -462,9 +462,33 @@ public abstract class AbstractKafkaAvroDeserializer extends AbstractKafkaSchemaS
   protected DatumReader<?> getDatumReader(
       String subject, SchemaId writerSchemaId, Schema writerSchema, Schema readerSchema)
       throws ExecutionException {
+    return getCachedDatumReader(subject, writerSchemaId, writerSchema, readerSchema, false);
+  }
+
+  /**
+   * Returns the reader for a read. When {@code rawVariants} is true, the reader must decode each
+   * variant as its raw record, without the variant conversion, since an encrypted variant holds
+   * ciphertext until the READ rules have run; the deserializer converts the variants afterwards.
+   * Otherwise this calls {@link #getDatumReader(String, SchemaId, Schema, Schema)}, so a subclass
+   * overriding that method still supplies the reader for every other read.
+   */
+  protected DatumReader<?> getDatumReader(
+      String subject, SchemaId writerSchemaId, Schema writerSchema, Schema readerSchema,
+      boolean rawVariants)
+      throws ExecutionException {
+    return rawVariants
+        ? getCachedDatumReader(subject, writerSchemaId, writerSchema, readerSchema, true)
+        : getDatumReader(subject, writerSchemaId, writerSchema, readerSchema);
+  }
+
+  private DatumReader<?> getCachedDatumReader(
+      String subject, SchemaId writerSchemaId, Schema writerSchema, Schema readerSchema,
+      boolean rawVariants)
+      throws ExecutionException {
     return checkCachedReader(datumReaderCache.get(
-        new DatumReaderKey(subject, writerSchemaId, readerSchema),
-        () -> createDatumReader(subject, writerSchemaId, writerSchema, readerSchema)));
+        new DatumReaderKey(subject, writerSchemaId, readerSchema, rawVariants),
+        () -> createDatumReader(
+            subject, writerSchemaId, writerSchema, readerSchema, rawVariants)));
   }
 
   // A cached reader may be used under another context class loader, which may resolve the
@@ -477,17 +501,20 @@ public abstract class AbstractKafkaAvroDeserializer extends AbstractKafkaSchemaS
   }
 
   private DatumReader<?> createDatumReader(
-      String subject, SchemaId writerSchemaId, Schema writerSchema, Schema readerSchema) {
-    return createDatumReader(subject, writerSchemaId, writerSchema, readerSchema, null);
+      String subject, SchemaId writerSchemaId, Schema writerSchema, Schema readerSchema,
+      boolean rawVariants) {
+    return createDatumReader(
+        subject, writerSchemaId, writerSchema, readerSchema, rawVariants, null);
   }
 
   /**
-   * As {@link #createDatumReader(String, SchemaId, Schema, Schema)}; a generic reader of a
-   * provenance rename builds its records under the caller's reader types, not the projection's
+   * As {@link #createDatumReader(String, SchemaId, Schema, Schema, boolean)}; a generic reader of
+   * a provenance rename builds its records under the caller's reader types, not the projection's
    * reader copy.
    */
   private DatumReader<?> createDatumReader(String subject, SchemaId writerSchemaId,
-      Schema writerSchema, Schema readerSchema, AvroProvenanceProjection projection) {
+      Schema writerSchema, Schema readerSchema, boolean rawVariants,
+      AvroProvenanceProjection projection) {
     Schema finalReaderSchema =
         getReaderSchema(subject, writerSchemaId, writerSchema, readerSchema);
     // A null writerSchema means there is no distinct writer schema (e.g. post-migration the data
@@ -497,7 +524,7 @@ public abstract class AbstractKafkaAvroDeserializer extends AbstractKafkaSchemaS
         AvroSchemaUtils.getPrimitiveSchemas().containsValue(finalWriterSchema);
     if (writerSchemaIsPrimitive) {
       return new GenericDatumReader<>(finalWriterSchema, finalReaderSchema,
-          genericData(projection));
+          genericData(rawVariants, projection));
     } else if (useSchemaReflection) {
       return new ReflectDatumReader<>(finalWriterSchema, finalReaderSchema,
           AvroSchemaUtils.getReflectData(
@@ -510,13 +537,30 @@ public abstract class AbstractKafkaAvroDeserializer extends AbstractKafkaSchemaS
               finalReaderSchema, avroUseLogicalTypeConverters));
     } else {
       return new GenericDatumReader<>(finalWriterSchema, finalReaderSchema,
-          genericData(projection));
+          genericData(rawVariants, projection));
     }
   }
 
-  private GenericData genericData(AvroProvenanceProjection projection) {
-    GenericData base = AvroSchemaUtils.getGenericData(avroUseLogicalTypeConverters);
+  private GenericData genericData(boolean rawVariants, AvroProvenanceProjection projection) {
+    GenericData base = rawVariants
+        ? AvroSchemaUtils.getGenericDataWithRawVariants()
+        : AvroSchemaUtils.getGenericData(avroUseLogicalTypeConverters);
     return projection != null ? projection.dataFor(base) : base;
+  }
+
+  /**
+   * Whether variants are decoded as raw records and converted after the READ rules have run.
+   * A variant encrypted by a rule holds ciphertext until then, which the variant conversion
+   * would reject while decoding.
+   */
+  private boolean readsVariantsRaw(AvroSchema schema) {
+    if (!avroUseLogicalTypeConverters || useSchemaReflection || useSpecificAvroReader) {
+      return false;
+    }
+    if (schema.ruleSet() == null || schema.ruleSet().getDomainRules().isEmpty()) {
+      return false;
+    }
+    return AvroSchemaUtils.hasVariant(schema.rawSchema());
   }
 
   /**
@@ -817,12 +861,14 @@ public abstract class AbstractKafkaAvroDeserializer extends AbstractKafkaSchemaS
 
         Schema writerSchema = writerAvroSchema.rawSchema();
         Schema readerSchema = readerAvroSchema != null ? readerAvroSchema.rawSchema() : null;
+        boolean rawVariants = readsVariantsRaw(
+            readerAvroSchema != null ? readerAvroSchema : writerAvroSchema);
         DatumReader<?> reader;
         AvroProvenanceProjection projection = null;
         if (!migrations.isEmpty()) {
           // if migration is required, then initially use GenericDatumReader
           reader = new GenericDatumReader<>(writerSchema, writerSchema,
-              AvroSchemaUtils.getGenericData(avroUseLogicalTypeConverters));
+              genericData(rawVariants, null));
         } else {
           // A specific or reflect reader's schema comes from its class; provenance needs it too.
           AvroSchema provenanceReader = readerAvroSchema;
@@ -835,9 +881,9 @@ public abstract class AbstractKafkaAvroDeserializer extends AbstractKafkaSchemaS
           projection = projectByProvenance(writerAvroSchema, provenanceReader);
           AvroProvenanceProjection r = projection;
           reader = r == null
-              ? getDatumReader(getSubject(), schemaId, writerSchema, readerSchema)
-              : checkCachedReader(r.datumReader(
-                  () -> createDatumReader(getSubject(), schemaId, r.writer, r.reader, r)));
+              ? getDatumReader(getSubject(), schemaId, writerSchema, readerSchema, rawVariants)
+              : checkCachedReader(r.datumReader(() -> createDatumReader(
+                  getSubject(), schemaId, r.writer, r.reader, rawVariants, r)));
         }
         int length = buffer.remaining();
         Object result;
@@ -884,7 +930,8 @@ public abstract class AbstractKafkaAvroDeserializer extends AbstractKafkaSchemaS
               // a non-null writer id), and the null writer schema makes createDatumReader read it
               // as an identity against the reader schema. The migration reader depends only on the
               // reader schema.
-              reader = getDatumReader(null, null, null, readerAvroSchema.rawSchema());
+              reader = getDatumReader(
+                  null, null, null, readerAvroSchema.rawSchema(), rawVariants);
               result = AvroSchemaUtils.toObject(
                   (JsonNode) result, readerAvroSchema, (DatumReader<Object>) reader);
             }
@@ -894,6 +941,9 @@ public abstract class AbstractKafkaAvroDeserializer extends AbstractKafkaSchemaS
                 getSubject(), topic, headers, payload, RulePhase.DOMAIN, RuleMode.READ, null,
                 readerAvroSchema, result, ruleResults
             );
+            if (rawVariants) {
+              result = AvroSchemaUtils.toVariants(readerAvroSchema.rawSchema(), result);
+            }
           } finally {
             AvroSchemaUtils.clearThreadLocalData();
           }
@@ -921,10 +971,17 @@ public abstract class AbstractKafkaAvroDeserializer extends AbstractKafkaSchemaS
   static class DatumReaderKey {
     private final SubjectSchemaId writerKey;
     private final Schema readerSchema;
+    private final boolean rawVariants;
 
     DatumReaderKey(String subject, SchemaId writerSchemaId, Schema readerSchema) {
+      this(subject, writerSchemaId, readerSchema, false);
+    }
+
+    DatumReaderKey(
+        String subject, SchemaId writerSchemaId, Schema readerSchema, boolean rawVariants) {
       this.writerKey = new SubjectSchemaId(subject, writerSchemaId);
       this.readerSchema = readerSchema;
+      this.rawVariants = rawVariants;
     }
 
     @Override
@@ -937,13 +994,14 @@ public abstract class AbstractKafkaAvroDeserializer extends AbstractKafkaSchemaS
       }
       DatumReaderKey that = (DatumReaderKey) o;
       // Writer dimension compared by subject and schema id, reader dimension by schema content.
-      return Objects.equals(writerKey, that.writerKey)
+      return rawVariants == that.rawVariants
+          && Objects.equals(writerKey, that.writerKey)
           && Objects.equals(readerSchema, that.readerSchema);
     }
 
     @Override
     public int hashCode() {
-      return Objects.hash(writerKey, readerSchema);
+      return Objects.hash(writerKey, readerSchema, rawVariants);
     }
 
     @Override
@@ -951,6 +1009,7 @@ public abstract class AbstractKafkaAvroDeserializer extends AbstractKafkaSchemaS
       return "DatumReaderKey{"
           + "writerKey=" + writerKey
           + ", readerSchema=" + readerSchema
+          + ", rawVariants=" + rawVariants
           + '}';
     }
   }
