@@ -1120,7 +1120,7 @@ public class JsonSchema implements ParsedSchema {
         jsonObject = objectMapper.treeToValue(((ArrayNode) value), JSONArray.class);
       } else if (value instanceof JsonNode) {
         jsonObject = objectMapper.treeToValue(((JsonNode) value), JSONObject.class);
-      } else if (value.getClass().isArray()) {
+      } else if (value.getClass().isArray() || value instanceof Collection) {
         jsonObject = objectMapper.convertValue(value, JSONArray.class);
       } else {
         jsonObject = objectMapper.convertValue(value, JSONObject.class);
