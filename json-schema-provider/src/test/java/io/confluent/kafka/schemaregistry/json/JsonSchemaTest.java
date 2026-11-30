@@ -20,10 +20,12 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
@@ -45,6 +47,8 @@ import io.confluent.kafka.schemaregistry.client.rest.entities.SchemaEntity;
 import io.confluent.kafka.schemaregistry.client.rest.entities.SchemaReference;
 import io.confluent.kafka.schemaregistry.json.diff.Difference;
 import io.confluent.kafka.schemaregistry.json.diff.SchemaDiff;
+import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.net.URI;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -222,6 +226,73 @@ public class JsonSchemaTest {
     assertEquals(true, result.get("boolean").booleanValue());
     assertEquals(123, result.get("number").intValue());
     assertEquals("abc", result.get("string").textValue());
+  }
+
+  @Test
+  public void testDraft2020BigNumbersInObjectAndArrayValues() throws Exception {
+    String big = "3000000000";
+    String bigger = "123456789012345678901234567890";
+    JsonSchema schema = new JsonSchema("{\"$schema\": "
+        + "\"https://json-schema.org/draft/2020-12/schema\", \"properties\": {\n"
+        + "     \"c\": {\"const\": {\"id\": " + big + "}},\n"
+        + "     \"e\": {\"enum\": [[" + bigger + ", 1]]},\n"
+        + "     \"d\": {\"type\": \"object\", \"default\": {\"n\": " + big + ", \"f\": 1e400}}\n"
+        + "  },\n"
+        + "  \"x-custom\": {\"big\": [" + big + "]}\n"
+        + "}");
+
+    // The Everit view is translated from json-sKema; numbers must survive it intact
+    JsonNode raw = objectMapper.copy()
+        .enable(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS)
+        .readTree(schema.rawSchema().toString());
+    JsonNode props = raw.get("properties");
+    assertEquals(new BigInteger(big), props.get("c").get("const").get("id").bigIntegerValue());
+    assertEquals(new BigInteger(bigger),
+        props.get("e").get("enum").get(0).get(0).bigIntegerValue());
+    assertEquals(new BigInteger(big), props.get("d").get("default").get("n").bigIntegerValue());
+    assertEquals(0, new BigDecimal("1e400")
+        .compareTo(props.get("d").get("default").get("f").decimalValue()));
+    assertEquals(new BigInteger(big), raw.get("x-custom").get("big").get(0).bigIntegerValue());
+  }
+
+  @Test
+  public void testRecordWithDefaultsToJsonSchemaDraft2020() throws Exception {
+    JsonSchema schema = new JsonSchema("{\"$schema\": "
+        + "\"https://json-schema.org/draft/2020-12/schema\", \"properties\": {\n"
+        + "     \"null\": {\"type\": \"null\", \"default\": null},\n"
+        + "     \"boolean\": {\"type\": \"boolean\", \"default\": true},\n"
+        + "     \"number\": {\"type\": \"number\", \"default\": 123},\n"
+        + "     \"string\": {\"type\": \"string\", \"default\": \"abc\"},\n"
+        + "     \"bigint\": {\"type\": \"integer\", \"default\": 123456789012345678901234567890},\n"
+        + "     \"decimal\": {\"type\": \"number\", \"default\": 1.25},\n"
+        + "     \"nested\": {\"type\": \"object\", \"properties\": {\n"
+        + "       \"inner\": {\"type\": \"string\", \"default\": \"def\"}}}\n"
+        + "  },\n"
+        + "  \"additionalProperties\": false\n"
+        + "}");
+
+    JsonNode envelope = (JsonNode) JsonSchemaUtils.toObject("{\"nested\": {}}", schema);
+    JsonNode result = (JsonNode) JsonSchemaUtils.getValue(envelope);
+    assertTrue(result.get("null").isNull());
+    assertTrue(result.get("boolean").booleanValue());
+    assertEquals(123, result.get("number").intValue());
+    assertEquals("abc", result.get("string").textValue());
+    assertEquals(new BigInteger("123456789012345678901234567890"),
+        result.get("bigint").bigIntegerValue());
+    assertEquals(1.25, result.get("decimal").doubleValue(), 0.0);
+    assertEquals("def", result.get("nested").get("inner").textValue());
+
+    // A float in the data is kept when defaults are filled in beside it
+    result = schema.validate(objectMapper.copy()
+        .enable(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS)
+        .readTree("{\"decimal\": 2.5}"));
+    assertEquals(new BigDecimal("2.5"), result.get("decimal").decimalValue());
+    assertEquals("abc", result.get("string").textValue());
+
+    // With nothing to fill in, the same node is returned
+    JsonNode full = objectMapper.readTree("{\"null\": null, \"boolean\": false, \"number\": 1, "
+        + "\"string\": \"s\", \"bigint\": 1, \"decimal\": 1.5, \"nested\": {\"inner\": \"i\"}}");
+    assertSame(full, schema.validate(full));
   }
 
   @Test(expected = ValidationException.class)

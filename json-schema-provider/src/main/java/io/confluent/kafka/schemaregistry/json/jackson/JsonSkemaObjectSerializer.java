@@ -33,6 +33,8 @@ import com.github.erosb.jsonsKema.JsonObject;
 import com.github.erosb.jsonsKema.JsonString;
 import java.io.IOException;
 import java.lang.reflect.Type;
+import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.util.Map;
 
 public class JsonSkemaObjectSerializer extends JSONBaseSerializer<JsonObject> {
@@ -110,6 +112,10 @@ public class JsonSkemaObjectSerializer extends JSONBaseSerializer<JsonObject> {
           g.writeNumber(num.floatValue());
         } else if (num instanceof Long) {
           g.writeNumber(num.longValue());
+        } else if (num instanceof BigInteger) {
+          g.writeNumber((BigInteger) num);
+        } else if (num instanceof BigDecimal) {
+          g.writeNumber((BigDecimal) num);
         } else {
           g.writeNumber(num.intValue());
         }
