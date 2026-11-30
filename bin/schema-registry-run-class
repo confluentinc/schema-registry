@@ -98,9 +98,9 @@ fi
 # Detect the JVM implementation (not the CPU): IBM Semeru / Eclipse OpenJ9 prints "Eclipse OpenJ9 VM".
 # OpenJ9 silently ignores HotSpot -XX: GC flags and warns on -Xlog; HotSpot refuses OpenJ9 -X options,
 # so OpenJ9-only options must stay inside this branch. The output is also used for the GC log below.
-# The probe runs with only PATH set, so agents or options in JAVA_TOOL_OPTIONS / JDK_JAVA_OPTIONS
-# are not loaded, and their "Picked up ..." echo cannot be mistaken for the JVM name.
-JAVA_VERSION_OUTPUT=$(env -i PATH="$PATH" "$JAVA" -version 2>&1)
+# The probe runs without the JVM option variables (in a subshell; the launch below still gets them),
+# so agents in them are not loaded, and their "Picked up ..." echo cannot be mistaken for the JVM name.
+JAVA_VERSION_OUTPUT=$(unset JAVA_TOOL_OPTIONS JDK_JAVA_OPTIONS _JAVA_OPTIONS OPENJ9_JAVA_OPTIONS IBM_JAVA_OPTIONS; "$JAVA" -version 2>&1)
 if [[ "$JAVA_VERSION_OUTPUT" == *"OpenJ9"* ]]; then
   JAVA_VM_OPENJ9=true
 else
