@@ -434,19 +434,22 @@ class TypeAlterMoreEdgeCasesTest {
     for (SchemaType format : List.of(SchemaType.PROTOBUF, SchemaType.AVRO, SchemaType.JSON)) {
       String subject = "dc" + format;
       create(subject, format, "(id INT NOT NULL, a INT, b INT)");
-      List<List<AlterAction>> statements = new ArrayList<>(List.of(
-          List.<AlterAction>of(new DropAttribute("b", false), new AddAttribute("B", "INT")),
-          List.<AlterAction>of(new DropAttribute("B", false), new AddAttribute("b", "INT"))));
+      // Told by the name it was dropped as, and the one it is given as where that is another.
+      String dropped = "Attribute b is dropped by this statement, so its name cannot be given "
+          + "to another attribute in it";
+      Map<List<AlterAction>, String> statements = new LinkedHashMap<>();
+      statements.put(List.of(new DropAttribute("b", false), new AddAttribute("B", "INT")),
+          dropped + ", as B; use two statements");
+      statements.put(List.of(new DropAttribute("B", false), new AddAttribute("b", "INT")),
+          dropped + "; use two statements");
       // A JSON attribute is renamed by no statement.
       if (format != SchemaType.JSON) {
-        statements.add(List.of(new DropAttribute("b", false), new RenameAttribute("a", "B")));
+        statements.put(List.of(new DropAttribute("b", false), new RenameAttribute("a", "B")),
+            dropped + ", as B; use two statements");
       }
-      for (List<AlterAction> actions : statements) {
-        assertThatThrownBy(() -> registry.alter(subject, columns,
-            actions.toArray(new AlterAction[0]))).as(subject + " " + actions)
-            .isInstanceOf(TypeRefusedException.class)
-            .hasMessageContaining("is dropped by this statement");
-      }
+      statements.forEach((actions, told) -> assertThatThrownBy(() -> registry.alter(subject,
+          columns, actions.toArray(new AlterAction[0]))).as(subject + " " + actions)
+          .isInstanceOf(TypeRefusedException.class).hasMessage(told));
       assertThat(version(subject)).isEqualTo(1);
       // An attribute of a type is another of another case, as it is everywhere else.
       registry.alter(subject, new DropAttribute("b", false), new AddAttribute("B", "INT"));

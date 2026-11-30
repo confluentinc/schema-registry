@@ -1795,11 +1795,14 @@ public final class TypeAlter {
   // Read as one change, a name dropped and given again would make the new attribute the old one,
   // so its data would carry over (Avro, JSON) or the version could not read it (Avro aliases).
   private void refuseDroppedName(String name) {
-    // In whatever case, where a statement names columns so.
-    if (dropped.contains(name) || columns && dropped.stream().anyMatch(name::equalsIgnoreCase)) {
-      throw new TypeRefusedException("Attribute " + Formats.segment(name)
-          + " is dropped by this statement, so its "
-          + "name cannot be given to another attribute in it; use two statements");
+    // In whatever case, where a statement names columns so: told by the name it was dropped as.
+    String was = dropped.contains(name) ? name : !columns ? null
+        : dropped.stream().filter(name::equalsIgnoreCase).findFirst().orElse(null);
+    if (was != null) {
+      throw new TypeRefusedException("Attribute " + Formats.segment(was)
+          + " is dropped by this statement, so its name cannot be given to another attribute in "
+          + "it" + (was.equals(name) ? "" : ", as " + Formats.segment(name))
+          + "; use two statements");
     }
   }
 
