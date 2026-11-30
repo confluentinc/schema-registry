@@ -17,6 +17,7 @@ package io.confluent.kafka.schemaregistry.json.jackson;
 
 import com.fasterxml.jackson.core.util.VersionUtil;
 import com.fasterxml.jackson.databind.module.SimpleModule;
+import com.github.erosb.jsonsKema.IJsonValue;
 import com.github.erosb.jsonsKema.JsonArray;
 import com.github.erosb.jsonsKema.JsonObject;
 
@@ -29,7 +30,6 @@ public class JsonSkemaModule extends SimpleModule {
     super(NAME, VersionUtil.versionFor(JsonSkemaModule.class));
     addDeserializer(JsonArray.class, JsonSkemaArrayDeserializer.instance);
     addDeserializer(JsonObject.class, JsonSkemaObjectDeserializer.instance);
-    addSerializer(JsonSkemaArraySerializer.instance);
-    addSerializer(JsonSkemaObjectSerializer.instance);
+    addSerializer(IJsonValue.class, JsonSkemaValueSerializer.instance);
   }
 }
