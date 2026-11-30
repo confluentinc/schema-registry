@@ -52,6 +52,7 @@ import com.github.erosb.jsonsKema.SchemaLoaderConfig;
 import com.github.erosb.jsonsKema.URLQueryingSchemaClient;
 import com.github.erosb.jsonsKema.UnknownSource;
 import com.github.erosb.jsonsKema.ValidationFailure;
+import com.github.erosb.jsonsKema.ValidationResult;
 import com.github.erosb.jsonsKema.Validator;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.cache.Cache;
@@ -1065,34 +1066,31 @@ public class JsonSchema implements ParsedSchema {
   public static JsonNode validate(com.github.erosb.jsonsKema.Schema schema, JsonNode value)
       throws JsonProcessingException, ValidationException {
     Validator validator = Validator.forSchema(schema);
-    JsonValue primitiveValue = null;
+    JsonValue instance;
     if (value instanceof BinaryNode) {
-      primitiveValue = new JsonString(value.asText(), UnknownSource.INSTANCE);
+      instance = new JsonString(value.asText(), UnknownSource.INSTANCE);
     } else if (value instanceof BooleanNode) {
-      primitiveValue = new JsonBoolean(value.asBoolean(), UnknownSource.INSTANCE);
+      instance = new JsonBoolean(value.asBoolean(), UnknownSource.INSTANCE);
     } else if (value instanceof NullNode) {
-      primitiveValue = new JsonNull(UnknownSource.INSTANCE);
+      instance = new JsonNull(UnknownSource.INSTANCE);
     } else if (value instanceof NumericNode) {
-      primitiveValue = new JsonNumber(value.numberValue(), UnknownSource.INSTANCE);
+      instance = new JsonNumber(value.numberValue(), UnknownSource.INSTANCE);
     } else if (value instanceof TextNode) {
-      primitiveValue = new JsonString(value.asText(), UnknownSource.INSTANCE);
-    }
-    ValidationFailure failure;
-    if (primitiveValue != null) {
-      failure = validator.validate(primitiveValue);
+      instance = new JsonString(value.asText(), UnknownSource.INSTANCE);
+    } else if (value instanceof ArrayNode) {
+      instance = objectMapper.convertValue(value, JsonArray.class);
     } else {
-      JsonValue jsonObject;
-      if (value instanceof ArrayNode) {
-        jsonObject = objectMapper.convertValue(value, JsonArray.class);
-      } else {
-        jsonObject = objectMapper.convertValue(value, JsonObject.class);
-      }
-      failure = validator.validate(jsonObject);
+      instance = objectMapper.convertValue(value, JsonObject.class);
     }
+    // Fill in defaults for missing properties, as the Everit loader does with useDefaults(true)
+    ValidationResult result = validator.validateWithDefaults(instance);
+    ValidationFailure failure = result.getFailure();
     if (failure != null) {
       throw new ValidationException(failure.toString());
     }
-    return value;
+    // The same instance comes back when no default was applied
+    return result.getInstance() == instance
+        ? value : objectMapper.convertValue(result.getInstance(), JsonNode.class);
   }
 
   public static JsonNode validate(Schema schema, Object value)
@@ -1122,7 +1120,7 @@ public class JsonSchema implements ParsedSchema {
         jsonObject = objectMapper.treeToValue(((ArrayNode) value), JSONArray.class);
       } else if (value instanceof JsonNode) {
         jsonObject = objectMapper.treeToValue(((JsonNode) value), JSONObject.class);
-      } else if (value.getClass().isArray()) {
+      } else if (value.getClass().isArray() || value instanceof Collection) {
         jsonObject = objectMapper.convertValue(value, JSONArray.class);
       } else {
         jsonObject = objectMapper.convertValue(value, JSONObject.class);
