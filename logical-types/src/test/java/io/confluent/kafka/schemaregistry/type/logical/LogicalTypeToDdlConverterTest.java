@@ -21,6 +21,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.confluent.kafka.schemaregistry.avro.AvroSchema;
+import io.confluent.kafka.schemaregistry.client.rest.entities.SchemaReference;
 import io.confluent.kafka.schemaregistry.json.JsonSchema;
 import io.confluent.kafka.schemaregistry.protobuf.ProtobufSchema;
 import io.confluent.kafka.schemaregistry.type.logical.avro.AvroToLogicalTypeConverter;
@@ -66,6 +67,10 @@ class LogicalTypeToDdlConverterTest {
     String reemitted = LogicalTypeToDdlConverter.toDdl(parse(ddl));
     assertEquals(ddl, reemitted,
         "DDL should be stable across emit -> parse -> emit\nDDL:\n" + ddl);
+    // On one line it is the same script.
+    String oneLine = LogicalTypeToDdlConverter.toDdl(original, true);
+    assertFalse(oneLine.contains("\n"), oneLine);
+    assertEquals(ddl, LogicalTypeToDdlConverter.toDdl(parse(oneLine)), oneLine);
   }
 
   // -----------------------------------------------------------------------
@@ -495,6 +500,194 @@ class LogicalTypeToDdlConverterTest {
     assertTrue(ddl.contains("DEFAULT x'6162'"), ddl);
   }
 
+  // Written bare under the record's namespace, the referred type would read back as one of it.
+  @Test
+  void aReferredTypeOfNoNamespaceReadsBackAsItselfUnderANamespace() {
+    String address = "{\"type\": \"record\", \"name\": \"PostalAddress\", \"fields\": ["
+        + "{\"name\": \"street\", \"type\": \"string\"}]}";
+    LogicalType original = AvroToLogicalTypeConverter.toLogicalType(new AvroSchema(
+        "{\"type\": \"record\", \"name\": \"Customer\", \"namespace\": \"shop\", "
+            + "\"fields\": [{\"name\": \"id\", \"type\": \"string\"}, "
+            + "{\"name\": \"addr\", \"type\": [\"null\", \"PostalAddress\"], "
+            + "\"default\": null}]}",
+        List.of(new SchemaReference("PostalAddress", "PostalAddress", 1)),
+        Map.of("PostalAddress", address), null));
+    String ddl = LogicalTypeToDdlConverter.toDdl(original);
+    assertTrue(ddl.startsWith("NAMESPACE shop;\nUSING TYPE PostalAddress FOR PostalAddress;\n"),
+        ddl);
+    assertEquals(Set.of("PostalAddress"), parse(ddl).getExternalTypes(), ddl);
+    assertRoundTrip(original);
+
+    // One of the record's namespace is written bare, and needs no such statement.
+    LogicalType same = AvroToLogicalTypeConverter.toLogicalType(new AvroSchema(
+        "{\"type\": \"record\", \"name\": \"Customer\", \"namespace\": \"shop\", "
+            + "\"fields\": [{\"name\": \"addr\", \"type\": \"PostalAddress\"}]}",
+        List.of(new SchemaReference("shop.PostalAddress", "PostalAddress", 1)),
+        Map.of("shop.PostalAddress", address.replace("\"fields\"",
+            "\"namespace\": \"shop\", \"fields\"")), null));
+    assertFalse(LogicalTypeToDdlConverter.toDdl(same).contains("USING TYPE"));
+    assertRoundTrip(same);
+  }
+
+  // Both would be written Person: the namespace's own is then written with its namespace.
+  @Test
+  void aTypeOfNoNamespaceAndTheNamespacesOwnOfItsNameAreToldApart() {
+    Schema root = Schema.createStruct(List.of(
+        new Schema.Field("a", Schema.createNamedTypeRef("Person"), 0),
+        new Schema.Field("b", Schema.createNamedTypeRef("shop.Person"), 1)));
+    LogicalType referred = new LogicalType("Customer", "shop", root, Map.of(),
+        Set.of("Person", "shop.Person"), Map.of(), List.of(), Map.of(), Map.of());
+    String ddl = LogicalTypeToDdlConverter.toDdl(referred, true);
+    assertTrue(ddl.startsWith("NAMESPACE shop; USING TYPE Person FOR Person; "), ddl);
+    assertTrue(ddl.contains("(a Person, b shop.Person)"), ddl);
+    assertEquals(Set.of("Person", "shop.Person"), parse(ddl).getExternalTypes(), ddl);
+    assertRoundTrip(referred);
+
+    // And when the namespace's own is one the script declares.
+    Schema person = Schema.createStruct(List.of(
+        new Schema.Field("name", Schema.createString(), 0)));
+    LogicalType declared = new LogicalType("Customer", "shop", root,
+        Map.of("shop.Person", person), Set.of("Person"), Map.of(), List.of(), Map.of(),
+        Map.of());
+    ddl = LogicalTypeToDdlConverter.toDdl(declared, true);
+    assertTrue(ddl.contains("STRUCT shop.Person (name STRING)"), ddl);
+    LogicalType read = parse(ddl);
+    assertEquals(Set.of("Person"), read.getExternalTypes(), ddl);
+    assertTrue(read.getNamedTypes().containsKey("shop.Person"), ddl);
+    assertRoundTrip(declared);
+  }
+
+  // A dotted name that begins with a declared type's reads as a type nested in it.
+  @Test
+  void aReferredTypeWhoseNameBeginsWithADeclaredTypesReadsBackAsItself() {
+    Schema root = Schema.createStruct(List.of(
+        new Schema.Field("home", Schema.createNamedTypeRef("shop.PostalAddress"), 0),
+        new Schema.Field("geo", Schema.createNamedTypeRef("PostalAddress.Geo"), 1),
+        new Schema.Field("point", Schema.createNamedTypeRef("other.Point"), 2)));
+    Schema address = Schema.createStruct(List.of(
+        new Schema.Field("street", Schema.createString(), 0)));
+    LogicalType lt = new LogicalType("Customer", "shop", root,
+        Map.of("shop.PostalAddress", address), Set.of("PostalAddress.Geo", "other.Point"),
+        Map.of(), List.of(), Map.of(), Map.of());
+    String ddl = LogicalTypeToDdlConverter.toDdl(lt, true);
+    // Only the one that would be misread is aliased.
+    assertTrue(ddl.startsWith("NAMESPACE shop; "
+        + "USING TYPE PostalAddress.Geo FOR PostalAddress.Geo; STRUCT "), ddl);
+    assertFalse(ddl.contains("USING TYPE other.Point"), ddl);
+    LogicalType read = parse(ddl);
+    assertEquals(Set.of("PostalAddress.Geo", "other.Point"), read.getExternalTypes(), ddl);
+    assertTrue(read.getNamedTypes().containsKey("shop.PostalAddress"), ddl);
+    assertRoundTrip(lt);
+  }
+
+  // The root is a type of the namespace too: named bare by a trailing TYPE, it would be the
+  // type of no namespace its own name is aliased to.
+  @Test
+  void aRootNamedAsTheTypeOfNoNamespaceItRefersToIsStillTheRoot() {
+    Schema root = Schema.createStruct(List.of(
+        new Schema.Field("boss", Schema.createNamedTypeRef("Person"), 0))).setNullable(true);
+    // As a type read from a schema has it: the referred type's body is among the named types.
+    Schema referred = Schema.createStruct(List.of(
+        new Schema.Field("name", Schema.createString(), 0)));
+    LogicalType lt = new LogicalType("Person", "shop", root, Map.of("Person", referred),
+        Set.of("Person"), Map.of(), List.of(), Map.of(), Map.of());
+    String ddl = LogicalTypeToDdlConverter.toDdl(lt, true);
+    assertEquals("NAMESPACE shop; USING TYPE Person FOR Person; "
+        + "STRUCT shop.Person (boss Person); TYPE shop.Person;", ddl);
+    LogicalType read = parse(ddl);
+    assertEquals(Schema.Type.STRUCT, read.getRootSchema().getType(), ddl);
+    assertEquals("Person", read.getName(), ddl);
+    assertEquals(Set.of("Person"), read.getExternalTypes(), ddl);
+    assertEquals("Person",
+        read.getRootSchema().getField("boss").getSchema().getQualifiedName(), ddl);
+    assertRoundTrip(lt);
+  }
+
+  // A referred type whose name is the very name the root's declaration would have is that
+  // declaration to the reader: the root is then written without a name, as it was.
+  @Test
+  void aRootIsNotDeclaredByTheNameOfATypeItRefersTo() {
+    Schema referred = Schema.createStruct(List.of(
+        new Schema.Field("x", Schema.createString(), 0)));
+    // With no namespace, with one, with one that the root's name gives too, and with a
+    // dotted name of another, which is read as written.
+    for (String[] named : new String[][] {{"Order", null}, {"Order", "shop"},
+        {"shop.Order", "shop"}, {"shop.Order", "a.b"}}) {
+      String namespace = named[1];
+      String key = namespace == null ? "Order" : "shop.Order";
+      Schema root = Schema.createStruct(List.of(
+          new Schema.Field("id", Schema.createString(), 0),
+          new Schema.Field("prev", Schema.createNamedTypeRef(key), 1)));
+      LogicalType lt = new LogicalType(named[0], namespace, root, Map.of(key, referred),
+          Set.of(key), Map.of(), List.of(), Map.of(), Map.of());
+      String ddl = LogicalTypeToDdlConverter.toDdl(lt, true);
+      assertFalse(ddl.contains("STRUCT Order ") || ddl.contains("STRUCT shop.Order "), ddl);
+      LogicalType read = parse(ddl);
+      assertEquals(Set.of(key), read.getExternalTypes(), ddl);
+      assertEquals(ddl, LogicalTypeToDdlConverter.toDdl(read, true));
+    }
+  }
+
+  // A referred type bound to a reference is not aliased to itself: its name is read with the
+  // namespace, as the root's would be, so the root is written with no name.
+  @Test
+  void aRootIsNotDeclaredByTheNameOfATypeBoundToAReference() {
+    Schema referred = Schema.createStruct(List.of(
+        new Schema.Field("x", Schema.createString(), 0)));
+    Schema root = Schema.createStruct(List.of(
+        new Schema.Field("id", Schema.createString(), 0),
+        new Schema.Field("prev", Schema.createNamedTypeRef("Order"), 1)));
+    // Whether or not the root's name gives the namespace too.
+    for (String name : List.of("Order", "shop.Order")) {
+      LogicalType lt = new LogicalType(name, "shop", root, Map.of("Order", referred),
+          Set.of("Order"), Map.of("Order", "common.json"), List.of(), Map.of(), Map.of());
+      String ddl = LogicalTypeToDdlConverter.toDdl(lt, true);
+      assertTrue(ddl.contains("USING TYPE Order FOR REF 'common.json'"), ddl);
+      assertFalse(ddl.contains("STRUCT Order "), ddl);
+      LogicalType read = parse(ddl);
+      assertEquals(Set.of("shop.Order"), read.getExternalTypes(), ddl);
+      assertEquals(ddl, LogicalTypeToDdlConverter.toDdl(read, true));
+    }
+    // One the root does not refer to is not written, and leaves the root its name.
+    Schema alone = Schema.createStruct(List.of(
+        new Schema.Field("id", Schema.createString(), 0)));
+    String ddl = LogicalTypeToDdlConverter.toDdl(new LogicalType("Order", "shop", alone,
+        Map.of("Order", referred), Set.of("Order"), Map.of("Order", "common.json"), List.of(),
+        Map.of(), Map.of()), true);
+    assertEquals("NAMESPACE shop; STRUCT Order (id STRING); TYPE Order;", ddl);
+    assertEquals("Order", parse(ddl).getName());
+    // Nor does one of the root's own full name that it does not refer to.
+    ddl = LogicalTypeToDdlConverter.toDdl(new LogicalType("Order", "shop", alone,
+        Map.of("shop.Order", referred), Set.of("shop.Order"),
+        Map.of("shop.Order", "common.json"), List.of(), Map.of(), Map.of()), true);
+    assertEquals("NAMESPACE shop; STRUCT Order (id STRING); TYPE Order;", ddl);
+  }
+
+  // The root is declared in the script as a named type is: a name that begins with its name
+  // reads as a type nested in it.
+  @Test
+  void aReferredTypeWhoseNameBeginsWithTheRootsReadsBackAsItself() {
+    Schema root = Schema.createStruct(List.of(
+        new Schema.Field("geo", Schema.createNamedTypeRef("Customer.Geo"), 0)));
+    LogicalType lt = new LogicalType("Customer", "shop", root, Map.of(),
+        Set.of("Customer.Geo"), Map.of(), List.of(), Map.of(), Map.of());
+    String ddl = LogicalTypeToDdlConverter.toDdl(lt, true);
+    assertTrue(ddl.startsWith("NAMESPACE shop; USING TYPE Customer.Geo FOR Customer.Geo; "),
+        ddl);
+    assertEquals(Set.of("Customer.Geo"), parse(ddl).getExternalTypes(), ddl);
+    assertRoundTrip(lt);
+    // The root's name may give the namespace too: its declaration is read the same.
+    String qualified = LogicalTypeToDdlConverter.toDdl(new LogicalType("shop.Customer", "shop",
+        root, Map.of(), Set.of("Customer.Geo"), Map.of(), List.of(), Map.of(), Map.of()), true);
+    assertTrue(qualified.startsWith(
+        "NAMESPACE shop; USING TYPE Customer.Geo FOR Customer.Geo; "), qualified);
+    assertEquals(Set.of("Customer.Geo"), parse(qualified).getExternalTypes(), qualified);
+    // A name that only begins with the namespace's letters carries no namespace.
+    String other = LogicalTypeToDdlConverter.toDdl(new LogicalType("shopCustomer", "shop",
+        root, Map.of(), Set.of("Customer.Geo"), Map.of(), List.of(), Map.of(), Map.of()), true);
+    assertFalse(other.contains("USING TYPE Customer.Geo FOR Customer.Geo"), other);
+  }
+
   @Test
   void anAvroUnionDefaultIsItsFirstBranchsLiteralAndRoundTrips() {
     LogicalType original = AvroToLogicalTypeConverter.toLogicalType(new AvroSchema(
@@ -608,5 +801,111 @@ class LogicalTypeToDdlConverterTest {
       assertEquals(!fieldName, !Schema.quoteIdentifierIfNeeded(word).equals(word), word);
     }
     assertTrue(keywords > 50, "keywords found: " + keywords);
+  }
+
+  // -----------------------------------------------------------------------
+  // On one line
+  // -----------------------------------------------------------------------
+
+  @Test
+  void oneLineHasNoneOfTheWritersLineBreaks() {
+    LogicalType lt = parse(
+        "NAMESPACE com.acme;\n"
+            + "ENUM Color ('RED', 'GREEN');\n"
+            + "STRUCT Line (sku STRING NOT NULL, quantity INT NOT NULL, price DECIMAL(8, 2));\n"
+            + "STRUCT Purchase (\n"
+            + "  id BIGINT NOT NULL,\n"
+            + "  color Color,\n"
+            + "  lines ARRAY<Line>,\n"
+            + "  total DECIMAL(10, 2),\n"
+            + "  CONSTRAINT positive CHECK (total > 0) MESSAGE 'must be positive'\n"
+            + ") COMMENT 'A purchase';\n");
+    assertTrue(LogicalTypeToDdlConverter.toDdl(lt).contains("(\n  id BIGINT NOT NULL,\n"));
+    // The root's declaration comes first, as the writer orders them.
+    assertEquals("NAMESPACE com.acme; "
+        + "STRUCT Purchase (id BIGINT NOT NULL, color Color, lines ARRAY<Line>, "
+        + "total DECIMAL(10, 2), CONSTRAINT positive CHECK (total > 0) "
+        + "MESSAGE 'must be positive') COMMENT 'A purchase'; "
+        + "ENUM Color ('RED', 'GREEN'); "
+        + "STRUCT Line (sku STRING NOT NULL, quantity INT NOT NULL, price DECIMAL(8, 2)); "
+        + "TYPE Purchase NOT NULL;",
+        LogicalTypeToDdlConverter.toDdl(lt, true));
+    assertRoundTrip(lt);
+  }
+
+  @Test
+  void oneLineOfAStructWithOnlyATableCheck() {
+    LogicalType lt = parse("STRUCT T (a INT, CHECK (a > 0), CHECK (a < 9));");
+    assertEquals("STRUCT T (a INT, CHECK (a > 0), CHECK (a < 9));",
+        LogicalTypeToDdlConverter.toDdl(lt, true));
+  }
+
+  @Test
+  void oneLineCheckLosesItsLineBreaksAndLineComments() {
+    LogicalType lt = parse(
+        "STRUCT T (\n"
+            + "  a INT,\n"
+            + "  note STRING CHECK (note <> '-- kept' -- gone\n"
+            + "      AND note <> '// kept'),\n"
+            + "  CHECK (a > 0   // gone too\r\n"
+            + "    AND /* kept,\n"
+            + "           joined */ a < 9\n"
+            + "    AND note <> 'two\nlines')\n"
+            + ");\n");
+    String oneLine = LogicalTypeToDdlConverter.toDdl(lt, true);
+    assertEquals("STRUCT T (a INT, "
+        + "note STRING CHECK (note <> '-- kept' AND note <> '// kept'), "
+        + "CHECK (a > 0 AND /* kept, joined */ a < 9 AND note <> 'two\nlines'));", oneLine);
+    // The writer's own form keeps the expressions as they were written.
+    assertTrue(LogicalTypeToDdlConverter.toDdl(lt).contains("-- gone\n      AND"));
+    // Read back, the checks say the same without their comments and line breaks.
+    Schema read = parse(oneLine).getRootSchema();
+    assertEquals("note <> '-- kept' AND note <> '// kept'",
+        read.getFields().get(1).getRules().get(0).getSql());
+    assertEquals("a > 0 AND /* kept, joined */ a < 9 AND note <> 'two\nlines'",
+        read.getRules().get(0).getSql());
+    assertEquals(oneLine, LogicalTypeToDdlConverter.toDdl(parse(oneLine), true));
+    // And they mean the same.
+    assertEquals(lt.getRootSchema().getFields().get(1).getRules().get(0).getExpr(),
+        read.getFields().get(1).getRules().get(0).getExpr());
+    assertEquals(lt.getRootSchema().getRules().get(0).getExpr(),
+        read.getRules().get(0).getExpr());
+  }
+
+  @Test
+  void oneLineCheckKeepsItsPlaceAfterACharacterOfTwoChars() {
+    // One code point and two chars: token indexes count the first, a string's the second.
+    String smile = "\uD83D\uDE00";
+    String three = smile + smile + smile;
+    LogicalType lt = parse(
+        "STRUCT T (\n"
+            + "  a INT,\n"
+            + "  note STRING,\n"
+            + "  CHECK (note <> '" + three + "' AND note <> 'https://'  AND a > 0),\n"
+            + "  CHECK (note <> '" + smile + smile + "' -- gone OR TRUE\n"
+            + "    AND a < 9)\n"
+            + ");\n");
+    String oneLine = LogicalTypeToDdlConverter.toDdl(lt, true);
+    assertEquals("STRUCT T (a INT, note STRING, "
+        + "CHECK (note <> '" + three + "' AND note <> 'https://'  AND a > 0), "
+        + "CHECK (note <> '" + smile + smile + "' AND a < 9));", oneLine);
+    List<Rule> written = lt.getRootSchema().getRules();
+    List<Rule> read = parse(oneLine).getRootSchema().getRules();
+    assertEquals(written.get(0).getExpr(), read.get(0).getExpr());
+    assertEquals(written.get(1).getExpr(), read.get(1).getExpr());
+  }
+
+  @Test
+  void oneLineKeepsALineBreakInsideALiteral() {
+    LogicalType lt = parse(
+        "STRUCT T (\n"
+            + "  a INT COMMENT 'first\nsecond',\n"
+            + "  b STRING DEFAULT 'x\ny',\n"
+            + "  c INT\n"
+            + ");\n");
+    String oneLine = LogicalTypeToDdlConverter.toDdl(lt, true);
+    assertEquals("STRUCT T (a INT COMMENT 'first\nsecond', b STRING DEFAULT 'x\ny', c INT);",
+        oneLine);
+    assertEquals("first\nsecond", parse(oneLine).getRootSchema().getFields().get(0).getDoc());
   }
 }
