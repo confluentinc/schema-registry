@@ -1244,9 +1244,11 @@ public final class TypeAlter {
       added.remove(name);
       dropped.add(name);
       dropped.add(previous);
-      // Given to another attribute earlier in the statement, as in RENAME a TO b, ADD a.
-      if (find(fields, previous) >= 0) {
-        refuseDroppedName(previous);
+      // Given to another attribute earlier in the statement, as in RENAME a TO b, ADD a: in
+      // whatever case, where a statement names columns so.
+      int given = named(fields, previous);
+      if (given >= 0) {
+        refuseDroppedName(fields.get(given).getName());
       }
       setStruct(fields);
       return true;

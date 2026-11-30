@@ -447,6 +447,15 @@ class TypeAlterMoreEdgeCasesTest {
         statements.put(List.of(new DropAttribute("b", false), new RenameAttribute("a", "B")),
             dropped + ", as B; use two statements");
       }
+      // And through a rename, where the name it had is given before the attribute is dropped.
+      if (format != SchemaType.JSON) {
+        statements.put(List.of(new RenameAttribute("a", "x"), new AddAttribute("A", "INT"),
+            new DropAttribute("x", false)), dropped.replace("Attribute b", "Attribute a")
+            + ", as A; use two statements");
+        statements.put(List.of(new RenameAttribute("a", "x"), new RenameAttribute("b", "A"),
+            new DropAttribute("x", false)), dropped.replace("Attribute b", "Attribute a")
+            + ", as A; use two statements");
+      }
       statements.forEach((actions, told) -> assertThatThrownBy(() -> registry.alter(subject,
           columns, actions.toArray(new AlterAction[0]))).as(subject + " " + actions)
           .isInstanceOf(TypeRefusedException.class).hasMessage(told));
@@ -454,6 +463,11 @@ class TypeAlterMoreEdgeCasesTest {
       // An attribute of a type is another of another case, as it is everywhere else.
       registry.alter(subject, new DropAttribute("b", false), new AddAttribute("B", "INT"));
       assertThat(version(subject)).isEqualTo(2);
+      if (format != SchemaType.JSON) {
+        registry.alter(subject, new RenameAttribute("a", "x"), new AddAttribute("A", "INT"),
+            new DropAttribute("x", false));
+        assertThat(version(subject)).isEqualTo(3);
+      }
     }
   }
 
