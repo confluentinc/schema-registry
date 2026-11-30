@@ -17,6 +17,7 @@
 package io.confluent.kafka.schemaregistry.type.logical;
 
 import com.google.protobuf.ByteString;
+import io.confluent.kafka.schemaregistry.type.logical.generated.LogicalTypesLexer;
 import io.confluent.kafka.schemaregistry.type.logical.protobuf.LogicalTypeToProtoConverter;
 import io.confluent.kafka.schemaregistry.type.logical.protobuf.ProtoToLogicalTypeConverter;
 import java.time.Instant;
@@ -33,6 +34,11 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.regex.Pattern;
+import org.antlr.v4.runtime.CharStream;
+import org.antlr.v4.runtime.CharStreams;
+import org.antlr.v4.runtime.Token;
+import org.antlr.v4.runtime.misc.Interval;
 
 /**
  * Emits a {@link LogicalType} as DDL text — the inverse of
@@ -69,11 +75,29 @@ public final class LogicalTypeToDdlConverter {
   // Schema.quoteIdentifierIfNeeded so this emitter and Schema.toDdl share
   // a single source of truth. Removed the local RESERVED_KEYWORDS list.
 
+  // A line break, with the space around it. Space is tried once, from where it starts, so a
+  // long run of it costs no more than its length.
+  private static final Pattern LINE_BREAK =
+      Pattern.compile("(?<![ \\t])[ \\t]*+[\\r\\n]+[ \\t\\r\\n]*");
+
   private LogicalTypeToDdlConverter() {
   }
 
   public static String toDdl(LogicalType logicalType) {
-    return new Printer(logicalType).script();
+    return toDdl(logicalType, false);
+  }
+
+  /**
+   * The DDL, with {@code oneLine} written with none of the writer's line breaks: statements
+   * follow each other after {@code "; "}, and a struct's body is written inline.
+   *
+   * <p>On one line, a CHECK's expression is written without its own line breaks and line
+   * comments, which could not stay on one line. Read back, such a CHECK has that text and means
+   * the same; the rest of the type is as it was. A line break inside a string literal or a
+   * quoted name is part of its value and is kept, so only such a script has more than one line.
+   */
+  public static String toDdl(LogicalType logicalType, boolean oneLine) {
+    return new Printer(logicalType, oneLine).script();
   }
 
   private static final class Printer {
@@ -84,17 +108,35 @@ public final class LogicalTypeToDdlConverter {
     // their output landing in the outer accumulator. Restored in a
     // try/finally.
     private StringBuilder sb = new StringBuilder();
+    private final boolean oneLine;
+    // The types a script with a namespace refers to whose names it would read as its own, each
+    // aliased to itself so that its name is read as written: one of no namespace, and one
+    // whose name begins with that of a type the script declares, which reads as nested in it.
+    private final Set<String> topLevel = new LinkedHashSet<>();
 
-    Printer(LogicalType lt) {
+    Printer(LogicalType lt, boolean oneLine) {
       this.lt = lt;
+      this.oneLine = oneLine;
       this.localNames = lt.getNamedTypes().keySet();
+      String ns = lt.getNamespace();
+      if (ns != null && !ns.isEmpty()) {
+        for (String external : collectExternalRefs()) {
+          if (lt.getExternalImports().containsKey(external)) {
+            continue;
+          }
+          if (!external.contains(".")
+              || !external.startsWith(ns + ".") && readsAsNested(external, ns)) {
+            topLevel.add(external);
+          }
+        }
+      }
     }
 
     String script() {
       if (lt.getNamespace() != null) {
         sb.append("NAMESPACE ")
             .append(qualifiedName(lt.getNamespace()))
-            .append(";\n");
+            .append(endOfStatement());
       }
 
       // USING TYPE declarations: external-ness is inferred on read-back from
@@ -112,7 +154,14 @@ public final class LogicalTypeToDdlConverter {
         // namespace-qualified, and re-parsing applies the namespace again.
         sb.append("USING TYPE ").append(qualifiedName(displayName(e.getKey())))
             .append(" FOR REF ").append(stringLiteral(e.getValue()))
-            .append(";\n");
+            .append(endOfStatement());
+      }
+      // A type of no namespace, named in a script that has one, would read back as a type of
+      // the script's namespace. Aliased to itself, its name is taken as written.
+      for (String external : topLevel) {
+        sb.append("USING TYPE ").append(qualifiedName(external))
+            .append(" FOR ").append(qualifiedName(external))
+            .append(endOfStatement());
       }
 
       // A named inline root (bare STRUCT/ENUM carrying LogicalType.name — e.g. a Protobuf message
@@ -146,7 +195,7 @@ public final class LogicalTypeToDdlConverter {
               && lt.getName() != null;
       boolean rootIsNamedInline = rootIsBareNamed && !namedTypeKeyExistsForRoot(lt.getName());
       if (rootIsNamedInline) {
-        printCreateType(lt.getName(), root);
+        printCreateType(rootName(), root);
       }
 
       // Peer named-type declarations (`STRUCT <name> (...)` / `ENUM <name> (...)`), LOCAL types
@@ -169,7 +218,7 @@ public final class LogicalTypeToDdlConverter {
       boolean severalStructs = topLevelLocalStructs()
           + (rootIsNamedInline && root.getType() == Schema.Type.STRUCT ? 1 : 0) > 1;
       if (severalMessages) {
-        return sb.toString();
+        return written();
       }
       if (rootIsNamedInline) {
         // Force the root with an explicit trailing TYPE in two cases:
@@ -179,19 +228,28 @@ public final class LogicalTypeToDdlConverter {
         //     (ambient), so without the explicit TYPE the root's nullability would be lost.
         // The trailing TYPE carries the nullability marker the bare declaration cannot.
         if (inlineRootReferencedByPeer() || root.isNullable() || severalStructs) {
-          sb.append("TYPE ").append(qualifiedName(lt.getName()));
+          sb.append("TYPE ").append(qualifiedName(rootName()));
           if (!root.isNullable()) {
             sb.append(" NOT NULL");
           }
-          sb.append(";\n");
+          sb.append(endOfStatement());
         }
       } else if (!sugarWouldInferRoot() || severalStructs) {
         // Trailing `TYPE <typeExpr>` for a root not emitted as a named declaration, omitted when
         // the visitor's auto-detect would produce the same root from the declarations alone.
-        sb.append("TYPE ").append(typeExpr(root)).append(";\n");
+        sb.append("TYPE ").append(typeExpr(root)).append(endOfStatement());
       }
 
-      return sb.toString();
+      return written();
+    }
+
+    private String endOfStatement() {
+      return oneLine ? "; " : ";\n";
+    }
+
+    // The script; on one line, without the space after its last statement.
+    private String written() {
+      return oneLine ? sb.toString().stripTrailing() : sb.toString();
     }
 
     // ---------------------------------------------------------------------
@@ -214,7 +272,7 @@ public final class LogicalTypeToDdlConverter {
                   + " for '" + name + "'");
       }
       appendCommentTagsParams(body);
-      sb.append(";\n");
+      sb.append(endOfStatement());
     }
 
     private void appendStructBody(Schema struct, String indent) {
@@ -222,7 +280,7 @@ public final class LogicalTypeToDdlConverter {
       List<Rule> tableRules = struct.getRules();
       // Use the multi-line shape if there are any table-level CHECKs, regardless
       // of field count — table CHECKs read clearly on their own line.
-      boolean multiline = fields.size() > 2 || !tableRules.isEmpty();
+      boolean multiline = !oneLine && (fields.size() > 2 || !tableRules.isEmpty());
       int totalItems = fields.size() + tableRules.size();
       if (!multiline) {
         sb.append("(");
@@ -231,6 +289,13 @@ public final class LogicalTypeToDdlConverter {
             sb.append(", ");
           }
           appendField(fields.get(i));
+        }
+        // Only on one line: a table-level CHECK otherwise makes the body multi-line.
+        for (int i = 0; i < tableRules.size(); i++) {
+          if (i > 0 || !fields.isEmpty()) {
+            sb.append(", ");
+          }
+          appendCheckRule(tableRules.get(i));
         }
         sb.append(")");
       } else {
@@ -309,16 +374,63 @@ public final class LogicalTypeToDdlConverter {
 
     /**
      * Emit one CHECK clause: {@code [CONSTRAINT name] CHECK (sql) [MESSAGE 'doc']}.
-     * Uses {@link Rule#getSql()} verbatim for lossless DDL round-trip.
+     * Uses {@link Rule#getSql()} verbatim for lossless DDL round-trip, unless on one line.
      */
     private void appendCheckRule(Rule rule) {
       if (rule.getName() != null) {
         sb.append("CONSTRAINT ").append(identifier(rule.getName())).append(' ');
       }
-      sb.append("CHECK (").append(rule.getSql()).append(')');
+      sb.append("CHECK (").append(oneLine ? onOneLine(rule.getSql()) : rule.getSql())
+          .append(')');
       if (rule.getDoc() != null) {
         sb.append(" MESSAGE ").append(stringLiteral(rule.getDoc()));
       }
+    }
+
+    /**
+     * A CHECK's expression without line breaks: outside its string literals and quoted names,
+     * which the lexer finds, a line comment goes and a line break with the space around it
+     * becomes one space.
+     */
+    private static String onOneLine(String sql) {
+      if (sql.indexOf('\n') < 0 && sql.indexOf('\r') < 0 && !sql.contains("--")
+          && !sql.contains("//")) {
+        return sql;
+      }
+      // Read from the stream: a token's indexes count code points, as it does.
+      CharStream chars = CharStreams.fromString(sql);
+      LogicalTypesLexer lexer = new LogicalTypesLexer(chars);
+      lexer.removeErrorListeners();
+      StringBuilder line = new StringBuilder();
+      int at = 0;
+      for (Token t = lexer.nextToken(); t.getType() != Token.EOF; t = lexer.nextToken()) {
+        line.append(betweenTokens(chars.getText(Interval.of(at, t.getStartIndex() - 1))))
+            .append(t.getText());
+        at = t.getStopIndex() + 1;
+      }
+      return line.append(betweenTokens(chars.getText(Interval.of(at, chars.size() - 1))))
+          .toString().strip();
+    }
+
+    // What the lexer skips between two tokens: space and comments, and no literal.
+    private static String betweenTokens(String gap) {
+      StringBuilder kept = new StringBuilder();
+      for (int i = 0; i < gap.length(); i++) {
+        if (gap.startsWith("/*", i)) {
+          int end = gap.indexOf("*/", i + 2);
+          end = end < 0 ? gap.length() : end + 2;
+          kept.append(gap, i, end);
+          i = end - 1;
+        } else if (gap.startsWith("--", i) || gap.startsWith("//", i)) {
+          // To the end of its line, whose break stays.
+          while (i + 1 < gap.length() && "\r\n".indexOf(gap.charAt(i + 1)) < 0) {
+            i++;
+          }
+        } else {
+          kept.append(gap.charAt(i));
+        }
+      }
+      return LINE_BREAK.matcher(kept).replaceAll(" ");
     }
 
     private void appendBranch(Schema.UnionBranch branch) {
@@ -510,11 +622,33 @@ public final class LogicalTypeToDdlConverter {
      * in which case emitting the root as a named declaration would duplicate it on parse.
      */
     private boolean namedTypeKeyExistsForRoot(String rootName) {
-      if (lt.getNamedTypes().containsKey(rootName)) {
+      String ns = lt.getNamespace();
+      boolean namespaced = ns != null && !ns.isEmpty();
+      // The name the root is declared by, without the namespace it may carry, and the name
+      // that declaration reads as: a dotted one as written, any other in the namespace. A
+      // type of that name, declared or only referred to, is that very type to the reader.
+      String bare = namespaced && rootName.startsWith(ns + ".")
+          ? rootName.substring(ns.length() + 1) : rootName;
+      // A dotted name under a type the script declares reads as nested in it, which no root is.
+      if (bare.contains(".") && hasLocalParentPrefix(bare, ns)) {
         return true;
       }
-      String ns = lt.getNamespace();
-      return ns != null && lt.getNamedTypes().containsKey(ns + "." + rootName);
+      String own = namespaced && !bare.contains(".") ? ns + "." + bare : rootName;
+      // One the type refers to, that is: a reference it makes no use of is not written.
+      if (lt.getNamedTypes().containsKey(own) && !lt.getExternalTypes().contains(own)
+          || collectExternalRefs().contains(own)) {
+        return true;
+      }
+      // Only a bare name is read with the namespace, and so set beside the bare names.
+      if (!namespaced || bare.contains(".")) {
+        return false;
+      }
+      // Under a namespace the bare name is another type's. One the script declares takes it,
+      // and so does one bound to a reference, whose name is read with the namespace; any
+      // other it refers to is aliased to itself, and the root is named with its namespace.
+      return lt.getNamedTypes().containsKey(bare) && !lt.getExternalTypes().contains(bare)
+          || lt.getExternalImports().containsKey(bare)
+            && collectExternalRefs().contains(bare);
     }
 
     /**
@@ -659,10 +793,40 @@ public final class LogicalTypeToDdlConverter {
         return fqn;
       }
       String relative = fqn.substring(ns.length() + 1);
+      // Bare, the name is the type of no namespace that is aliased to itself.
+      if (topLevel.contains(relative)) {
+        return fqn;
+      }
       if (!relative.contains(".") || hasLocalParentPrefix(relative, ns)) {
         return relative;
       }
       return fqn;
+    }
+
+    // Whether the reader takes a dotted name for a type nested in one the script declares: a
+    // local named type, or the root written as a declaration, which is in neither map.
+    private boolean readsAsNested(String name, String ns) {
+      if (hasLocalParentPrefix(name, ns)) {
+        return true;
+      }
+      Schema root = lt.getRootSchema();
+      if (lt.getName() == null || root == null || root.getType() != Schema.Type.STRUCT
+          && root.getType() != Schema.Type.ENUM) {
+        return false;
+      }
+      // The root's name as its declaration is read: without the namespace it may carry.
+      String rootName = lt.getName();
+      if (ns != null && !ns.isEmpty() && rootName.startsWith(ns + ".")) {
+        rootName = rootName.substring(ns.length() + 1);
+      }
+      return name.startsWith(rootName + ".");
+    }
+
+    // The name the root is declared by and named by a trailing TYPE: with its namespace when
+    // its bare name is aliased to the type of no namespace.
+    private String rootName() {
+      return topLevel.contains(lt.getName()) ? lt.getNamespace() + "." + lt.getName()
+          : lt.getName();
     }
 
     /**
