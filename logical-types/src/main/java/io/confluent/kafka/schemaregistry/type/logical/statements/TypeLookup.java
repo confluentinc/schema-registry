@@ -20,6 +20,7 @@ import io.confluent.kafka.schemaregistry.ParsedSchema;
 import io.confluent.kafka.schemaregistry.client.SchemaMetadata;
 import io.confluent.kafka.schemaregistry.client.rest.entities.Config;
 import io.confluent.kafka.schemaregistry.type.logical.LogicalType;
+import java.io.UncheckedIOException;
 import java.util.List;
 
 /**
@@ -35,7 +36,11 @@ public interface TypeLookup {
   /** A version of a subject, soft-deleted or not, or null if there is none. */
   SchemaMetadata version(String subject, int version);
 
-  /** A stored version's schema, parsed in its subject's context with its references. */
+  /**
+   * A stored version's schema, parsed in its subject's context with its references and with
+   * the version's metadata and rule set: what a schema's text does not hold is read from them,
+   * as the names of an Avro root union's branches.
+   */
   ParsedSchema parse(SchemaMetadata version);
 
   /** A subject's version numbers, the soft-deleted ones too if asked; none if it has none. */
@@ -43,6 +48,9 @@ public interface TypeLookup {
 
   /**
    * The logical type of a stored version, as the registry gives it for {@code format=logical}.
+   * A registry that could not be reached throws an {@link UncheckedIOException}: a referred
+   * version that cannot be read as a type is left out of what a statement is judged by, and
+   * one that could not be asked for fails the statement.
    */
   LogicalType logicalType(String subject, SchemaMetadata version);
 
