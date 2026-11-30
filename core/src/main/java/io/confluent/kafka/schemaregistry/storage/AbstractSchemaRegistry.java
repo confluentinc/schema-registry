@@ -15,6 +15,7 @@
 
 package io.confluent.kafka.schemaregistry.storage;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import com.github.benmanes.caffeine.cache.LoadingCache;
 import com.google.common.collect.Sets;
@@ -59,6 +60,7 @@ import io.confluent.kafka.schemaregistry.client.rest.entities.requests.ModeUpdat
 import io.confluent.kafka.schemaregistry.client.rest.entities.requests.RegisterSchemaRequest;
 import io.confluent.kafka.schemaregistry.client.rest.entities.requests.TagSchemaRequest;
 import io.confluent.kafka.schemaregistry.client.rest.exceptions.IllegalPropertyException;
+import io.confluent.kafka.schemaregistry.exceptions.AssociationBatchLimitExceededException;
 import io.confluent.kafka.schemaregistry.exceptions.AssociationForResourceExistsException;
 import io.confluent.kafka.schemaregistry.exceptions.AssociationForSubjectExistsException;
 import io.confluent.kafka.schemaregistry.exceptions.AssociationFrozenException;
@@ -89,6 +91,7 @@ import io.confluent.kafka.schemaregistry.rest.handlers.CompositeUpdateRequestHan
 import io.confluent.kafka.schemaregistry.rest.handlers.UpdateRequestHandler;
 import io.confluent.kafka.schemaregistry.storage.encoder.MetadataEncoderService;
 import io.confluent.kafka.schemaregistry.storage.exceptions.StoreException;
+import io.confluent.kafka.schemaregistry.utils.JacksonMapper;
 import io.confluent.kafka.schemaregistry.utils.QualifiedSubject;
 import io.confluent.rest.NamedURI;
 import io.confluent.rest.RestConfig;
@@ -2272,6 +2275,12 @@ public abstract class AbstractSchemaRegistry implements SchemaRegistry,
     return null;
   }
 
+  /**
+   * {@inheritDoc}
+   *
+   * <p>Governed by {@link SchemaRegistryConfig#SCHEMA_REJECT_EMPTY_SUBJECT_CONFIG}, which despite
+   * its name also gates the pure-wildcard ({@code *}) subject, not just the empty-string subject.
+   */
   @Override
   public boolean allowEmptySubject() {
     return !config().getBoolean(SchemaRegistryConfig.SCHEMA_REJECT_EMPTY_SUBJECT_CONFIG);
@@ -2748,6 +2757,8 @@ public abstract class AbstractSchemaRegistry implements SchemaRegistry,
       List<String> errorLogs = isCompatible(qualifiedSubject,
           toSchemaWithTags(qualifiedSubject, schema), previousSchemas, normalize);
       if (!errorLogs.isEmpty()) {
+        log.warn("Rejected association schema registration for subject '{}': {}",
+            qualifiedSubject, errorLogs);
         throw new IncompatibleSchemaException(errorLogs.toString());
       }
     }
@@ -2903,27 +2914,72 @@ public abstract class AbstractSchemaRegistry implements SchemaRegistry,
       String resourceId, String resourceType, List<String> associationTypes,
       boolean cascadeLifecycle, boolean dryRun)
       throws SchemaRegistryException {
-    List<Association> associations = getAssociationsByResourceId(resourceId,
-        resourceType, associationTypes, null);
-    for (Association association : associations) {
-      checkDeleteAssociation(association, cascadeLifecycle);
-    }
+    List<Association> associations = validateDeleteAssociations(
+        resourceId, resourceType, associationTypes, cascadeLifecycle);
     if (dryRun) {
       return;
     }
     for (Association association : associations) {
       deleteAssociationEntry(association);
-      String unqualifiedSubject = association.getSubject();
-      QualifiedSubject qs = QualifiedSubject.createFromUnqualified(tenant(), unqualifiedSubject);
-      String qualifiedSubject = qs.toQualifiedSubject();
-      Mode subjectMode = getModeInScope(qualifiedSubject);
-      if (subjectMode != Mode.IMPORT
-          && cascadeLifecycle
-          && association.getLifecycle() == LifecyclePolicy.STRONG) {
-        deleteSubject(qualifiedSubject, false);
-        deleteSubject(qualifiedSubject, true);
+      String qualifiedSubject = subjectToCascadeDelete(association, cascadeLifecycle);
+      if (qualifiedSubject != null) {
+        cascadeDeleteSubject(qualifiedSubject);
       }
     }
+  }
+
+  /**
+   * Returns the associations to delete for a resource, after checking that every one of them
+   * can be deleted. Shared by the synchronous and asynchronous delete paths.
+   */
+  protected List<Association> validateDeleteAssociations(
+      String resourceId, String resourceType, List<String> associationTypes,
+      boolean cascadeLifecycle)
+      throws SchemaRegistryException {
+    List<Association> associations = getAssociationsByResourceId(resourceId,
+        resourceType, associationTypes, null);
+    for (Association association : associations) {
+      checkDeleteAssociation(association, cascadeLifecycle);
+    }
+    return associations;
+  }
+
+  /**
+   * Deletes the associations for a resource and leaves any cascaded subject deletes to run in
+   * the background. The caller holds the store lock for the resource's tenant
+   * ({@code lockFor(subject)} or {@code lockForAssociation(context)}). By default there is no
+   * background executor, so this deletes everything synchronously. Subclasses that want
+   * background deletes must override this method and provide their own executor.
+   */
+  protected void deleteAssociationsAndQueueCascade(
+      String resourceId, String resourceType, List<String> associationTypes,
+      boolean cascadeLifecycle)
+      throws SchemaRegistryException {
+    deleteAssociations(resourceId, resourceType, associationTypes, cascadeLifecycle, false);
+  }
+
+  /**
+   * Returns the qualified subject that should be deleted along with the given association,
+   * or null if the subject should be kept.
+   */
+  protected String subjectToCascadeDelete(Association association, boolean cascadeLifecycle)
+      throws SchemaRegistryException {
+    if (!cascadeLifecycle || association.getLifecycle() != LifecyclePolicy.STRONG) {
+      return null;
+    }
+    String unqualifiedSubject = association.getSubject();
+    QualifiedSubject qs = QualifiedSubject.createFromUnqualified(tenant(), unqualifiedSubject);
+    String qualifiedSubject = qs.toQualifiedSubject();
+    if (getModeInScope(qualifiedSubject) == Mode.IMPORT) {
+      return null;
+    }
+    return qualifiedSubject;
+  }
+
+  protected void cascadeDeleteSubject(String qualifiedSubject)
+      throws SchemaRegistryException {
+    deleteSubject(qualifiedSubject, false);
+    deleteSubject(qualifiedSubject, true);
   }
 
   private void collectSchemas(AssociationResponse response, Map<String, Schema> schemas) {
@@ -2939,6 +2995,7 @@ public abstract class AbstractSchemaRegistry implements SchemaRegistry,
   public AssociationBatchResponse batchGetAssociations(
       boolean includeSchemas, AssociationBatchGetRequest request)
       throws SchemaRegistryException {
+    checkAssociationBatchGetLimits(request);
     metricsContainer.getAssociationBatchGetBatchSize().record(request.getRequests().size());
     List<AssociationResult> results = new ArrayList<>();
     for (AssociationGetRequest query : request.getRequests()) {
@@ -3006,6 +3063,63 @@ public abstract class AbstractSchemaRegistry implements SchemaRegistry,
     return new AssociationBatchResponse(results);
   }
 
+  private static String resourceTypeOrDefault(String resourceType) {
+    return resourceType == null || resourceType.isEmpty()
+        ? AssociationOpRequest.TOPIC_RESOURCE_TYPE
+        : resourceType;
+  }
+
+  private List<Association> getAssociationsForQuery(AssociationGetRequest query)
+      throws SchemaRegistryException {
+    String resourceType = resourceTypeOrDefault(query.getResourceType());
+    List<String> associationTypes = query.getAssociationTypes() != null
+        ? query.getAssociationTypes()
+        : Collections.emptyList();
+    String resourceId = query.getResourceId();
+    if (resourceId != null && !resourceId.isEmpty()) {
+      return getAssociationsByResourceId(
+          resourceId, resourceType, associationTypes, query.getLifecycle());
+    }
+    return getAssociationsByResourceName(
+        query.getResourceName(), query.getResourceNamespace(),
+        resourceType, associationTypes, query.getLifecycle());
+  }
+
+  void checkAssociationBatchGetLimits(AssociationBatchGetRequest request)
+      throws SchemaRegistryException {
+    if (!config().associationBatchGetLimitsEnabled()) {
+      return;
+    }
+    long requestPayloadBytes = jsonPayloadSize(request);
+    long maxBatchBytes = config().maxAssociationGetBatchPayloadBytes();
+    if (requestPayloadBytes > maxBatchBytes) {
+      throw new AssociationBatchLimitExceededException(String.format(
+          "Associations batchGet request has a payload size of %d bytes, exceeding the"
+              + " configured maximum of %d bytes per batch", requestPayloadBytes, maxBatchBytes));
+    }
+
+    // Only associations that exist count, and the lookups stop as soon as the limit is passed.
+    int maxNum = config().maxAssociationNumPerGetBatch();
+    int numAssociations = 0;
+    for (AssociationGetRequest query : request.getRequests()) {
+      // Invalid entries look nothing up; the main loop reports them as per-entry errors.
+      if (query == null) {
+        continue;
+      }
+      try {
+        query.validate();
+      } catch (IllegalPropertyException e) {
+        continue;
+      }
+      numAssociations += getAssociationsForQuery(query).size();
+      if (numAssociations > maxNum) {
+        throw new AssociationBatchLimitExceededException(String.format(
+            "Associations batchGet request retrieves at least %d associations, exceeding the"
+                + " configured maximum of %d associations per batch", numAssociations, maxNum));
+      }
+    }
+  }
+
   private void recordAssociationBatchMetrics(
       List<AssociationResult> results,
       SchemaRegistryMetric successMetric,
@@ -3020,7 +3134,9 @@ public abstract class AbstractSchemaRegistry implements SchemaRegistry,
   }
 
   public AssociationBatchResponse mutateAssociations(
-      String context, boolean dryRun, AssociationBatchRequest request) {
+      String context, boolean dryRun, AssociationBatchRequest request)
+      throws SchemaRegistryException {
+    checkAssociationBatchMutateLimits(dryRun, request);
     List<AssociationResult> results = new ArrayList<>();
     for (AssociationOpRequest req : request.getRequests()) {
       if (req.getError() != null) {
@@ -3042,12 +3158,23 @@ public abstract class AbstractSchemaRegistry implements SchemaRegistry,
           if (!(op instanceof AssociationCreateOrUpdateOp)) {
             if (op instanceof AssociationDeleteOp) {
               AssociationDeleteOp deleteOp = (AssociationDeleteOp) op;
-              deleteAssociations(
-                  req.getResourceId(),
-                  req.getResourceType(),
-                  Collections.singletonList(deleteOp.getAssociationType()),
-                  Boolean.TRUE.equals(deleteOp.getCascadeLifecycle()), dryRun
-              );
+              // An async delete still deletes the association entries here, but leaves its
+              // cascaded subject deletes to run in the background
+              if (Boolean.TRUE.equals(deleteOp.getAsync()) && !dryRun) {
+                deleteAssociationsAndQueueCascade(
+                    req.getResourceId(),
+                    req.getResourceType(),
+                    Collections.singletonList(deleteOp.getAssociationType()),
+                    Boolean.TRUE.equals(deleteOp.getCascadeLifecycle())
+                );
+              } else {
+                deleteAssociations(
+                    req.getResourceId(),
+                    req.getResourceType(),
+                    Collections.singletonList(deleteOp.getAssociationType()),
+                    Boolean.TRUE.equals(deleteOp.getCascadeLifecycle()), dryRun
+                );
+              }
               metricsContainer.getAssociationBatchMutateDelete().record();
             }
             index++;
@@ -3161,6 +3288,90 @@ public abstract class AbstractSchemaRegistry implements SchemaRegistry,
         metricsContainer.getAssociationBatchMutateSuccess(),
         metricsContainer.getAssociationBatchMutateFailure());
     return new AssociationBatchResponse(results);
+  }
+
+  void checkAssociationBatchMutateLimits(boolean dryRun, AssociationBatchRequest request)
+      throws SchemaRegistryException {
+    if (!config().associationBatchMutateLimitsEnabled()) {
+      return;
+    }
+    long requestPayloadBytes = jsonPayloadSize(request);
+    long maxBatchBytes = config().maxAssociationMutateBatchPayloadBytes();
+    if (requestPayloadBytes > maxBatchBytes) {
+      throw new AssociationBatchLimitExceededException(String.format(
+          "Associations batchMutate request has a payload size of %d bytes, exceeding the"
+              + " configured maximum of %d bytes per batch", requestPayloadBytes, maxBatchBytes));
+    }
+
+    // Invalid entries are not counted; the main loop reports them as per-entry errors.
+    List<AssociationOpRequest> validRequests = new ArrayList<>();
+    for (AssociationOpRequest req : request.getRequests()) {
+      if (req.getError() != null) {
+        continue;
+      }
+      try {
+        req.validate(dryRun);
+      } catch (RuntimeException e) {
+        continue;
+      }
+      validRequests.add(req);
+    }
+
+    // CREATE and UPSERT counts need no cache lookups, so they are checked before any DELETE is
+    // looked up.
+    checkMutateOpCount(
+        validRequests, OpType.CREATE, config().maxAssociationNumCreatePerMutateBatch());
+    checkMutateOpCount(
+        validRequests, OpType.UPSERT, config().maxAssociationNumUpsertPerMutateBatch());
+
+    // Only DELETEs of associations that exist count, and the lookups stop as soon as the limit
+    // is passed.
+    int maxDeletes = config().maxAssociationNumDeletePerMutateBatch();
+    int numDeletes = 0;
+    for (AssociationOpRequest req : validRequests) {
+      for (AssociationOp op : req.getAssociations()) {
+        if (!(op instanceof AssociationDeleteOp)) {
+          continue;
+        }
+        numDeletes += getAssociationsByResourceId(
+            req.getResourceId(), req.getResourceType(),
+            Collections.singletonList(((AssociationDeleteOp) op).getAssociationType()),
+            null).size();
+        if (numDeletes > maxDeletes) {
+          throw new AssociationBatchLimitExceededException(String.format(
+              "Associations batchMutate request has at least %d DELETE operations on existing"
+                  + " associations, exceeding the configured maximum of %d DELETE operations"
+                  + " per batch", numDeletes, maxDeletes));
+        }
+      }
+    }
+  }
+
+  private static void checkMutateOpCount(
+      List<AssociationOpRequest> requests, OpType opType, int maxOps)
+      throws AssociationBatchLimitExceededException {
+    int numOps = 0;
+    for (AssociationOpRequest req : requests) {
+      for (AssociationOp op : req.getAssociations()) {
+        if (op.getType() == opType) {
+          numOps++;
+        }
+      }
+    }
+    if (numOps > maxOps) {
+      throw new AssociationBatchLimitExceededException(String.format(
+          "Associations batchMutate request has %d %s operations, exceeding the configured"
+              + " maximum of %d %s operations per batch", numOps, opType, maxOps, opType));
+    }
+  }
+
+  private static long jsonPayloadSize(Object obj) {
+    try {
+      return JacksonMapper.INSTANCE.writeValueAsBytes(obj).length;
+    } catch (JsonProcessingException e) {
+      throw new IllegalStateException(
+          "Unexpected error measuring payload size of an already-deserialized object", e);
+    }
   }
 
   // --------------- Association query methods ---------------
