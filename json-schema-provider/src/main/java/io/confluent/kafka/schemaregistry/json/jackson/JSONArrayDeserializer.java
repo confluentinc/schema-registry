@@ -85,7 +85,7 @@ public class JSONArrayDeserializer extends StdDeserializer<JSONArray> {
           // Note: added conversion of byte[]
           Object o = p.getEmbeddedObject();
           if (o instanceof byte[]) {
-            o = p.getText();
+            o = ctxt.getBase64Variant().encode((byte[]) o);
           }
           array.put(o);
           continue;
