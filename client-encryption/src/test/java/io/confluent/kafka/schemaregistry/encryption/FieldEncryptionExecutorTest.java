@@ -2568,6 +2568,14 @@ public abstract class FieldEncryptionExecutorTest {
     assertEquals(new ObjectMapper().readTree("[\"secret\"]"), read.get("profile"));
   }
 
+  @Test
+  public void testKafkaJsonSchemaSerializerJavaArrayUnderObjectKeywords() throws Exception {
+    // A bean's array is not an object, so object keywords with no type leave it alone
+    byte[] bytes = serializeArrayHolder("{\"minProperties\": 1, \"confluent:tags\": [\"PII\"]}");
+    JsonNode read = (JsonNode) jsonSchemaDeserializer.deserialize(topic, new RecordHeaders(), bytes);
+    assertEquals(new ObjectMapper().readTree("[\"secret\"]"), read.get("profile"));
+  }
+
   @SuppressWarnings("unchecked")
   private byte[] serializeArrayHolder(String profileSchema) throws Exception {
     JsonSchema jsonSchema = new JsonSchema(variantSchema(profileSchema));

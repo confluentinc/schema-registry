@@ -1417,7 +1417,7 @@ public class JsonSchema implements ParsedSchema {
     if (value instanceof CharSequence || value instanceof Number || value instanceof Boolean) {
       return false;
     }
-    return !(value instanceof Iterable || value instanceof byte[] || value instanceof Enum);
+    return !(value instanceof Iterable || value.getClass().isArray() || value instanceof Enum);
   }
 
   // Every tree node is iterable, so a tree value is an array only if it is an array node
