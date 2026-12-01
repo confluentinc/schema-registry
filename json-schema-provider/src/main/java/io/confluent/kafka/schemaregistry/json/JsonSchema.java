@@ -1310,7 +1310,7 @@ public class JsonSchema implements ParsedSchema {
       // A branch that says nothing about this value is skipped when another branch types it
       boolean typed = valid.stream().anyMatch(s -> isConcrete(resolveReferences(s), original));
       for (Schema subschema : valid) {
-        if (typed && isVacuous(resolveReferences(subschema), message)) {
+        if (typed && isVacuous(resolveReferences(subschema), original)) {
           continue;
         }
         message = toTransformedMessage(ctx, subschema, path, message, transform);
@@ -1324,12 +1324,17 @@ public class JsonSchema implements ParsedSchema {
         log.warn("Object does not match an array schema");
         return message;
       }
-      ArraySchema arraySchema = (ArraySchema) schema;
+      Schema subschema = ((ArraySchema) schema).getAllItemSchema();
+      if (subschema == null) {
+        // No schema is declared for every item, so a rule gets the array whole
+        return ((Iterable<?>) message).iterator().hasNext()
+            ? transformLeaf(ctx, fieldCtx, message, transform)
+            : message;
+      }
       List<Object> result = new ArrayList<>();
       int i = 0;
       for (Object o : (Iterable<?>) message) {
-        result.add(toTransformedMessage(
-            ctx, itemSchema(arraySchema, i), path + "[" + i + "]", o, transform));
+        result.add(toTransformedMessage(ctx, subschema, path + "[" + i + "]", o, transform));
         i++;
       }
       return result;
@@ -1404,21 +1409,6 @@ public class JsonSchema implements ParsedSchema {
 
   private static final Schema EMPTY_SCHEMA = EmptySchema.builder().build();
 
-  // The schema of an array's element: the one for all items, else the tuple's, else the one
-  // for additional items. An element with none of them is unconstrained.
-  private static Schema itemSchema(ArraySchema schema, int index) {
-    Schema all = schema.getAllItemSchema();
-    if (all != null) {
-      return all;
-    }
-    List<Schema> tuple = schema.getItemSchemas();
-    if (tuple != null && index < tuple.size()) {
-      return tuple.get(index);
-    }
-    Schema additional = schema.getSchemaOfAdditionalItems();
-    return additional != null ? additional : EMPTY_SCHEMA;
-  }
-
   private static boolean isEmptyObject(Object value) {
     if (value instanceof ObjectNode) {
       return ((ObjectNode) value).isEmpty();
@@ -1458,7 +1448,9 @@ public class JsonSchema implements ParsedSchema {
     }
     CombinedSchema combined = (CombinedSchema) schema;
     return combined.getCriterion().equals(CombinedSchema.ALL_CRITERION)
-        && combined.getSubschemas().stream().allMatch(JsonSchema::isTypelessConstraint);
+        && combined.getSubschemas().stream()
+            .map(JsonSchema::resolveReferences)
+            .allMatch(JsonSchema::isTypelessConstraint);
   }
 
   // A schema with no type that holds only constraints on a number, an array or an object
@@ -1776,10 +1768,7 @@ public class JsonSchema implements ParsedSchema {
       return false;
     }
     if (schema instanceof ArraySchema) {
-      ArraySchema array = (ArraySchema) schema;
-      return array.getAllItemSchema() != null
-          || array.getItemSchemas() != null
-          || array.getSchemaOfAdditionalItems() != null;
+      return ((ArraySchema) schema).getAllItemSchema() != null;
     }
     return !(schema instanceof ObjectSchema && isMap((ObjectSchema) schema));
   }
@@ -2018,7 +2007,13 @@ public class JsonSchema implements ParsedSchema {
         }
 
         private void addArrayValue(ArrayNode arrayNode, Object value) {
-          if (value instanceof JsonNode) {
+          if (value == null) {
+            arrayNode.addNull();
+          } else if (value instanceof List) {
+            // A nested array comes back from the walk as a list
+            ArrayNode nested = arrayNode.addArray();
+            ((List<?>) value).forEach(v -> addArrayValue(nested, v));
+          } else if (value instanceof JsonNode) {
             arrayNode.add((JsonNode) value);
           } else if (value instanceof Boolean) {
             arrayNode.add((Boolean) value);
