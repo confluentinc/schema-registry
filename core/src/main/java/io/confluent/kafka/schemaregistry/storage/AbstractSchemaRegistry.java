@@ -198,6 +198,13 @@ public abstract class AbstractSchemaRegistry implements SchemaRegistry,
     }
   };
 
+  /**
+   * The key the Jetty handlers extensions add are kept under in {@link #properties()}, where any
+   * implementation of {@link SchemaRegistry} can carry them; read and changed through the server's
+   * {@code io.confluent.kafka.schemaregistry.rest.CustomHandlers}.
+   */
+  public static final String CUSTOM_HANDLERS_KEY = "customHandlers";
+
   protected Store<SchemaRegistryKey, SchemaRegistryValue> store;
 
   protected final SchemaRegistryConfig config;
@@ -205,7 +212,6 @@ public abstract class AbstractSchemaRegistry implements SchemaRegistry,
   protected final MetricsContainer metricsContainer;
   protected final Map<String, SchemaProvider> providers;
   protected final List<SchemaRegistryResourceExtension> resourceExtensions;
-  protected final List<Handler.Singleton> customHandler;
   protected final List<UpdateRequestHandler> updateRequestHandlers;
   protected final SslFactory sslFactory;
   protected final LoadingCache<RawSchema, ParsedSchema> newSchemaCache;
@@ -247,7 +253,6 @@ public abstract class AbstractSchemaRegistry implements SchemaRegistry,
     this.metricsContainer = metricsContainer;
     this.providers = initProviders();
     this.resourceExtensions = initResourceExtensions();
-    this.customHandler = new CopyOnWriteArrayList<>();
     this.updateRequestHandlers = new CopyOnWriteArrayList<>();
     this.ruleSetHandler = new RuleSetHandler();
     String interInstanceListenerNameConfig = config.interInstanceListenerName();
@@ -1549,8 +1554,14 @@ public abstract class AbstractSchemaRegistry implements SchemaRegistry,
     return errorMessages;
   }
 
+  /**
+   * Removes a custom handler.
+   *
+   * @deprecated use {@code io.confluent.kafka.schemaregistry.rest.CustomHandlers#remove}
+   */
+  @Deprecated
   public void removeCustomHandler(Handler.Singleton handler) {
-    customHandler.remove(handler);
+    customHandlers().remove(handler);
   }
 
   public int normalizeLimit(int suppliedLimit, int defaultLimit, int maxLimit) {
@@ -2324,14 +2335,33 @@ public abstract class AbstractSchemaRegistry implements SchemaRegistry,
     return new CompositeUpdateRequestHandler(handlers);
   }
 
+  /**
+   * The custom handlers, in the order added.
+   *
+   * @deprecated use {@code io.confluent.kafka.schemaregistry.rest.CustomHandlers#get}
+   */
   @Override
+  @Deprecated
   public List<Handler.Singleton> getCustomHandler() {
-    return customHandler;
+    return customHandlers();
   }
 
+  /**
+   * Adds a custom handler.
+   *
+   * @deprecated use {@code io.confluent.kafka.schemaregistry.rest.CustomHandlers#add}
+   */
   @Override
+  @Deprecated
   public void addCustomHandler(Handler.Singleton handler) {
-    customHandler.add(handler);
+    customHandlers().add(handler);
+  }
+
+  // The list CustomHandlers reads and changes, so that both ways see the same handlers.
+  @SuppressWarnings("unchecked")
+  private List<Handler.Singleton> customHandlers() {
+    return (List<Handler.Singleton>) properties().computeIfAbsent(
+        CUSTOM_HANDLERS_KEY, key -> new CopyOnWriteArrayList<Handler.Singleton>());
   }
 
   @Override

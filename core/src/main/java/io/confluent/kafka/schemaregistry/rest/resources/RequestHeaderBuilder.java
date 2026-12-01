@@ -16,7 +16,6 @@
 package io.confluent.kafka.schemaregistry.rest.resources;
 
 import io.confluent.kafka.schemaregistry.client.rest.RestService;
-import org.eclipse.jetty.util.StringUtil;
 
 import jakarta.ws.rs.core.HttpHeaders;
 import java.util.HashMap;
@@ -60,7 +59,7 @@ public class RequestHeaderBuilder {
       HttpHeaders incomingHeaders, Map<String, String> headerProperties,
       String header) {
     String headerString = incomingHeaders.getHeaderString(header);
-    if (StringUtil.isNotBlank(headerString)) {
+    if (headerString != null && !headerString.isBlank()) {
       headerProperties.put(header, headerString);
     }
   }
