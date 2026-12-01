@@ -1322,6 +1322,9 @@ public class JsonSchema implements ParsedSchema {
             ? transformLeaf(ctx, fieldCtx, message, transform)
             : message;
       }
+      if (isJavaArray(message)) {
+        return toTransformedJavaArray(ctx, subschema, path, message, transform);
+      }
       if (!isArray(message)) {
         log.warn("Object does not match an array schema");
         return message;
@@ -1383,6 +1386,26 @@ public class JsonSchema implements ParsedSchema {
     }
   }
 
+  // A bean's array is walked like a list, then written back as an array of its own type.
+  // A condition leaves nothing to write back, so its results stay in a list.
+  private Object toTransformedJavaArray(
+      RuleContext ctx, Schema schema, String path, Object array, FieldTransform transform) {
+    int length = Array.getLength(array);
+    List<Object> items = new ArrayList<>(length);
+    for (int i = 0; i < length; i++) {
+      items.add(toTransformedMessage(
+          ctx, schema, path + "[" + i + "]", Array.get(array, i), transform));
+    }
+    if (ctx.rule().getKind() == RuleKind.CONDITION) {
+      return items;
+    }
+    Object result = Array.newInstance(array.getClass().getComponentType(), length);
+    for (int i = 0; i < length; i++) {
+      Array.set(result, i, items.get(i));
+    }
+    return result;
+  }
+
   private static Object transformLeaf(
       RuleContext ctx, FieldContext fieldCtx, Object message, FieldTransform transform) {
     if (fieldCtx != null) {
@@ -1427,9 +1450,16 @@ public class JsonSchema implements ParsedSchema {
         : value instanceof Iterable;
   }
 
-  // A tree array, a collection or a Java array of a bean, with an element in it
+  // A bean's array. Jackson writes a byte or char array as a string, so those are not arrays.
+  private static boolean isJavaArray(Object value) {
+    return value != null
+        && value.getClass().isArray()
+        && !(value instanceof byte[] || value instanceof char[]);
+  }
+
+  // A tree array, a collection or a bean's array, with an element in it
   private static boolean isNonEmptyArray(Object value) {
-    if (value != null && value.getClass().isArray() && !(value instanceof byte[])) {
+    if (isJavaArray(value)) {
       return Array.getLength(value) > 0;
     }
     return isArray(value) && ((Iterable<?>) value).iterator().hasNext();
