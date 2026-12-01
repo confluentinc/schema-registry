@@ -1267,15 +1267,11 @@ public class JsonSchema implements ParsedSchema {
   private Object toTransformedMessage(
       RuleContext ctx, Schema schema, String path, Object message, FieldTransform transform) {
     JsonSchemaCancellation.throwIfInterrupted();
+    FieldContext fieldCtx = ctx.currentField();
     if (schema == null) {
       return message;
     }
     message = getValue(message);
-    if (isVacuous(schema, message)) {
-      // Nothing in the schema applies to this value, so it is walked as an empty schema
-      schema = EMPTY_SCHEMA;
-    }
-    FieldContext fieldCtx = ctx.currentField();
     if (fieldCtx != null) {
       fieldCtx.setType(getType(schema));
     }
@@ -1283,14 +1279,12 @@ public class JsonSchema implements ParsedSchema {
       CombinedSchema combinedSchema = (CombinedSchema) schema;
       CombinedSchema.ValidationCriterion criterion = combinedSchema.getCriterion();
       Collection<Schema> subschemas = combinedSchema.getSubschemas();
-      Object original = message;
       if (criterion.equals(CombinedSchema.ALL_CRITERION)) {
         // A conjunct that declares nothing to walk adds no constraint the walk can use, so it
         // is skipped when another conjunct is concrete; otherwise it is walked.
-        boolean typed = subschemas.stream()
-            .anyMatch(s -> isConcrete(resolveReferences(s), original));
+        boolean typed = subschemas.stream().anyMatch(JsonSchema::isConcrete);
         for (Schema subschema : subschemas) {
-          if (typed && !isConcrete(resolveReferences(subschema), original)) {
+          if (typed && !isConcrete(subschema)) {
             continue;
           }
           message = toTransformedMessage(ctx, subschema, path, message, transform);
@@ -1307,10 +1301,11 @@ public class JsonSchema implements ParsedSchema {
           // noop
         }
       }
-      // A branch that says nothing about this value is skipped when another branch types it
-      boolean typed = valid.stream().anyMatch(s -> isConcrete(resolveReferences(s), original));
+      // A valid branch with nothing to walk is skipped when another valid branch is concrete.
+      // An empty schema is still walked, so that it is rejected.
+      boolean typed = valid.stream().anyMatch(JsonSchema::isConcrete);
       for (Schema subschema : valid) {
-        if (typed && isVacuous(resolveReferences(subschema), original)) {
+        if (typed && !isConcrete(subschema) && !isEmptySchema(subschema)) {
           continue;
         }
         message = toTransformedMessage(ctx, subschema, path, message, transform);
@@ -1320,13 +1315,13 @@ public class JsonSchema implements ParsedSchema {
       }
       return message;
     } else if (schema instanceof ArraySchema) {
-      if (!(message instanceof Iterable)) {
+      if (!isArray(message)) {
         log.warn("Object does not match an array schema");
         return message;
       }
       Schema subschema = ((ArraySchema) schema).getAllItemSchema();
       if (subschema == null) {
-        // No schema is declared for every item, so a rule gets the array whole
+        // No schema is declared for every item, so a rule gets a non-empty array whole
         return ((Iterable<?>) message).iterator().hasNext()
             ? transformLeaf(ctx, fieldCtx, message, transform)
             : message;
@@ -1343,10 +1338,10 @@ public class JsonSchema implements ParsedSchema {
         return null;
       }
       if (isMap((ObjectSchema) schema)) {
-        // No property is declared to walk, so a rule gets the object whole
-        return isEmptyObject(message)
-            ? message
-            : transformLeaf(ctx, fieldCtx, message, transform);
+        // No property is declared to walk, so a rule gets a non-empty object whole
+        return isObject(message) && !isEmptyObject(message)
+            ? transformLeaf(ctx, fieldCtx, message, transform)
+            : message;
       }
       Map<String, Schema> propertySchemas = ((ObjectSchema) schema).getPropertySchemas();
       for (Map.Entry<String, Schema> entry : propertySchemas.entrySet()) {
@@ -1407,8 +1402,6 @@ public class JsonSchema implements ParsedSchema {
     return message;
   }
 
-  private static final Schema EMPTY_SCHEMA = EmptySchema.builder().build();
-
   private static boolean isEmptyObject(Object value) {
     if (value instanceof ObjectNode) {
       return ((ObjectNode) value).isEmpty();
@@ -1427,43 +1420,11 @@ public class JsonSchema implements ParsedSchema {
     return !(value instanceof Iterable || value instanceof byte[] || value instanceof Enum);
   }
 
-  // Whether nothing in the schema applies to this value, so that the field has no type: a
-  // not or conditional schema; with no type, array or object keywords when the value is not
-  // one; or keywords for several kinds of value, none of them a string.
-  private static boolean isVacuous(Schema schema, Object value) {
-    if (value == null) {
-      return false;
-    }
-    if (schema instanceof NotSchema || schema instanceof ConditionalSchema) {
-      return true;
-    }
-    if (schema instanceof ArraySchema) {
-      return !((ArraySchema) schema).requiresArray() && !(value instanceof Iterable);
-    }
-    if (schema instanceof ObjectSchema) {
-      return !((ObjectSchema) schema).requiresObject() && !isObject(value);
-    }
-    if (!(schema instanceof CombinedSchema)) {
-      return false;
-    }
-    CombinedSchema combined = (CombinedSchema) schema;
-    return combined.getCriterion().equals(CombinedSchema.ALL_CRITERION)
-        && combined.getSubschemas().stream()
-            .map(JsonSchema::resolveReferences)
-            .allMatch(JsonSchema::isTypelessConstraint);
-  }
-
-  // A schema with no type that holds only constraints on a number, an array or an object
-  private static boolean isTypelessConstraint(Schema schema) {
-    if (schema instanceof NumberSchema) {
-      return !((NumberSchema) schema).isRequiresNumber();
-    }
-    if (schema instanceof ArraySchema) {
-      return !((ArraySchema) schema).requiresArray() && !isConcrete(schema);
-    }
-    return schema instanceof ObjectSchema
-        && !((ObjectSchema) schema).requiresObject()
-        && !isConcrete(schema);
+  // Every tree node is iterable, so a tree value is an array only if it is an array node
+  private static boolean isArray(Object value) {
+    return value instanceof JsonNode
+        ? ((JsonNode) value).isArray()
+        : value instanceof Iterable;
   }
 
   private Object getValue(Object message) {
@@ -1759,6 +1720,11 @@ public class JsonSchema implements ParsedSchema {
   // over it as it does a not, conditional, false or empty schema, or having nothing in it
   // to walk, as with an array schema with no items or an object schema with no properties.
   private static boolean isConcrete(Schema schema) {
+    return isConcrete(schema, Collections.newSetFromMap(new IdentityHashMap<>()));
+  }
+
+  private static boolean isConcrete(Schema schema, Set<Schema> seen) {
+    schema = resolveReferences(schema);
     if (schema == null || schema instanceof EmptySchema || schema instanceof ReferenceSchema) {
       return false;
     }
@@ -1770,12 +1736,19 @@ public class JsonSchema implements ParsedSchema {
     if (schema instanceof ArraySchema) {
       return ((ArraySchema) schema).getAllItemSchema() != null;
     }
-    return !(schema instanceof ObjectSchema && isMap((ObjectSchema) schema));
+    if (schema instanceof ObjectSchema) {
+      return !isMap((ObjectSchema) schema);
+    }
+    if (schema instanceof CombinedSchema) {
+      // Concrete if any part is; a schema that refers back to itself adds nothing
+      return seen.add(schema) && ((CombinedSchema) schema).getSubschemas().stream()
+          .anyMatch(s -> isConcrete(s, seen));
+    }
+    return true;
   }
 
-  // Whether a schema says something about this value that the walk can use
-  private static boolean isConcrete(Schema schema, Object value) {
-    return isConcrete(schema) && !isVacuous(schema, value);
+  private static boolean isEmptySchema(Schema schema) {
+    return resolveReferences(schema) instanceof EmptySchema;
   }
 
   private static boolean isMap(final ObjectSchema objectSchema) {

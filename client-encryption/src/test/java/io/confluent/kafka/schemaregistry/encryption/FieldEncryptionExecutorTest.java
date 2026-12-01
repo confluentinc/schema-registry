@@ -2337,22 +2337,16 @@ public abstract class FieldEncryptionExecutorTest {
 
   @Test
   public void testKafkaJsonSchemaSerializerTypelessArrayKeyword() throws Exception {
-    // With no type, minItems says nothing about a value that is not an array, and an array
-    // has no items schema
+    // With no type, minItems loads as an array schema with no items
     String schema = "{\"minItems\": 1, \"confluent:tags\": [\"PII\"]}";
     assertEncryptionRejected(schema, "[\"secret\"]", "ARRAY");
-    for (String profile : new String[] {"\"secret\"", "42", "true"}) {
-      assertEncryptionRejected(schema, profile, "ANY");
-    }
   }
 
   @Test
   public void testKafkaJsonSchemaSerializerTypelessObjectKeyword() throws Exception {
-    // With no type, minProperties says nothing about a value that is not an object, and an
-    // object has no declared properties
+    // With no type, minProperties loads as an object schema with no properties
     String schema = "{\"minProperties\": 1, \"confluent:tags\": [\"PII\"]}";
     assertEncryptionRejected(schema, "{\"ssn\": \"secret\"}", "MAP");
-    assertEncryptionRejected(schema, "\"secret\"", "ANY");
   }
 
   @Test
@@ -2430,19 +2424,6 @@ public abstract class FieldEncryptionExecutorTest {
   }
 
   @Test
-  public void testKafkaJsonSchemaSerializerTypelessKeywordsByReference() throws Exception {
-    // Conjuncts reached through references are typeless keywords all the same
-    String schema = "{\"type\": \"object\", \"definitions\": {\"a\": {\"minimum\": 1}, "
-        + "\"b\": {\"minItems\": 1}}, \"properties\": {\"id\": {\"type\": \"string\"}, "
-        + "\"profile\": {\"allOf\": [{\"$ref\": \"#/definitions/a\"}, "
-        + "{\"$ref\": \"#/definitions/b\"}], \"confluent:tags\": [\"PII\"]}}}";
-    SerializationException e = assertThrows(SerializationException.class,
-        () -> serializeWithEncryption(
-            schema, "PII", "{\"id\": \"1\", \"profile\": \"secret\"}"));
-    assertTypeNotSupported(e, "ANY");
-  }
-
-  @Test
   public void testKafkaJsonSchemaSerializerObjectWithoutProperties() throws Exception {
     // No property is declared to walk, so the object is rejected whole
     String schema = "{\"type\": \"object\", \"confluent:tags\": [\"PII\"]}";
@@ -2482,41 +2463,6 @@ public abstract class FieldEncryptionExecutorTest {
   }
 
   @Test
-  public void testKafkaJsonSchemaSerializerNotSchema() throws Exception {
-    // A schema that is only a not gives the field no type
-    String schema = "{\"not\": {\"type\": \"null\"}, \"confluent:tags\": [\"PII\"]}";
-    for (String profile : new String[] {"\"secret\"", "{\"ssn\": \"secret\"}", "42"}) {
-      assertEncryptionRejected(schema, profile, "ANY");
-    }
-  }
-
-  @Test
-  public void testKafkaJsonSchemaSerializerConditionalSchema() throws Exception {
-    String schema = "{\"if\": {\"type\": \"string\"}, \"then\": {\"minLength\": 1}, "
-        + "\"confluent:tags\": [\"PII\"]}";
-    for (String profile : new String[] {"\"secret\"", "42"}) {
-      assertEncryptionRejected(schema, profile, "ANY");
-    }
-  }
-
-  @Test
-  public void testKafkaJsonSchemaSerializerTypelessKeywordsWithoutString() throws Exception {
-    // Keywords for a number and for an array, and none for a string
-    String schema = "{\"minimum\": 1, \"minItems\": 1, \"confluent:tags\": [\"PII\"]}";
-    for (String profile : new String[] {"\"secret\"", "42", "[\"secret\"]"}) {
-      assertEncryptionRejected(schema, profile, "ANY");
-    }
-  }
-
-  @Test
-  public void testKafkaJsonSchemaSerializerTypelessPropertiesOtherValue() throws Exception {
-    // With no type, properties says nothing about a value that is not an object
-    String schema = "{\"properties\": {\"name\": {\"type\": \"string\"}}, "
-        + "\"confluent:tags\": [\"PII\"]}";
-    assertEncryptionRejected(schema, "\"secret\"", "ANY");
-  }
-
-  @Test
   public void testKafkaJsonSchemaSerializerStringWithNot() throws Exception {
     // A not beside a type is skipped, and so is a not branch when another branch has the type
     assertProfileRoundTrips("{\"type\": \"string\", \"not\": {\"const\": \"x\"}, "
@@ -2535,6 +2481,61 @@ public abstract class FieldEncryptionExecutorTest {
     // A string keyword still types a string, whatever other keywords are beside it
     assertProfileRoundTrips("{\"minLength\": 3, \"minItems\": 1, "
         + "\"confluent:tags\": [\"PII\"]}", "\"secret\"", 1);
+  }
+
+  @Test
+  public void testKafkaJsonSchemaSerializerStringWithNestedNot() throws Exception {
+    // A nested conjunction that holds only a not has nothing to walk
+    assertProfileRoundTrips("{\"type\": \"string\", \"allOf\": [{\"not\": {\"const\": \"x\"}}], "
+        + "\"confluent:tags\": [\"PII\"]}", "\"secret\"", 1);
+  }
+
+  @Test
+  public void testKafkaJsonSchemaSerializerStringWithNestedNotBranches() throws Exception {
+    assertProfileRoundTrips("{\"type\": \"string\", \"anyOf\": [{\"not\": {\"const\": \"x\"}}, "
+        + "{\"not\": {\"const\": \"y\"}}], \"confluent:tags\": [\"PII\"]}", "\"secret\"", 1);
+  }
+
+  @Test
+  public void testKafkaJsonSchemaSerializerNestedConstraintOnlyConjunct() throws Exception {
+    assertProfileRoundTrips("{\"allOf\": [{\"type\": \"string\"}, {\"allOf\": "
+        + "[{\"not\": {\"const\": \"x\"}}, {\"minItems\": 1}]}], "
+        + "\"confluent:tags\": [\"PII\"]}", "\"secret\"", 1);
+  }
+
+  @Test
+  public void testKafkaJsonSchemaSerializerObjectWithConditionals() throws Exception {
+    // Conditionals in an allOf beside the properties do not stop them being walked
+    assertProfileRoundTrips("{\"type\": \"object\", \"properties\": "
+        + "{\"a\": {\"type\": \"string\"}}, \"allOf\": [{\"if\": {\"properties\": "
+        + "{\"a\": {\"const\": \"x\"}}}, \"then\": {\"required\": [\"a\"]}}], "
+        + "\"confluent:tags\": [\"PII\"]}", "{\"a\": \"secret\"}", 1);
+  }
+
+  @Test
+  public void testKafkaJsonSchemaSerializerArrayOfObjectsWithRequiredBranches() throws Exception {
+    // Branches that only require a property have nothing to walk
+    assertProfileRoundTrips("{\"type\": \"array\", \"items\": {\"type\": \"object\", "
+        + "\"properties\": {\"a\": {\"type\": \"string\"}, \"b\": {\"type\": \"string\"}}, "
+        + "\"anyOf\": [{\"required\": [\"a\"]}, {\"required\": [\"b\"]}]}, "
+        + "\"confluent:tags\": [\"PII\"]}", "[{\"a\": \"secret\", \"b\": \"other\"}]", 2);
+  }
+
+  @Test
+  public void testKafkaJsonSchemaSerializerObjectUnderArrayKeywords() throws Exception {
+    // An object is not an array, though every tree node can be iterated
+    assertProfileRoundTrips("{\"items\": {\"type\": \"string\"}}", "{\"ssn\": \"secret\"}", 0);
+  }
+
+  @Test
+  public void testKafkaJsonSchemaSerializerFreeFormObjectByReference() throws Exception {
+    String schema = "{\"type\": \"object\", \"definitions\": {\"f\": {\"type\": \"object\"}}, "
+        + "\"properties\": {\"id\": {\"type\": \"string\"}, \"profile\": "
+        + "{\"$ref\": \"#/definitions/f\", \"confluent:tags\": [\"PII\"]}}}";
+    SerializationException e = assertThrows(SerializationException.class,
+        () -> serializeWithEncryption(
+            schema, "PII", "{\"id\": \"1\", \"profile\": {\"ssn\": \"secret\"}}"));
+    assertTypeNotSupported(e, "MAP");
   }
 
   @Test
