@@ -991,7 +991,7 @@ public class JsonSchemaData {
           jsonObject = OBJECT_MAPPER.treeToValue(((ArrayNode) value), JSONArray.class);
         } else if (value instanceof JsonNode) {
           jsonObject = OBJECT_MAPPER.treeToValue(((JsonNode) value), JSONObject.class);
-        } else if (value.getClass().isArray()) {
+        } else if (value.getClass().isArray() || value instanceof Collection) {
           jsonObject = OBJECT_MAPPER.convertValue(value, JSONArray.class);
         } else {
           jsonObject = OBJECT_MAPPER.convertValue(value, JSONObject.class);
