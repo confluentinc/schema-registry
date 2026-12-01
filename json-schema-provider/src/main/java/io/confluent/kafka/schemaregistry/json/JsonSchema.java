@@ -84,6 +84,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.UncheckedIOException;
+import java.lang.reflect.Array;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.net.URI;
@@ -1284,7 +1285,7 @@ public class JsonSchema implements ParsedSchema {
         // is skipped when another conjunct is concrete; otherwise it is walked.
         boolean typed = subschemas.stream().anyMatch(JsonSchema::isConcrete);
         for (Schema subschema : subschemas) {
-          if (typed && !isConcrete(subschema)) {
+          if (typed && (isEmptySchema(subschema) || hasNothingToWalk(subschema))) {
             continue;
           }
           message = toTransformedMessage(ctx, subschema, path, message, transform);
@@ -1301,11 +1302,10 @@ public class JsonSchema implements ParsedSchema {
           // noop
         }
       }
-      // A valid branch with nothing to walk is skipped when another valid branch is concrete.
-      // An empty schema is still walked, so that it is rejected.
+      // A valid branch with nothing to walk is skipped when another valid branch is concrete
       boolean typed = valid.stream().anyMatch(JsonSchema::isConcrete);
       for (Schema subschema : valid) {
-        if (typed && !isConcrete(subschema) && !isEmptySchema(subschema)) {
+        if (typed && hasNothingToWalk(subschema)) {
           continue;
         }
         message = toTransformedMessage(ctx, subschema, path, message, transform);
@@ -1315,16 +1315,16 @@ public class JsonSchema implements ParsedSchema {
       }
       return message;
     } else if (schema instanceof ArraySchema) {
-      if (!isArray(message)) {
-        log.warn("Object does not match an array schema");
-        return message;
-      }
       Schema subschema = ((ArraySchema) schema).getAllItemSchema();
       if (subschema == null) {
         // No schema is declared for every item, so a rule gets a non-empty array whole
-        return ((Iterable<?>) message).iterator().hasNext()
+        return isNonEmptyArray(message)
             ? transformLeaf(ctx, fieldCtx, message, transform)
             : message;
+      }
+      if (!isArray(message)) {
+        log.warn("Object does not match an array schema");
+        return message;
       }
       List<Object> result = new ArrayList<>();
       int i = 0;
@@ -1425,6 +1425,14 @@ public class JsonSchema implements ParsedSchema {
     return value instanceof JsonNode
         ? ((JsonNode) value).isArray()
         : value instanceof Iterable;
+  }
+
+  // A tree array, a collection or a Java array of a bean, with an element in it
+  private static boolean isNonEmptyArray(Object value) {
+    if (value != null && value.getClass().isArray() && !(value instanceof byte[])) {
+      return Array.getLength(value) > 0;
+    }
+    return isArray(value) && ((Iterable<?>) value).iterator().hasNext();
   }
 
   private Object getValue(Object message) {
@@ -1749,6 +1757,24 @@ public class JsonSchema implements ParsedSchema {
 
   private static boolean isEmptySchema(Schema schema) {
     return resolveReferences(schema) instanceof EmptySchema;
+  }
+
+  // Whether a part of a combined schema can be skipped. One with an empty schema nested in
+  // it cannot: that is still walked, so that it is rejected.
+  private static boolean hasNothingToWalk(Schema schema) {
+    return !isConcrete(schema)
+        && !reachesEmptySchema(schema, Collections.newSetFromMap(new IdentityHashMap<>()));
+  }
+
+  private static boolean reachesEmptySchema(Schema schema, Set<Schema> seen) {
+    schema = resolveReferences(schema);
+    if (schema instanceof EmptySchema) {
+      return true;
+    }
+    return schema instanceof CombinedSchema
+        && seen.add(schema)
+        && ((CombinedSchema) schema).getSubschemas().stream()
+            .anyMatch(s -> reachesEmptySchema(s, seen));
   }
 
   private static boolean isMap(final ObjectSchema objectSchema) {

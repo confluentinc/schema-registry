@@ -2539,6 +2539,49 @@ public abstract class FieldEncryptionExecutorTest {
   }
 
   @Test
+  public void testKafkaJsonSchemaSerializerNestedEmptyBranch() throws Exception {
+    // An empty schema nested in a branch is still reached, as one that is a branch itself is
+    assertEncryptionRejected("{\"anyOf\": [{\"type\": \"object\", \"properties\": "
+        + "{\"label\": {\"type\": \"string\"}}}, {\"anyOf\": [{}, {\"not\": "
+        + "{\"type\": \"null\"}}]}], \"confluent:tags\": [\"PII\"]}",
+        "{\"label\": \"public\", \"ssn\": \"secret\"}", "ANY");
+  }
+
+  @Test
+  public void testKafkaJsonSchemaSerializerNestedEmptyConjunct() throws Exception {
+    assertEncryptionRejected("{\"allOf\": [{\"type\": \"string\"}, {\"allOf\": [{}]}], "
+        + "\"confluent:tags\": [\"PII\"]}", "\"secret\"", "ANY");
+  }
+
+  @Test
+  public void testKafkaJsonSchemaSerializerJavaArrayWithoutItems() throws Exception {
+    // A bean's array is rejected as a list is
+    SerializationException e = assertThrows(SerializationException.class,
+        () -> serializeArrayHolder("{\"type\": \"array\", \"confluent:tags\": [\"PII\"]}"));
+    assertTypeNotSupported(e, "ARRAY");
+  }
+
+  @Test
+  public void testKafkaJsonSchemaSerializerUntaggedJavaArrayWithoutItems() throws Exception {
+    byte[] bytes = serializeArrayHolder("{\"type\": \"array\"}");
+    JsonNode read = (JsonNode) jsonSchemaDeserializer.deserialize(topic, new RecordHeaders(), bytes);
+    assertEquals(new ObjectMapper().readTree("[\"secret\"]"), read.get("profile"));
+  }
+
+  @SuppressWarnings("unchecked")
+  private byte[] serializeArrayHolder(String profileSchema) throws Exception {
+    JsonSchema jsonSchema = new JsonSchema(variantSchema(profileSchema));
+    Rule rule = new Rule("rule1", null, null, null,
+        FieldEncryptionExecutor.TYPE, ImmutableSortedSet.of("PII"), null, null, null, null, false);
+    RuleSet ruleSet = new RuleSet(Collections.emptyList(), Collections.singletonList(rule));
+    jsonSchema = jsonSchema.copy(getMetadata("kek1"), ruleSet);
+    schemaRegistry.register(topic + "-value", jsonSchema);
+    KafkaJsonSchemaSerializer<Object> serializer =
+        (KafkaJsonSchemaSerializer<Object>) (KafkaJsonSchemaSerializer<?>) jsonSchemaSerializer;
+    return serializer.serialize(topic, new RecordHeaders(), new ArrayHolder());
+  }
+
+  @Test
   public void testKafkaJsonSchemaSerializerVariantNullAllowed() throws Exception {
     String message = "{\"id\": \"1\", \"profile\": null}";
     byte[] bytes = serializeWithVariantEncryption(
@@ -3092,6 +3135,27 @@ public abstract class FieldEncryptionExecutorTest {
     @Override
     public void put(int field, Object value) {
       payload = (Variant) value;
+    }
+  }
+
+  public static class ArrayHolder {
+    private String id = "1";
+    private String[] profile = {"secret"};
+
+    public String getId() {
+      return id;
+    }
+
+    public void setId(String id) {
+      this.id = id;
+    }
+
+    public String[] getProfile() {
+      return profile;
+    }
+
+    public void setProfile(String[] profile) {
+      this.profile = profile;
     }
   }
 
