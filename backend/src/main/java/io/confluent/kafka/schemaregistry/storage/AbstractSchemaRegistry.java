@@ -100,7 +100,6 @@ import java.util.Comparator;
 import java.util.HashSet;
 import org.apache.kafka.common.config.ConfigDef;
 import org.apache.kafka.common.utils.Time;
-import org.eclipse.jetty.server.Handler;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -197,13 +196,6 @@ public abstract class AbstractSchemaRegistry implements SchemaRegistry,
       throw new UnsupportedOperationException();
     }
   };
-
-  /**
-   * The key the Jetty handlers extensions add are kept under in {@link #properties()}, where any
-   * implementation of {@link SchemaRegistry} can carry them; read and changed through the server's
-   * {@code io.confluent.kafka.schemaregistry.rest.CustomHandlers}.
-   */
-  public static final String CUSTOM_HANDLERS_KEY = "customHandlers";
 
   protected Store<SchemaRegistryKey, SchemaRegistryValue> store;
 
@@ -1554,16 +1546,6 @@ public abstract class AbstractSchemaRegistry implements SchemaRegistry,
     return errorMessages;
   }
 
-  /**
-   * Removes a custom handler.
-   *
-   * @deprecated use {@code io.confluent.kafka.schemaregistry.rest.CustomHandlers#remove}
-   */
-  @Deprecated
-  public void removeCustomHandler(Handler.Singleton handler) {
-    customHandlers().remove(handler);
-  }
-
   public int normalizeLimit(int suppliedLimit, int defaultLimit, int maxLimit) {
     int limit = defaultLimit;
     if (suppliedLimit > 0 && suppliedLimit <= maxLimit) {
@@ -2333,35 +2315,6 @@ public abstract class AbstractSchemaRegistry implements SchemaRegistry,
     handlers.add(ruleSetHandler);
     handlers.addAll(updateRequestHandlers);
     return new CompositeUpdateRequestHandler(handlers);
-  }
-
-  /**
-   * The custom handlers, in the order added.
-   *
-   * @deprecated use {@code io.confluent.kafka.schemaregistry.rest.CustomHandlers#get}
-   */
-  @Override
-  @Deprecated
-  public List<Handler.Singleton> getCustomHandler() {
-    return customHandlers();
-  }
-
-  /**
-   * Adds a custom handler.
-   *
-   * @deprecated use {@code io.confluent.kafka.schemaregistry.rest.CustomHandlers#add}
-   */
-  @Override
-  @Deprecated
-  public void addCustomHandler(Handler.Singleton handler) {
-    customHandlers().add(handler);
-  }
-
-  // The list CustomHandlers reads and changes, so that both ways see the same handlers.
-  @SuppressWarnings("unchecked")
-  private List<Handler.Singleton> customHandlers() {
-    return (List<Handler.Singleton>) properties().computeIfAbsent(
-        CUSTOM_HANDLERS_KEY, key -> new CopyOnWriteArrayList<Handler.Singleton>());
   }
 
   @Override

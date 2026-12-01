@@ -15,7 +15,6 @@
 
 package io.confluent.kafka.schemaregistry.rest;
 
-import io.confluent.kafka.schemaregistry.storage.AbstractSchemaRegistry;
 import io.confluent.kafka.schemaregistry.storage.SchemaRegistry;
 import java.util.Collections;
 import java.util.List;
@@ -30,6 +29,11 @@ import org.eclipse.jetty.server.Handler;
  * handler, in the order added.
  */
 public final class CustomHandlers {
+
+  /**
+   * The key the handlers are kept under in {@link SchemaRegistry#properties()}.
+   */
+  public static final String KEY = "customHandlers";
 
   private CustomHandlers() {
   }
@@ -56,7 +60,6 @@ public final class CustomHandlers {
   @SuppressWarnings("unchecked")
   private static List<Handler.Singleton> of(Map<String, Object> properties) {
     return (List<Handler.Singleton>) properties.computeIfAbsent(
-        AbstractSchemaRegistry.CUSTOM_HANDLERS_KEY,
-        key -> new CopyOnWriteArrayList<Handler.Singleton>());
+        KEY, key -> new CopyOnWriteArrayList<Handler.Singleton>());
   }
 }

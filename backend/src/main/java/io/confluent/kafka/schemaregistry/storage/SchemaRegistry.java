@@ -61,7 +61,6 @@ import io.confluent.kafka.schemaregistry.rest.handlers.UpdateRequestHandler;
 import io.confluent.kafka.schemaregistry.storage.encoder.MetadataEncoderService;
 import io.confluent.kafka.schemaregistry.utils.QualifiedSubject;
 import org.apache.avro.reflect.Nullable;
-import org.eclipse.jetty.server.Handler;
 
 import javax.net.ssl.HostnameVerifier;
 import java.util.function.Consumer;
@@ -285,14 +284,6 @@ public interface SchemaRegistry extends SchemaVersionFetcher {
 
   Mode getModeInScope(String subject) throws SchemaRegistryStoreException;
 
-  /**
-   * The custom handlers, in the order added.
-   *
-   * @deprecated use {@code io.confluent.kafka.schemaregistry.rest.CustomHandlers#get}
-   */
-  @Deprecated
-  List<Handler.Singleton> getCustomHandler();
-
   void postInit() throws SchemaRegistryException;
 
   UpdateRequestHandler getCompositeUpdateRequestHandler();
@@ -395,14 +386,6 @@ public interface SchemaRegistry extends SchemaVersionFetcher {
 
   Set<String> subjects(String subject, boolean lookupDeletedSubjects) throws
           SchemaRegistryStoreException;
-
-  /**
-   * Adds a custom handler.
-   *
-   * @deprecated use {@code io.confluent.kafka.schemaregistry.rest.CustomHandlers#add}
-   */
-  @Deprecated
-  void addCustomHandler(Handler.Singleton handler);
 
   void deleteSubjectMode(String subject) throws SchemaRegistryStoreException,
           OperationNotPermittedException;

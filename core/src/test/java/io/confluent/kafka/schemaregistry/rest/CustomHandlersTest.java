@@ -18,12 +18,9 @@ package io.confluent.kafka.schemaregistry.rest;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
-import static org.mockito.Mockito.CALLS_REAL_METHODS;
-import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
-import io.confluent.kafka.schemaregistry.storage.AbstractSchemaRegistry;
 import io.confluent.kafka.schemaregistry.storage.SchemaRegistry;
 import java.util.List;
 import java.util.Map;
@@ -46,7 +43,7 @@ public class CustomHandlersTest {
     CustomHandlers.add(registry, second);
     assertEquals(List.of(first, second), CustomHandlers.get(registry));
     assertSame(CustomHandlers.get(registry),
-        properties.get(AbstractSchemaRegistry.CUSTOM_HANDLERS_KEY));
+        properties.get(CustomHandlers.KEY));
 
     CustomHandlers.remove(registry, first);
     assertEquals(List.of(second), CustomHandlers.get(registry));
@@ -56,24 +53,5 @@ public class CustomHandlersTest {
   public void aRegistryWithNoPropertiesHasNoHandlers() {
     SchemaRegistry registry = mock(SchemaRegistry.class);
     assertTrue(CustomHandlers.get(registry).isEmpty());
-  }
-
-  // The deprecated methods and CustomHandlers share one list, whichever way a handler is added.
-  @Test
-  @SuppressWarnings("deprecation")
-  public void theDeprecatedMethodsSeeTheSameHandlers() {
-    AbstractSchemaRegistry registry = mock(AbstractSchemaRegistry.class, CALLS_REAL_METHODS);
-    doReturn(new ConcurrentHashMap<String, Object>()).when(registry).properties();
-    Handler.Singleton old = new Handler.Wrapper();
-    Handler.Singleton added = new Handler.Wrapper();
-
-    registry.addCustomHandler(old);
-    CustomHandlers.add(registry, added);
-    assertEquals(List.of(old, added), CustomHandlers.get(registry));
-    assertSame(registry.getCustomHandler(), CustomHandlers.get(registry));
-
-    registry.removeCustomHandler(added);
-    CustomHandlers.remove(registry, old);
-    assertTrue(registry.getCustomHandler().isEmpty());
   }
 }

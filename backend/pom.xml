@@ -108,12 +108,6 @@
                 </exclusion>
             </exclusions>
         </dependency>
-        <!-- Only for the deprecated custom-handler methods' signatures; goes with them. -->
-        <dependency>
-            <groupId>org.eclipse.jetty</groupId>
-            <artifactId>jetty-server</artifactId>
-            <optional>true</optional>
-        </dependency>
         <dependency>
             <groupId>jakarta.ws.rs</groupId>
             <artifactId>jakarta.ws.rs-api</artifactId>
@@ -190,8 +184,8 @@
                     </java>
                 </configuration>
             </plugin>
-            <!-- The registry is to be hosted without an HTTP server: no Jersey, and no Jetty but
-                 what the deprecated custom-handler methods name. -->
+            <!-- The registry is to be hosted without an HTTP server: no Jersey, no Jetty, no
+                 servlet. -->
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-enforcer-plugin</artifactId>
@@ -210,12 +204,6 @@
                                         <exclude>org.eclipse.jetty*</exclude>
                                         <exclude>jakarta.servlet</exclude>
                                     </excludes>
-                                    <includes>
-                                        <include>org.eclipse.jetty:jetty-server</include>
-                                        <include>org.eclipse.jetty:jetty-http</include>
-                                        <include>org.eclipse.jetty:jetty-io</include>
-                                        <include>org.eclipse.jetty:jetty-util</include>
-                                    </includes>
                                 </bannedDependencies>
                             </rules>
                         </configuration>
