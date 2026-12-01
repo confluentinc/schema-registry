@@ -31,10 +31,10 @@ import java.util.stream.Stream;
 import org.junit.jupiter.api.Test;
 
 /**
- * Keeps the split of the server into modules as it is meant to be: the backend module, and the
- * REST resources still in core, name no Jersey type, not rest-utils' Application, which loads the
- * Jetty server, and no Jetty type but the deprecated custom-handler methods' Handler; and core
- * holds no class of the backend's packages, which a merge from an older branch could put there.
+ * Keeps the split of the server into modules as it is meant to be: the backend and REST resources
+ * modules name no Jersey type, not rest-utils' Application, which loads the Jetty server, and no
+ * Jetty type but the deprecated custom-handler methods' Handler; and core holds no class of their
+ * packages, which a merge from an older branch could put there.
  */
 public class SplitModuleBoundaryTest {
 
@@ -44,8 +44,7 @@ public class SplitModuleBoundaryTest {
 
   private static final Path BACKEND = Paths.get("..", "backend", PACKAGE);
 
-  // In core until they move to the REST resources module.
-  private static final List<String> RESOURCE_PACKAGES = List.of("rest/resources/", "rest/filters/");
+  private static final Path RESOURCES = Paths.get("..", "rest-resources", PACKAGE);
 
   private static final Set<String> HANDLER_ALLOWED =
       Set.of("storage/SchemaRegistry.java", "storage/AbstractSchemaRegistry.java");
@@ -75,11 +74,9 @@ public class SplitModuleBoundaryTest {
     for (Path file : backend) {
       check(BACKEND, file, found);
     }
-    List<Path> resources = javaFiles(CORE).stream()
-        .filter(f -> RESOURCE_PACKAGES.stream().anyMatch(relative(CORE, f)::startsWith))
-        .collect(Collectors.toList());
+    List<Path> resources = javaFiles(RESOURCES);
     for (Path file : resources) {
-      check(CORE, file, found);
+      check(RESOURCES, file, found);
     }
     assertEquals(List.of(), found);
     assertTrue(backend.size() > 130 && resources.size() > 15,
@@ -87,9 +84,10 @@ public class SplitModuleBoundaryTest {
   }
 
   @Test
-  public void coreHoldsNoClassOfTheBackendsPackages() throws IOException {
-    Set<String> backendPackages = javaFiles(BACKEND).stream()
-        .map(f -> packageOf(relative(BACKEND, f)))
+  public void coreHoldsNoClassOfTheOtherModulesPackages() throws IOException {
+    Set<String> backendPackages = Stream.concat(
+        javaFiles(BACKEND).stream().map(f -> packageOf(relative(BACKEND, f))),
+        javaFiles(RESOURCES).stream().map(f -> packageOf(relative(RESOURCES, f))))
         .collect(Collectors.toSet());
     List<String> misplaced = javaFiles(CORE).stream()
         .map(f -> relative(CORE, f))
@@ -97,7 +95,8 @@ public class SplitModuleBoundaryTest {
         .filter(name -> !SHARED_PACKAGES.contains(packageOf(name))
             || !CORE_IN_SHARED_PACKAGES.contains(name))
         .collect(Collectors.toList());
-    assertEquals(List.of(), misplaced, "move these to the backend module, or list them here");
+    assertEquals(List.of(), misplaced,
+        "move these to the backend or REST resources module, or list them here");
   }
 
   private static void check(Path root, Path file, List<String> found) throws IOException {
