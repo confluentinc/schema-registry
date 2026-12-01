@@ -113,6 +113,20 @@ public class JsonNodeComparatorTest {
   }
 
   @Test
+  public void booleanBranchesAreComparedWithoutCache() throws IOException {
+    JsonNode string = node("{\"type\":\"string\"}");
+    JsonNode yes = node("true");
+    JsonNode no = node("false");
+
+    // The no-arg comparator loads each node on its own; a boolean is not a JSON object
+    assertEquals(sorted(new JsonNodeComparator(), yes, string),
+        sorted(new JsonNodeComparator(), string, yes));
+    assertNotEquals(0, new JsonNodeComparator().compare(yes, string));
+    assertNotEquals(0, new JsonNodeComparator().compare(yes, no));
+    assertEquals(0, new JsonNodeComparator().compare(yes, node("true")));
+  }
+
+  @Test
   public void blockedClientRejectsRefsWithoutFetching() throws IOException {
     JsonNode refA = node("{\"$ref\":\"" + url("/a") + "\"}");
     JsonNode refB = node("{\"$ref\":\"" + url("/b") + "\"}");

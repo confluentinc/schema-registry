@@ -91,7 +91,8 @@ public class JsonSkemaArrayDeserializer extends StdDeserializer<JsonArray> {
           // Note: added conversion of byte[]
           Object o = p.getEmbeddedObject();
           if (o instanceof byte[]) {
-            elements.add(new JsonString(p.getText(), UnknownSource.INSTANCE));
+            elements.add(new JsonString(
+                ctxt.getBase64Variant().encode((byte[]) o), UnknownSource.INSTANCE));
             continue;
           }
           return (JsonArray) ctxt.handleUnexpectedToken(handledType(), p);
