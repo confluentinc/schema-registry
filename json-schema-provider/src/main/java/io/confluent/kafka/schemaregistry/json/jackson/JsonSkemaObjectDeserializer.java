@@ -28,7 +28,7 @@ import com.github.erosb.jsonsKema.JsonObject;
 import com.github.erosb.jsonsKema.JsonString;
 import com.github.erosb.jsonsKema.UnknownSource;
 import java.io.IOException;
-import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.Map;
 
 public class JsonSkemaObjectDeserializer extends StdDeserializer<JsonObject> {
@@ -42,10 +42,13 @@ public class JsonSkemaObjectDeserializer extends StdDeserializer<JsonObject> {
 
   @Override
   public JsonObject deserialize(JsonParser p, DeserializationContext ctxt) throws IOException {
-    Map<IJsonString, IJsonValue> ob = new HashMap<>();
+    Map<IJsonString, IJsonValue> ob = new LinkedHashMap<>();
     JsonToken t = p.getCurrentToken();
     if (t == JsonToken.START_OBJECT) {
       t = p.nextToken();
+    } else if (t != JsonToken.FIELD_NAME && t != JsonToken.END_OBJECT) {
+      // Reject arrays and scalars, as the array deserializers do, rather than returning {}
+      return (JsonObject) ctxt.handleUnexpectedToken(handledType(), p);
     }
     for (; t == JsonToken.FIELD_NAME; t = p.nextToken()) {
       JsonString fieldName = new JsonString(p.getCurrentName(), UnknownSource.INSTANCE);
@@ -84,7 +87,8 @@ public class JsonSkemaObjectDeserializer extends StdDeserializer<JsonObject> {
           // Note: added conversion of byte[]
           Object o = p.getEmbeddedObject();
           if (o instanceof byte[]) {
-            ob.put(fieldName, new JsonString(p.getText(), UnknownSource.INSTANCE));
+            ob.put(fieldName, new JsonString(
+                ctxt.getBase64Variant().encode((byte[]) o), UnknownSource.INSTANCE));
             continue;
           }
           return (JsonObject) ctxt.handleUnexpectedToken(JsonObject.class, p);
