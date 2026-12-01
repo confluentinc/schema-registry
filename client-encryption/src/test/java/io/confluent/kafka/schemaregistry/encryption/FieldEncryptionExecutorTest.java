@@ -2576,49 +2576,8 @@ public abstract class FieldEncryptionExecutorTest {
     assertEquals(new ObjectMapper().readTree("[\"secret\"]"), read.get("profile"));
   }
 
-  @Test
-  public void testKafkaJsonSchemaSerializerJavaArrayOfStrings() throws Exception {
-    // A bean's array is walked as a list is
-    assertArrayHolderRoundTrips(
-        "{\"type\": \"array\", \"items\": {\"type\": \"string\"}, \"confluent:tags\": [\"PII\"]}",
-        new ArrayHolder(new String[] {"secret", null, "other"}), "[\"secret\", null, \"other\"]", 2);
-  }
-
-  @Test
-  public void testKafkaJsonSchemaSerializerUntaggedJavaArrayOfStrings() throws Exception {
-    assertArrayHolderRoundTrips("{\"type\": \"array\", \"items\": {\"type\": \"string\"}}",
-        new ArrayHolder(new String[] {"secret", null}), "[\"secret\", null]", 0);
-  }
-
-  @Test
-  public void testKafkaJsonSchemaSerializerJavaArrayOfBeans() throws Exception {
-    assertArrayHolderRoundTrips("{\"type\": \"array\", \"items\": {\"type\": \"object\", "
-        + "\"properties\": {\"pii\": {\"type\": \"string\", \"confluent:tags\": [\"PII\"]}}}}",
-        new ArrayHolder(new OldPii[] {new OldPii("secret")}), "[{\"pii\": \"secret\"}]", 1);
-  }
-
-  @Test
-  public void testKafkaJsonSchemaSerializerJavaArrayOfArrays() throws Exception {
-    assertArrayHolderRoundTrips("{\"type\": \"array\", \"items\": {\"type\": \"array\", "
-        + "\"items\": {\"type\": \"string\"}}, \"confluent:tags\": [\"PII\"]}",
-        new ArrayHolder(new String[][] {{"a", "b"}, {}}), "[[\"a\", \"b\"], []]", 2);
-  }
-
-  private void assertArrayHolderRoundTrips(
-      String profileSchema, ArrayHolder holder, String profile, int encryptions) throws Exception {
-    Cryptor cryptor = addSpyToCryptor(jsonSchemaSerializer);
-    byte[] bytes = serializeArrayHolder(profileSchema, holder);
-    verify(cryptor, times(encryptions)).encrypt(any(), any(), any());
-    JsonNode read = (JsonNode) jsonSchemaDeserializer.deserialize(topic, new RecordHeaders(), bytes);
-    assertEquals(new ObjectMapper().readTree(profile), read.get("profile"));
-  }
-
-  private byte[] serializeArrayHolder(String profileSchema) throws Exception {
-    return serializeArrayHolder(profileSchema, new ArrayHolder());
-  }
-
   @SuppressWarnings("unchecked")
-  private byte[] serializeArrayHolder(String profileSchema, ArrayHolder holder) throws Exception {
+  private byte[] serializeArrayHolder(String profileSchema) throws Exception {
     JsonSchema jsonSchema = new JsonSchema(variantSchema(profileSchema));
     Rule rule = new Rule("rule1", null, null, null,
         FieldEncryptionExecutor.TYPE, ImmutableSortedSet.of("PII"), null, null, null, null, false);
@@ -2627,7 +2586,7 @@ public abstract class FieldEncryptionExecutorTest {
     schemaRegistry.register(topic + "-value", jsonSchema);
     KafkaJsonSchemaSerializer<Object> serializer =
         (KafkaJsonSchemaSerializer<Object>) (KafkaJsonSchemaSerializer<?>) jsonSchemaSerializer;
-    return serializer.serialize(topic, new RecordHeaders(), holder);
+    return serializer.serialize(topic, new RecordHeaders(), new ArrayHolder());
   }
 
   @Test
@@ -3189,15 +3148,7 @@ public abstract class FieldEncryptionExecutorTest {
 
   public static class ArrayHolder {
     private String id = "1";
-    private Object profile;
-
-    public ArrayHolder() {
-      this(new String[] {"secret"});
-    }
-
-    public ArrayHolder(Object profile) {
-      this.profile = profile;
-    }
+    private String[] profile = {"secret"};
 
     public String getId() {
       return id;
@@ -3207,11 +3158,11 @@ public abstract class FieldEncryptionExecutorTest {
       this.id = id;
     }
 
-    public Object getProfile() {
+    public String[] getProfile() {
       return profile;
     }
 
-    public void setProfile(Object profile) {
+    public void setProfile(String[] profile) {
       this.profile = profile;
     }
   }

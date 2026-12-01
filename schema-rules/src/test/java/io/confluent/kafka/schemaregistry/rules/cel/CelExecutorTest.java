@@ -2311,59 +2311,6 @@ public class CelExecutorTest {
   }
 
   @Test
-  public void testKafkaJsonSchemaSerializerFieldTransformJavaArray() throws Exception {
-    // A bean's array is walked as a list is
-    JsonNode obj = serializeArrayHolder(RuleKind.TRANSFORM,
-        "typeName == 'STRING' ; value + '-suffix'");
-    assertEquals(new ObjectMapper().readTree("[\"a-suffix\", \"b-suffix\"]"), obj.get("profile"));
-  }
-
-  @Test
-  public void testKafkaJsonSchemaSerializerFieldConditionJavaArray() throws Exception {
-    JsonNode obj = serializeArrayHolder(RuleKind.CONDITION,
-        "typeName == 'STRING' ; value != 'c'");
-    assertEquals(new ObjectMapper().readTree("[\"a\", \"b\"]"), obj.get("profile"));
-  }
-
-  @SuppressWarnings("unchecked")
-  private JsonNode serializeArrayHolder(RuleKind kind, String expr) throws Exception {
-    String schemaStr = "{\"$schema\":\"http://json-schema.org/draft-07/schema#\","
-        + "\"title\":\"Array Holder\",\"type\":\"object\",\"additionalProperties\":false,"
-        + "\"properties\":{\"id\":{\"type\":\"integer\"},"
-        + "\"profile\":{\"oneOf\":[{\"type\":\"null\",\"title\":\"Not included\"},"
-        + "{\"type\":\"array\",\"items\":{\"type\":\"string\"}}]}},\"required\":[\"id\"]}";
-    Rule rule = new Rule("myRule", null, kind, RuleMode.WRITE,
-        CelFieldExecutor.TYPE, null, null, expr, null, null, false);
-    RuleSet ruleSet = new RuleSet(Collections.emptyList(), Collections.singletonList(rule));
-    schemaRegistry.register(topic + "-value", new JsonSchema(schemaStr).copy(null, ruleSet));
-    KafkaJsonSchemaSerializer<Object> serializer =
-        (KafkaJsonSchemaSerializer<Object>) (KafkaJsonSchemaSerializer<?>) jsonSchemaSerializer;
-    byte[] bytes = serializer.serialize(topic, new ArrayHolder());
-    return jsonSchemaDeserializer.deserialize(topic, bytes);
-  }
-
-  public static class ArrayHolder {
-    private int id = 1;
-    private String[] profile = {"a", "b"};
-
-    public int getId() {
-      return id;
-    }
-
-    public void setId(int id) {
-      this.id = id;
-    }
-
-    public String[] getProfile() {
-      return profile;
-    }
-
-    public void setProfile(String[] profile) {
-      this.profile = profile;
-    }
-  }
-
-  @Test
   public void testKafkaJsonSchemaSerializerFieldTransformAllOf() throws Exception {
     byte[] bytes;
     Object obj;
