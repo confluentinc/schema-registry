@@ -18,7 +18,12 @@ package io.confluent.kafka.schemaregistry;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import io.confluent.kafka.schemaregistry.storage.AbstractSchemaRegistry;
+import io.confluent.kafka.schemaregistry.storage.KafkaSchemaRegistry;
+import io.confluent.kafka.schemaregistry.storage.SchemaRegistry;
 import java.io.IOException;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -32,9 +37,9 @@ import org.junit.jupiter.api.Test;
 
 /**
  * Keeps the split of the server into modules as it is meant to be: the backend and REST resources
- * modules name no Jersey type, not rest-utils' Application, which loads the Jetty server, and no
- * Jetty type but the deprecated custom-handler methods' Handler; and core holds no class of their
- * packages, which a merge from an older branch could put there.
+ * modules name no Jersey or Jetty type, nor rest-utils' Application, which loads the Jetty server;
+ * the registry's types can be reflected over without Jetty; and core holds no class of the other
+ * modules' packages, which a merge from an older branch could put there.
  */
 public class SplitModuleBoundaryTest {
 
@@ -46,14 +51,12 @@ public class SplitModuleBoundaryTest {
 
   private static final Path RESOURCES = Paths.get("..", "rest-resources", PACKAGE);
 
-  private static final Set<String> HANDLER_ALLOWED =
-      Set.of("storage/SchemaRegistry.java", "storage/AbstractSchemaRegistry.java");
+  private static final Pattern SERVER_TYPE =
+      Pattern.compile("org\\.eclipse\\.jetty\\.|org\\.glassfish\\.");
 
   private static final Pattern FORBIDDEN = Pattern.compile(
       "org\\.glassfish\\.|io\\.confluent\\.rest\\.Application\\b|io\\.confluent\\.rest\\.\\*"
           + "|org\\.eclipse\\.jetty\\.");
-
-  private static final String HANDLER = "org.eclipse.jetty.server.Handler;";
 
   // What core keeps in the packages it shares with the backend module.
   private static final Set<String> CORE_IN_SHARED_PACKAGES = Set.of(
@@ -66,7 +69,7 @@ public class SplitModuleBoundaryTest {
   private static final Set<String> SHARED_PACKAGES = Set.of("rest", "rest/exceptions");
 
   @Test
-  public void theBackendAndResourcesNameNoJerseyNoServerAndNoJettyButTheHandler()
+  public void theBackendAndResourcesNameNoJerseyNoJettyAndNoServer()
       throws IOException {
     assertTrue(Files.isDirectory(BACKEND), "run from the core module: " + BACKEND);
     List<String> found = new ArrayList<>();
@@ -81,6 +84,26 @@ public class SplitModuleBoundaryTest {
     assertEquals(List.of(), found);
     assertTrue(backend.size() > 130 && resources.size() > 15,
         "files checked: " + backend.size() + " and " + resources.size());
+  }
+
+  // A signature that names a Jetty type fails reflection where Jetty is absent, as under Quarkus.
+  @Test
+  public void theRegistrysTypesNameNoServerTypeInTheirSignatures() {
+    List<String> found = new ArrayList<>();
+    for (Class<?> type : List.of(SchemaRegistry.class, AbstractSchemaRegistry.class,
+        KafkaSchemaRegistry.class)) {
+      for (Method method : type.getDeclaredMethods()) {
+        if (SERVER_TYPE.matcher(method.toGenericString()).find()) {
+          found.add(method.toGenericString());
+        }
+      }
+      for (Field field : type.getDeclaredFields()) {
+        if (SERVER_TYPE.matcher(field.toGenericString()).find()) {
+          found.add(field.toGenericString());
+        }
+      }
+    }
+    assertEquals(List.of(), found);
   }
 
   @Test
@@ -104,8 +127,7 @@ public class SplitModuleBoundaryTest {
     List<String> lines = Files.readAllLines(file);
     for (int i = 0; i < lines.size(); i++) {
       String line = lines.get(i);
-      boolean handler = HANDLER_ALLOWED.contains(name) && line.trim().endsWith(HANDLER);
-      if (FORBIDDEN.matcher(line).find() && !handler) {
+      if (FORBIDDEN.matcher(line).find()) {
         found.add(name + ":" + (i + 1) + ": " + line.trim());
       }
     }
