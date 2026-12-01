@@ -17,6 +17,11 @@
     <dependencies>
         <dependency>
             <groupId>io.confluent</groupId>
+            <artifactId>kafka-schema-registry-backend</artifactId>
+            <version>${io.confluent.schema-registry.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>io.confluent</groupId>
             <artifactId>kafka-schema-registry-client</artifactId>
             <version>${io.confluent.schema-registry.version}</version>
         </dependency>

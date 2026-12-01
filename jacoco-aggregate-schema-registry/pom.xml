@@ -18,6 +18,11 @@
         <!-- Add dependencies for each module that you want to aggregate -->
         <dependency>
             <groupId>io.confluent</groupId>
+            <artifactId>kafka-schema-registry-backend</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>io.confluent</groupId>
             <artifactId>kafka-schema-registry</artifactId>
             <version>${project.version}</version>
         </dependency>
