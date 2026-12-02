@@ -732,7 +732,11 @@ public class ProtobufSchema implements ParsedSchema {
   ) {
     for (FileDescriptor dependency : file.getDependencies()) {
       String depName = dependency.getName();
-      dependencies.put(depName, toProtoFile(dependency, dependencies));
+      // A file is added only after its own imports, so one already present is complete;
+      // without this check a file is converted again on every import path that reaches it.
+      if (!dependencies.containsKey(depName)) {
+        dependencies.put(depName, toProtoFile(dependency, dependencies));
+      }
     }
     return toProtoFile(file.toProto());
   }
