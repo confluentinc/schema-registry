@@ -194,10 +194,12 @@ public class ProtobufSchema implements ParsedSchema {
 
   // Each compiled file is converted once and each file is formatted once, however many schemas
   // and serializers use it: formatting dominates the cost of hashing a schema. Both are keyed
-  // by identity and weakly, so an entry goes when its descriptor or file does.
+  // by identity and weakly. File values are weak too: an enum option value refers back to its
+  // own descriptor, which would otherwise pin that descriptor and its class loader.
   private static final LoadingCache<FileDescriptor, ProtoFileElement> FILE_ELEMENTS =
       CacheBuilder.newBuilder()
           .weakKeys()
+          .weakValues()
           .build(CacheLoader.from((FileDescriptor file) -> toProtoFile(file.toProto())));
   private static final LoadingCache<ProtoFileElement, String> CANONICAL_STRINGS =
       CacheBuilder.newBuilder()
