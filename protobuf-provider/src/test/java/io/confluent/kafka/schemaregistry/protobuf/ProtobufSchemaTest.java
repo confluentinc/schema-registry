@@ -85,6 +85,7 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
@@ -4239,6 +4240,27 @@ public class ProtobufSchemaTest {
           schema.dependencies().get(file.getName()));
     }
     assertEquals(new ProtobufSchema(root).rawSchema(), schema.rawSchema());
+  }
+
+  // Schemas of two types that share an import hold the one converted file, and schemas over
+  // the same file share its canonical string, so it is formatted once.
+  @Test
+  public void testSharedImportsShareFileAndCanonicalString() throws Exception {
+    FileDescriptor shared =
+        fileImporting("sharing/shared.proto", "sharing.shared", Collections.emptyList());
+    FileDescriptor first = fileImporting(
+        "sharing/first.proto", "sharing.first", Collections.singletonList(shared));
+    FileDescriptor second = fileImporting(
+        "sharing/second.proto", "sharing.second", Collections.singletonList(shared));
+
+    ProtoFileElement file = new ProtobufSchema(first).dependencies().get(shared.getName());
+    assertSame(file, new ProtobufSchema(second).dependencies().get(shared.getName()));
+
+    ProtobufSchema one = new ProtobufSchema(file, Collections.emptyList(), Collections.emptyMap());
+    ProtobufSchema two = new ProtobufSchema(file, Collections.emptyList(), Collections.emptyMap());
+    assertSame(one.canonicalString(), two.canonicalString());
+    assertEquals(new ProtobufSchema(shared).canonicalString(), one.canonicalString());
+    assertEquals(one, two);
   }
 
   // `layers` layers of `width` files, lowest layer first; every file imports, and has a
