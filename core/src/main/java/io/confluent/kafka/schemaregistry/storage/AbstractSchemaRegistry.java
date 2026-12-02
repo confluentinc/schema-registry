@@ -2995,32 +2995,20 @@ public abstract class AbstractSchemaRegistry implements SchemaRegistry,
   public AssociationBatchResponse batchGetAssociations(
       boolean includeSchemas, AssociationBatchGetRequest request)
       throws SchemaRegistryException {
-    checkAssociationBatchGetLimits(request);
+    List<List<Association>> limitLookups = checkAssociationBatchGetLimits(request);
     metricsContainer.getAssociationBatchGetBatchSize().record(request.getRequests().size());
-    List<AssociationResult> results = new ArrayList<>();
-    for (AssociationGetRequest query : request.getRequests()) {
+    Map<String, Schema> latestBySubject = new HashMap<>();
+    List<AssociationGetRequest> queries = request.getRequests();
+    List<AssociationResult> results = new ArrayList<>(queries.size());
+    for (int i = 0; i < queries.size(); i++) {
+      AssociationGetRequest query = queries.get(i);
       try {
         query.validate();
-        String resourceType = query.getResourceType();
-        if (resourceType == null || resourceType.isEmpty()) {
-          resourceType = "topic";
-        }
-        List<String> associationTypes = query.getAssociationTypes();
-        if (associationTypes == null) {
-          associationTypes = Collections.emptyList();
-        }
+        String resourceType = resourceTypeOrDefault(query.getResourceType());
         String resourceName = query.getResourceName();
         String resourceNamespace = query.getResourceNamespace();
         String resourceId = query.getResourceId();
-        List<Association> associations;
-        if (resourceId != null && !resourceId.isEmpty()) {
-          associations = getAssociationsByResourceId(
-              resourceId, resourceType, associationTypes, query.getLifecycle());
-        } else {
-          associations = getAssociationsByResourceName(
-              resourceName, resourceNamespace,
-              resourceType, associationTypes, query.getLifecycle());
-        }
+        List<Association> associations = lookupFor(limitLookups, i, query);
         if (!associations.isEmpty()) {
           Association first = associations.get(0);
           if (resourceName == null) {
@@ -3033,18 +3021,9 @@ public abstract class AbstractSchemaRegistry implements SchemaRegistry,
             resourceId = first.getResourceId();
           }
         }
-        Map<String, Schema> schemas = Collections.emptyMap();
-        if (includeSchemas) {
-          schemas = new HashMap<>();
-          for (Association association : associations) {
-            String qualifiedSubject = QualifiedSubject.createFromUnqualified(
-                tenant(), association.getSubject()).toQualifiedSubject();
-            Schema schema = getLatestVersion(qualifiedSubject);
-            if (schema != null) {
-              schemas.put(association.getAssociationType(), schema);
-            }
-          }
-        }
+        Map<String, Schema> schemas = includeSchemas
+            ? latestSchemas(associations, latestBySubject)
+            : Collections.emptyMap();
         results.add(new AssociationResult(null,
             Association.toAssociationResponse(
                 resourceName, resourceNamespace,
@@ -3061,6 +3040,31 @@ public abstract class AbstractSchemaRegistry implements SchemaRegistry,
         metricsContainer.getAssociationBatchGetSuccess(),
         metricsContainer.getAssociationBatchGetFailure());
     return new AssociationBatchResponse(results);
+  }
+
+  private List<Association> lookupFor(List<List<Association>> limitLookups, int index,
+      AssociationGetRequest query) throws SchemaRegistryException {
+    List<Association> found = index < limitLookups.size() ? limitLookups.get(index) : null;
+    return found != null ? found : getAssociationsForQuery(query);
+  }
+
+  // One latest-version read per subject per batch; a subject with no latest version is
+  // remembered too.
+  private Map<String, Schema> latestSchemas(List<Association> associations,
+      Map<String, Schema> latestBySubject) throws SchemaRegistryException {
+    Map<String, Schema> schemas = new HashMap<>();
+    for (Association association : associations) {
+      String qualifiedSubject = QualifiedSubject.createFromUnqualified(
+          tenant(), association.getSubject()).toQualifiedSubject();
+      if (!latestBySubject.containsKey(qualifiedSubject)) {
+        latestBySubject.put(qualifiedSubject, getLatestVersion(qualifiedSubject));
+      }
+      Schema schema = latestBySubject.get(qualifiedSubject);
+      if (schema != null) {
+        schemas.put(association.getAssociationType(), schema);
+      }
+    }
+    return schemas;
   }
 
   private static String resourceTypeOrDefault(String resourceType) {
@@ -3085,10 +3089,16 @@ public abstract class AbstractSchemaRegistry implements SchemaRegistry,
         resourceType, associationTypes, query.getLifecycle());
   }
 
-  void checkAssociationBatchGetLimits(AssociationBatchGetRequest request)
+  /**
+   * Enforces the batchGet limits and returns, by entry position, the lookups it made, so that
+   * {@link #batchGetAssociations} doesn't repeat them. An entry it didn't look up (a null or
+   * invalid entry) is null in the list. With limits off it looks nothing up and returns an empty
+   * list.
+   */
+  List<List<Association>> checkAssociationBatchGetLimits(AssociationBatchGetRequest request)
       throws SchemaRegistryException {
     if (!config().associationBatchGetLimitsEnabled()) {
-      return;
+      return Collections.emptyList();
     }
     long requestPayloadBytes = jsonPayloadSize(request);
     long maxBatchBytes = config().maxAssociationGetBatchPayloadBytes();
@@ -3101,23 +3111,35 @@ public abstract class AbstractSchemaRegistry implements SchemaRegistry,
     // Only associations that exist count, and the lookups stop as soon as the limit is passed.
     int maxNum = config().maxAssociationNumPerGetBatch();
     int numAssociations = 0;
+    List<List<Association>> lookups = new ArrayList<>(request.getRequests().size());
     for (AssociationGetRequest query : request.getRequests()) {
-      // Invalid entries look nothing up; the main loop reports them as per-entry errors.
-      if (query == null) {
+      List<Association> found = lookUpIfValid(query);
+      lookups.add(found);
+      if (found == null) {
         continue;
       }
-      try {
-        query.validate();
-      } catch (IllegalPropertyException e) {
-        continue;
-      }
-      numAssociations += getAssociationsForQuery(query).size();
+      numAssociations += found.size();
       if (numAssociations > maxNum) {
         throw new AssociationBatchLimitExceededException(String.format(
             "Associations batchGet request retrieves at least %d associations, exceeding the"
                 + " configured maximum of %d associations per batch", numAssociations, maxNum));
       }
     }
+    return lookups;
+  }
+
+  // Invalid entries look nothing up; the main loop reports them as per-entry errors.
+  private List<Association> lookUpIfValid(AssociationGetRequest query)
+      throws SchemaRegistryException {
+    if (query == null) {
+      return null;
+    }
+    try {
+      query.validate();
+    } catch (IllegalPropertyException e) {
+      return null;
+    }
+    return getAssociationsForQuery(query);
   }
 
   private void recordAssociationBatchMetrics(
