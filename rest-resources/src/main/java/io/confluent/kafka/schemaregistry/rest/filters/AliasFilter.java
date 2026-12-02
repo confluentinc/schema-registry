@@ -44,10 +44,10 @@ public class AliasFilter implements ContainerRequestFilter {
   @Override
   public void filter(ContainerRequestContext requestContext) throws IOException {
 
-    String path = requestContext.getUriInfo().getPath(false);
+    String path = EncodedRequest.path(requestContext);
     UriBuilder builder = requestContext.getUriInfo().getRequestUriBuilder();
     MultivaluedMap<String, String> queryParams =
-        requestContext.getUriInfo().getQueryParameters(false);
+        EncodedRequest.queryParameters(requestContext);
     URI uri = modifyUri(builder, path, queryParams);
     requestContext.setRequestUri(uri);
   }
