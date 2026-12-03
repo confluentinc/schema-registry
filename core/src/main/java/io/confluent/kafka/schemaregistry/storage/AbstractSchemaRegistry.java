@@ -18,6 +18,7 @@ package io.confluent.kafka.schemaregistry.storage;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import com.github.benmanes.caffeine.cache.LoadingCache;
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.Sets;
 import io.confluent.kafka.schemaregistry.CompatibilityLevel;
 import io.confluent.kafka.schemaregistry.CompatibilityPolicy;
@@ -123,6 +124,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.Lock;
 import java.util.function.BiFunction;
 import java.util.function.Predicate;
@@ -167,6 +169,8 @@ public abstract class AbstractSchemaRegistry implements SchemaRegistry,
 
   // A beforeVersion bounding nothing: the candidate comes after every stored version.
   private static final int AFTER_LATEST = Integer.MAX_VALUE;
+
+  private static final long CASCADE_DELETE_SHUTDOWN_TIMEOUT_MS = 10_000;
 
   protected static final Lock NO_OP_LOCK = new Lock() {
 
@@ -234,6 +238,10 @@ public abstract class AbstractSchemaRegistry implements SchemaRegistry,
   protected MetadataEncoderService metadataEncoder;
   protected RuleSetHandler ruleSetHandler;
 
+  private final LockChainedExecutor cascadeDeleteExecutor;
+  // Queued cascaded deletes that have not finished, one entry per delete
+  private final Set<CascadeDeleteTask> pendingCascadeDeletes = ConcurrentHashMap.newKeySet();
+
   /**
    * Constructs an AbstractSchemaRegistry with the given configuration.
    *
@@ -245,6 +253,8 @@ public abstract class AbstractSchemaRegistry implements SchemaRegistry,
     this.config = config;
     this.props = new ConcurrentHashMap<>();
     this.metricsContainer = metricsContainer;
+    this.cascadeDeleteExecutor = new LockChainedExecutor(
+        config.associationDeleteAsyncThreads(), "sr-association-cascade-delete");
     this.providers = initProviders();
     this.resourceExtensions = initResourceExtensions();
     this.customHandler = new CopyOnWriteArrayList<>();
@@ -2406,6 +2416,15 @@ public abstract class AbstractSchemaRegistry implements SchemaRegistry,
     return NO_OP_LOCK;
   }
 
+  /**
+   * Returns the store lock that guards writes to the given subject. Queued cascaded deletes
+   * take it, and are chained on it, so it should be the same lock that
+   * {@link #lockForAssociation} returns for the subject's tenant.
+   */
+  protected Lock lockForSubject(String qualifiedSubject) {
+    return NO_OP_LOCK;
+  }
+
   protected CloseableIterator<SchemaRegistryValue> listAssociationValuesByResourceName(
       String resourceName, String resourceNamespace, String resourceType)
       throws StoreException {
@@ -2946,16 +2965,196 @@ public abstract class AbstractSchemaRegistry implements SchemaRegistry,
 
   /**
    * Deletes the associations for a resource and leaves any cascaded subject deletes to run in
-   * the background. The caller holds the store lock for the resource's tenant
-   * ({@code lockFor(subject)} or {@code lockForAssociation(context)}). By default there is no
-   * background executor, so this deletes everything synchronously. Subclasses that want
-   * background deletes must override this method and provide their own executor.
+   * the background. The caller holds the tenant's store lock: {@code lockForAssociation(context)}
+   * from {@code mutateAssociations}, or the subclass's own delete lock. The queued deletes take
+   * {@link #lockForSubject}. Subclasses should return the same lock from both, so that a queued
+   * delete waits for the request that queued it. A subclass whose {@code isLeader()} stays false
+   * reports every queued delete as not run.
    */
   protected void deleteAssociationsAndQueueCascade(
       String resourceId, String resourceType, List<String> associationTypes,
       boolean cascadeLifecycle)
       throws SchemaRegistryException {
-    deleteAssociations(resourceId, resourceType, associationTypes, cascadeLifecycle, false);
+    List<Association> associations = validateDeleteAssociations(
+        resourceId, resourceType, associationTypes, cascadeLifecycle);
+    List<String> queued = new ArrayList<>();
+    // Queue each subject as soon as its association is deleted, as the synchronous path
+    // cascades each one in turn, so a failed write leaves no deleted association unqueued
+    for (Association association : associations) {
+      String qualifiedSubject = subjectToCascadeDelete(association, cascadeLifecycle);
+      deleteAssociationEntry(association);
+      if (qualifiedSubject != null) {
+        enqueueCascadeDelete(qualifiedSubject, resourceId);
+        queued.add(qualifiedSubject);
+      }
+    }
+    if (!queued.isEmpty()) {
+      log.info("Queued {} cascaded subject deletes for resource {}: {}",
+          queued.size(), resourceId, queued);
+    }
+  }
+
+  private void enqueueCascadeDelete(String qualifiedSubject, String resourceId) {
+    String tenant = tenant();
+    CascadeDeleteTask delete = new CascadeDeleteTask(qualifiedSubject, resourceId);
+    pendingCascadeDeletes.add(delete);
+    boolean queued = cascadeDeleteExecutor.submit(lockForSubject(qualifiedSubject), () -> {
+      try {
+        // If close() already reported this delete as not run, it must not also run
+        if (delete.state.compareAndSet(CascadeDeleteTask.QUEUED, CascadeDeleteTask.RUNNING)) {
+          withRequestContext(tenant, () -> runCascadeDelete(delete));
+        }
+      } finally {
+        // Once done, close() can no longer report this delete as still running
+        delete.state.compareAndSet(CascadeDeleteTask.RUNNING, CascadeDeleteTask.DONE);
+        pendingCascadeDeletes.remove(delete);
+      }
+    });
+    if (!queued) {
+      pendingCascadeDeletes.remove(delete);
+      if (delete.state.compareAndSet(CascadeDeleteTask.QUEUED, CascadeDeleteTask.REPORTED)) {
+        recordCascadeNotDeleted(qualifiedSubject, resourceId, "schema registry is shutting down");
+      }
+    }
+  }
+
+  /**
+   * Returns whether any queued cascaded subject delete has not finished yet. Lets tests wait
+   * for background deletes to complete before checking that a subject was kept.
+   */
+  @VisibleForTesting
+  public boolean hasPendingCascadeDeletes() {
+    return !pendingCascadeDeletes.isEmpty();
+  }
+
+  /**
+   * A queued cascaded subject delete. The task, the enqueue rejection path and close() race to
+   * move it out of its current state, and only the one that wins reports it, so each delete is
+   * reported as failed at most once and never runs after it was reported.
+   */
+  private static final class CascadeDeleteTask {
+    static final int QUEUED = 0;
+    static final int RUNNING = 1;
+    static final int REPORTED = 2;
+    static final int DONE = 3;
+
+    final String subject;
+    final String resourceId;
+    final AtomicInteger state = new AtomicInteger(QUEUED);
+
+    CascadeDeleteTask(String subject, String resourceId) {
+      this.subject = subject;
+      this.resourceId = resourceId;
+    }
+
+    /**
+     * Claims the right to report this running delete as failed, so that close() does not also
+     * report it.
+     */
+    boolean claimFailure() {
+      return state.compareAndSet(RUNNING, REPORTED);
+    }
+  }
+
+  private void recordCascadeNotDeleted(String qualifiedSubject, String resourceId,
+      String reason) {
+    metricsContainer.getAssociationDeleteAsyncCascadeFailure().record();
+    log.error("Cascaded delete of subject {} for resource {} did not run since {}; the subject "
+        + "was not deleted", qualifiedSubject, resourceId, reason);
+  }
+
+  /**
+   * Runs a background task with the request's context restored on the current thread.
+   * Subclasses can override this to restore additional per-request state.
+   */
+  protected void withRequestContext(String tenant, Runnable task) {
+    setTenant(tenant);
+    try {
+      task.run();
+    } finally {
+      setTenant(null);
+    }
+  }
+
+  @VisibleForTesting
+  void runCascadeDelete(String qualifiedSubject, String resourceId) {
+    CascadeDeleteTask delete = new CascadeDeleteTask(qualifiedSubject, resourceId);
+    delete.state.set(CascadeDeleteTask.RUNNING);
+    runCascadeDelete(delete);
+  }
+
+  // Each failure is reported only if close() has not already reported this delete
+  private void runCascadeDelete(CascadeDeleteTask delete) {
+    String qualifiedSubject = delete.subject;
+    String resourceId = delete.resourceId;
+    Lock lock = lockForSubject(qualifiedSubject);
+    try {
+      // Interruptible so that shutdown can stop a task still waiting behind a store lock
+      lock.lockInterruptibly();
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      if (delete.claimFailure()) {
+        recordCascadeNotDeleted(qualifiedSubject, resourceId,
+            "it was interrupted while waiting for the subject lock");
+      }
+      return;
+    }
+    try {
+      if (!isLeader()) {
+        if (delete.claimFailure()) {
+          recordCascadeNotDeleted(qualifiedSubject, resourceId,
+              "this instance is no longer the leader");
+        }
+        return;
+      }
+      if (getModeInScope(qualifiedSubject) == Mode.IMPORT) {
+        log.warn("Skipping cascaded delete of subject {} for resource {} since it is now in "
+            + "IMPORT mode", qualifiedSubject, resourceId);
+        return;
+      }
+      if (!getAllVersions(qualifiedSubject, LookupFilter.INCLUDE_DELETED).hasNext()) {
+        log.debug("Skipping cascaded delete of subject {} for resource {} since it no longer "
+            + "exists", qualifiedSubject, resourceId);
+        return;
+      }
+      cascadeDeleteSubject(qualifiedSubject);
+      log.info("Completed cascaded delete of subject {} for resource {}",
+          qualifiedSubject, resourceId);
+    } catch (AssociationForSubjectExistsException e) {
+      log.warn("Skipping cascaded delete of subject {} for resource {} since it has been "
+          + "re-associated", qualifiedSubject, resourceId);
+    } catch (Exception e) {
+      // Includes a delete interrupted by shutdown, which is reported here rather than by close()
+      if (delete.claimFailure()) {
+        metricsContainer.getAssociationDeleteAsyncCascadeFailure().record();
+        log.error("Cascaded delete of subject {} for resource {} failed; it may be soft-deleted "
+            + "but not hard-deleted", qualifiedSubject, resourceId, e);
+      }
+    } finally {
+      lock.unlock();
+    }
+  }
+
+  /**
+   * Waits for queued cascaded deletes to finish, then reports each one that did not. Subclasses
+   * must call this first in close(), while they can still write to the store.
+   */
+  protected void closeCascadeDeletes() {
+    cascadeDeleteExecutor.close(CASCADE_DELETE_SHUTDOWN_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+    // Report each delete that did not finish. A running delete is only reported if it outlived
+    // the wait for termination, since otherwise it has already reported its own failure.
+    boolean terminated = cascadeDeleteExecutor.isTerminated();
+    for (CascadeDeleteTask delete : pendingCascadeDeletes) {
+      if (delete.state.compareAndSet(CascadeDeleteTask.QUEUED, CascadeDeleteTask.REPORTED)) {
+        recordCascadeNotDeleted(delete.subject, delete.resourceId,
+            "schema registry shut down before it started");
+      } else if (!terminated
+          && delete.state.compareAndSet(CascadeDeleteTask.RUNNING, CascadeDeleteTask.REPORTED)) {
+        recordCascadeNotDeleted(delete.subject, delete.resourceId,
+            "it was still running when schema registry shut down");
+      }
+    }
+    pendingCascadeDeletes.clear();
   }
 
   /**
