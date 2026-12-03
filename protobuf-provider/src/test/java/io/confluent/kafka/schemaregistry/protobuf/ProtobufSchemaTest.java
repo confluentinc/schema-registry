@@ -21,9 +21,13 @@ import com.fasterxml.jackson.databind.module.SimpleModule;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.google.common.collect.ImmutableSet;
 import com.google.protobuf.ByteString;
+import com.google.protobuf.DescriptorProtos.DescriptorProto;
+import com.google.protobuf.DescriptorProtos.FieldDescriptorProto;
+import com.google.protobuf.DescriptorProtos.FileDescriptorProto;
 import com.google.protobuf.Descriptors.Descriptor;
 import com.google.protobuf.Descriptors.EnumDescriptor;
 import com.google.protobuf.Descriptors.FieldDescriptor;
+import com.google.protobuf.Descriptors.FileDescriptor;
 import com.google.protobuf.DynamicMessage;
 import com.google.protobuf.Int32Value;
 import com.google.protobuf.Int64Value;
@@ -78,6 +82,7 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
@@ -4215,5 +4220,87 @@ public class ProtobufSchemaTest {
 
     assertEquals("the rule was evaluated against the wrong names: " + errors,
         Collections.emptyList(), errors);
+  }
+
+  // 40 layers of two files, each importing both files of the layer below: 80 files, but
+  // 2^41 import paths, so this finishes only if a shared import is converted once.
+  @Test(timeout = 60000)
+  public void testSharedImportsConvertedOncePerFile() throws Exception {
+    List<FileDescriptor> files = layeredFiles("shared", 40, 2);
+    FileDescriptor root = fileImporting("shared/root.proto", "shared.root", files.subList(78, 80));
+
+    ProtobufSchema schema = new ProtobufSchema(root.getMessageTypes().get(0));
+
+    assertEquals(80, schema.dependencies().size());
+    for (FileDescriptor file : files) {
+      assertEquals(new ProtobufSchema(file).rawSchema(),
+          schema.dependencies().get(file.getName()));
+    }
+    assertEquals(new ProtobufSchema(root).rawSchema(), schema.rawSchema());
+  }
+
+  // Schemas of two types that share an import hold the one converted file, and schemas over
+  // the same file share its canonical string, so it is formatted once.
+  @Test
+  public void testSharedImportsShareFileAndCanonicalString() throws Exception {
+    FileDescriptor shared =
+        fileImporting("sharing/shared.proto", "sharing.shared", Collections.emptyList());
+    FileDescriptor first = fileImporting(
+        "sharing/first.proto", "sharing.first", Collections.singletonList(shared));
+    FileDescriptor second = fileImporting(
+        "sharing/second.proto", "sharing.second", Collections.singletonList(shared));
+
+    ProtoFileElement file = new ProtobufSchema(first).dependencies().get(shared.getName());
+    assertSame(file, new ProtobufSchema(second).dependencies().get(shared.getName()));
+
+    ProtobufSchema one = new ProtobufSchema(file, Collections.emptyList(), Collections.emptyMap());
+    ProtobufSchema two = new ProtobufSchema(file, Collections.emptyList(), Collections.emptyMap());
+    assertSame(one.canonicalString(), two.canonicalString());
+    assertEquals(new ProtobufSchema(shared).canonicalString(), one.canonicalString());
+    assertEquals(one, two);
+  }
+
+  // `layers` layers of `width` files, lowest layer first; every file imports, and has a
+  // field of, each file in the layer below it.
+  private static List<FileDescriptor> layeredFiles(String tag, int layers, int width)
+      throws Exception {
+    List<FileDescriptor> files = new ArrayList<>();
+    List<FileDescriptor> below = Collections.emptyList();
+    for (int layer = layers; layer >= 1; layer--) {
+      List<FileDescriptor> current = new ArrayList<>();
+      for (int i = 0; i < width; i++) {
+        current.add(fileImporting(tag + "/layer" + layer + "_" + i + ".proto",
+            tag + ".layer" + layer + ".f" + i, below));
+      }
+      files.addAll(current);
+      below = current;
+    }
+    return files;
+  }
+
+  private static FileDescriptor fileImporting(
+      String name, String packageName, List<FileDescriptor> imports) throws Exception {
+    FileDescriptorProto.Builder file = FileDescriptorProto.newBuilder()
+        .setName(name)
+        .setPackage(packageName)
+        .setSyntax("proto3");
+    DescriptorProto.Builder message = DescriptorProto.newBuilder().setName("M");
+    message.addField(FieldDescriptorProto.newBuilder()
+        .setName("id")
+        .setNumber(1)
+        .setLabel(FieldDescriptorProto.Label.LABEL_OPTIONAL)
+        .setType(FieldDescriptorProto.Type.TYPE_STRING));
+    for (FileDescriptor imported : imports) {
+      file.addDependency(imported.getName());
+      int number = message.getFieldCount() + 1;
+      message.addField(FieldDescriptorProto.newBuilder()
+          .setName("ref" + number)
+          .setNumber(number)
+          .setLabel(FieldDescriptorProto.Label.LABEL_OPTIONAL)
+          .setType(FieldDescriptorProto.Type.TYPE_MESSAGE)
+          .setTypeName("." + imported.getPackage() + ".M"));
+    }
+    file.addMessageType(message);
+    return FileDescriptor.buildFrom(file.build(), imports.toArray(new FileDescriptor[0]));
   }
 }

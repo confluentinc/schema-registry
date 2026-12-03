@@ -27,10 +27,16 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.google.common.base.Throwables;
+import com.google.common.cache.CacheBuilder;
+import com.google.common.cache.CacheLoader;
+import com.google.common.cache.LoadingCache;
 import com.google.common.collect.EnumHashBiMap;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Iterables;
 import com.google.common.collect.Lists;
+import com.google.common.util.concurrent.ExecutionError;
+import com.google.common.util.concurrent.UncheckedExecutionException;
 import com.google.protobuf.AnyProto;
 import com.google.protobuf.ApiProto;
 import com.google.protobuf.ByteString;
@@ -185,6 +191,20 @@ import org.slf4j.LoggerFactory;
 public class ProtobufSchema implements ParsedSchema {
 
   private static final Logger log = LoggerFactory.getLogger(ProtobufSchema.class);
+
+  // Each compiled file is converted once and each file is formatted once, however many schemas
+  // and serializers use it: formatting dominates the cost of hashing a schema. Both are keyed
+  // by identity and weakly. File values are weak too: an enum option value refers back to its
+  // own descriptor, which would otherwise pin that descriptor and its class loader.
+  private static final LoadingCache<FileDescriptor, ProtoFileElement> FILE_ELEMENTS =
+      CacheBuilder.newBuilder()
+          .weakKeys()
+          .weakValues()
+          .build(CacheLoader.from((FileDescriptor file) -> toProtoFile(file.toProto())));
+  private static final LoadingCache<ProtoFileElement, String> CANONICAL_STRINGS =
+      CacheBuilder.newBuilder()
+          .weakKeys()
+          .build(CacheLoader.from((ProtoFileElement file) -> ProtobufSchemaUtils.toString(file)));
 
   public static final String TYPE = "PROTOBUF";
 
@@ -713,6 +733,16 @@ public class ProtobufSchema implements ParsedSchema {
     );
   }
 
+  // Reads through a cache, rethrowing a failed load as the exception the loader threw.
+  private static <K, V> V cached(LoadingCache<K, V> cache, K key) {
+    try {
+      return cache.getUnchecked(key);
+    } catch (UncheckedExecutionException | ExecutionError e) {
+      Throwables.throwIfUnchecked(e.getCause());
+      throw e;
+    }
+  }
+
   private ProtoFileElement toProtoFile(String schema) {
     try {
       return ProtoParser.Companion.parse(DEFAULT_LOCATION, schema);
@@ -732,9 +762,13 @@ public class ProtobufSchema implements ParsedSchema {
   ) {
     for (FileDescriptor dependency : file.getDependencies()) {
       String depName = dependency.getName();
-      dependencies.put(depName, toProtoFile(dependency, dependencies));
+      // A file is added only after its own imports, so one already present is complete;
+      // without this check a file is converted again on every import path that reaches it.
+      if (!dependencies.containsKey(depName)) {
+        dependencies.put(depName, toProtoFile(dependency, dependencies));
+      }
     }
-    return toProtoFile(file.toProto());
+    return cached(FILE_ELEMENTS, file);
   }
 
   private static ProtoFileElement toProtoFile(FileDescriptorProto file) {
@@ -2683,7 +2717,7 @@ public class ProtobufSchema implements ParsedSchema {
       // Use double-checked locking to avoid unnecessary synchronization
       synchronized (this) {
         if (canonicalString == null) {
-          canonicalString = ProtobufSchemaUtils.toString(schemaObj);
+          canonicalString = cached(CANONICAL_STRINGS, schemaObj);
         }
       }
     }
