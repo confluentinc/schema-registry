@@ -1218,11 +1218,6 @@ public class KafkaSchemaRegistry extends AbstractSchemaRegistry implements
     }
   }
 
-  @Override
-  protected Lock lockForSubject(String qualifiedSubject) {
-    return kafkaStore.lockFor(qualifiedSubject);
-  }
-
   private Schema forwardRegisterRequestToLeader(
       String subject, RegisterSchemaRequest registerSchemaRequest, boolean normalize,
       boolean force, Map<String, String> headerProperties)

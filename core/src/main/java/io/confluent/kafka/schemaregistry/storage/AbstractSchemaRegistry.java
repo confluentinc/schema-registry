@@ -2416,15 +2416,6 @@ public abstract class AbstractSchemaRegistry implements SchemaRegistry,
     return NO_OP_LOCK;
   }
 
-  /**
-   * Returns the store lock that guards writes to the given subject. Queued cascaded deletes
-   * take it, and are chained on it, so it should be the same lock that
-   * {@link #lockForAssociation} returns for the subject's tenant.
-   */
-  protected Lock lockForSubject(String qualifiedSubject) {
-    return NO_OP_LOCK;
-  }
-
   protected CloseableIterator<SchemaRegistryValue> listAssociationValuesByResourceName(
       String resourceName, String resourceNamespace, String resourceType)
       throws StoreException {
@@ -2966,10 +2957,10 @@ public abstract class AbstractSchemaRegistry implements SchemaRegistry,
   /**
    * Deletes the associations for a resource and leaves any cascaded subject deletes to run in
    * the background. The caller holds the tenant's store lock: {@code lockForAssociation(context)}
-   * from {@code mutateAssociations}, or the subclass's own delete lock. The queued deletes take
-   * {@link #lockForSubject}. Subclasses should return the same lock from both, so that a queued
-   * delete waits for the request that queued it. A subclass whose {@code isLeader()} stays false
-   * reports every queued delete as not run.
+   * from {@code mutateAssociations}, or the subclass's own delete lock. Each queued delete takes
+   * {@link #lockForAssociation} for its subject's context, so a subclass whose lock covers the
+   * tenant makes a queued delete wait for the request that queued it. A subclass whose
+   * {@code isLeader()} stays false reports every queued delete as not run.
    */
   protected void deleteAssociationsAndQueueCascade(
       String resourceId, String resourceType, List<String> associationTypes,
@@ -2998,18 +2989,19 @@ public abstract class AbstractSchemaRegistry implements SchemaRegistry,
     String tenant = tenant();
     CascadeDeleteTask delete = new CascadeDeleteTask(qualifiedSubject, resourceId);
     pendingCascadeDeletes.add(delete);
-    boolean queued = cascadeDeleteExecutor.submit(lockForSubject(qualifiedSubject), () -> {
-      try {
-        // If close() already reported this delete as not run, it must not also run
-        if (delete.state.compareAndSet(CascadeDeleteTask.QUEUED, CascadeDeleteTask.RUNNING)) {
-          withRequestContext(tenant, () -> runCascadeDelete(delete));
+    boolean queued = cascadeDeleteExecutor.submit(
+        lockForAssociation(QualifiedSubject.contextFor(tenant(), qualifiedSubject)), () -> {
+        try {
+          // If close() already reported this delete as not run, it must not also run
+          if (delete.state.compareAndSet(CascadeDeleteTask.QUEUED, CascadeDeleteTask.RUNNING)) {
+            withRequestContext(tenant, () -> runCascadeDelete(delete));
+          }
+        } finally {
+          // Once done, close() can no longer report this delete as still running
+          delete.state.compareAndSet(CascadeDeleteTask.RUNNING, CascadeDeleteTask.DONE);
+          pendingCascadeDeletes.remove(delete);
         }
-      } finally {
-        // Once done, close() can no longer report this delete as still running
-        delete.state.compareAndSet(CascadeDeleteTask.RUNNING, CascadeDeleteTask.DONE);
-        pendingCascadeDeletes.remove(delete);
-      }
-    });
+      });
     if (!queued) {
       pendingCascadeDeletes.remove(delete);
       if (delete.state.compareAndSet(CascadeDeleteTask.QUEUED, CascadeDeleteTask.REPORTED)) {
@@ -3087,7 +3079,7 @@ public abstract class AbstractSchemaRegistry implements SchemaRegistry,
   private void runCascadeDelete(CascadeDeleteTask delete) {
     String qualifiedSubject = delete.subject;
     String resourceId = delete.resourceId;
-    Lock lock = lockForSubject(qualifiedSubject);
+    Lock lock = lockForAssociation(QualifiedSubject.contextFor(tenant(), qualifiedSubject));
     try {
       // Interruptible so that shutdown can stop a task still waiting behind a store lock
       lock.lockInterruptibly();
