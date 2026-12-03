@@ -18,7 +18,11 @@ package io.confluent.kafka.serializers.protobuf;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.protobuf.DescriptorProtos.DescriptorProto;
+import com.google.protobuf.DescriptorProtos.FieldDescriptorProto;
+import com.google.protobuf.DescriptorProtos.FileDescriptorProto;
 import com.google.protobuf.Descriptors;
+import com.google.protobuf.Descriptors.FileDescriptor;
 import com.google.protobuf.Descriptors.EnumValueDescriptor;
 import com.google.protobuf.DynamicMessage;
 import com.google.protobuf.Timestamp;
@@ -28,6 +32,7 @@ import io.confluent.kafka.schemaregistry.client.rest.entities.LifecyclePolicy;
 import io.confluent.kafka.schemaregistry.client.rest.entities.SchemaReference;
 import io.confluent.kafka.schemaregistry.client.rest.entities.requests.AssociationCreateOrUpdateInfo;
 import io.confluent.kafka.schemaregistry.client.rest.entities.requests.AssociationCreateOrUpdateRequest;
+import io.confluent.kafka.schemaregistry.client.rest.entities.requests.RegisterSchemaResponse;
 import io.confluent.kafka.schemaregistry.client.rest.exceptions.RestClientException;
 import io.confluent.kafka.schemaregistry.protobuf.ProtobufSchema.Format;
 import io.confluent.kafka.schemaregistry.protobuf.ProtobufSchemaProvider;
@@ -40,6 +45,9 @@ import io.confluent.kafka.serializers.subject.AssociatedNameStrategy;
 import io.confluent.kafka.serializers.subject.RecordNameStrategy;
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
 import org.apache.kafka.common.errors.InvalidConfigurationException;
 import org.apache.kafka.common.errors.SerializationException;
 import io.confluent.kafka.serializers.protobuf.test.TestMessageProtos.TestMessage2;
@@ -63,6 +71,7 @@ import io.confluent.kafka.serializers.protobuf.test.NestedTestProto.Status;
 import io.confluent.kafka.serializers.protobuf.test.NestedTestProto.UserId;
 import io.confluent.kafka.serializers.protobuf.test.TestMessageProtos.TestMessage;
 
+import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
@@ -425,6 +434,113 @@ public class KafkaProtobufSerializerTest {
             "user_id"
         ), "kafka_user_id")
     );
+  }
+
+  // Ten layers of two files: 20 files but over a thousand import paths. Each file is still
+  // resolved, and so registered, once.
+  @Test
+  public void testSharedImportsResolvedOncePerFile() throws Exception {
+    Map<String, Integer> registrations = new HashMap<>();
+    SchemaRegistryClient client =
+        new MockSchemaRegistryClient(ImmutableList.of(new ProtobufSchemaProvider())) {
+          @Override
+          public RegisterSchemaResponse registerWithResponse(
+              String subject, ParsedSchema schema, boolean normalize, boolean propagateSchemaTags)
+              throws IOException, RestClientException {
+            registrations.merge(subject, 1, Integer::sum);
+            return super.registerWithResponse(subject, schema, normalize, propagateSchemaTags);
+          }
+        };
+    List<FileDescriptor> files = layeredFiles("once", 10, 2);
+    FileDescriptor root = fileImporting("once/root.proto", "once.root", files.subList(18, 20));
+    KafkaProtobufSerializer<DynamicMessage> serializer =
+        new KafkaProtobufSerializer<>(client, new HashMap(serializerConfig));
+
+    serializer.serialize(topic, new RecordHeaders(),
+        DynamicMessage.newBuilder(root.getMessageTypes().get(0)).build());
+
+    for (FileDescriptor file : files) {
+      assertEquals(file.getName(), Integer.valueOf(1), registrations.get(file.getName()));
+    }
+    assertEquals(files.size() + 1, registrations.size());
+  }
+
+  // A second type sharing the first one's imports, and a second serializer on the same
+  // client, register nothing new and write the same bytes.
+  @Test
+  public void testSharedImportsAcrossTypesAndSerializers() throws Exception {
+    List<FileDescriptor> files = layeredFiles("across", 3, 2);
+    List<FileDescriptor> roots = ImmutableList.of(
+        fileImporting("across/first.proto", "across.first", files.subList(4, 6)),
+        fileImporting("across/second.proto", "across.second", files.subList(4, 6)));
+    KafkaProtobufSerializer<DynamicMessage> serializer =
+        new KafkaProtobufSerializer<>(schemaRegistry, new HashMap(serializerConfig));
+    KafkaProtobufSerializer<DynamicMessage> other =
+        new KafkaProtobufSerializer<>(schemaRegistry, new HashMap(serializerConfig));
+
+    for (FileDescriptor root : roots) {
+      Descriptors.Descriptor type = root.getMessageTypes().get(0);
+      DynamicMessage message = DynamicMessage.newBuilder(type)
+          .setField(type.findFieldByName("id"), root.getName())
+          .build();
+      String rootTopic = root.getPackage();
+      RecordHeaders headers = new RecordHeaders();
+      byte[] bytes = serializer.serialize(rootTopic, headers, message);
+      RecordHeaders otherHeaders = new RecordHeaders();
+      assertArrayEquals(bytes, other.serialize(rootTopic, otherHeaders, message));
+      assertEquals(headers, otherHeaders);
+      assertEquals(root.getName(), getField(
+          (DynamicMessage) protobufDeserializer.deserialize(rootTopic, headers, bytes), "id"));
+      assertEquals(Collections.singletonList(1),
+          schemaRegistry.getAllVersions(rootTopic + "-value"));
+    }
+    for (FileDescriptor file : files) {
+      assertEquals(Collections.singletonList(1), schemaRegistry.getAllVersions(file.getName()));
+    }
+  }
+
+  // `layers` layers of `width` files, lowest layer first; every file imports, and has a
+  // field of, each file in the layer below it.
+  private static List<FileDescriptor> layeredFiles(String tag, int layers, int width)
+      throws Exception {
+    List<FileDescriptor> files = new ArrayList<>();
+    List<FileDescriptor> below = Collections.emptyList();
+    for (int layer = layers; layer >= 1; layer--) {
+      List<FileDescriptor> current = new ArrayList<>();
+      for (int i = 0; i < width; i++) {
+        current.add(fileImporting(tag + "/layer" + layer + "_" + i + ".proto",
+            tag + ".layer" + layer + ".f" + i, below));
+      }
+      files.addAll(current);
+      below = current;
+    }
+    return files;
+  }
+
+  private static FileDescriptor fileImporting(
+      String name, String packageName, List<FileDescriptor> imports) throws Exception {
+    FileDescriptorProto.Builder file = FileDescriptorProto.newBuilder()
+        .setName(name)
+        .setPackage(packageName)
+        .setSyntax("proto3");
+    DescriptorProto.Builder message = DescriptorProto.newBuilder().setName("M");
+    message.addField(FieldDescriptorProto.newBuilder()
+        .setName("id")
+        .setNumber(1)
+        .setLabel(FieldDescriptorProto.Label.LABEL_OPTIONAL)
+        .setType(FieldDescriptorProto.Type.TYPE_STRING));
+    for (FileDescriptor imported : imports) {
+      file.addDependency(imported.getName());
+      int number = message.getFieldCount() + 1;
+      message.addField(FieldDescriptorProto.newBuilder()
+          .setName("ref" + number)
+          .setNumber(number)
+          .setLabel(FieldDescriptorProto.Label.LABEL_OPTIONAL)
+          .setType(FieldDescriptorProto.Type.TYPE_MESSAGE)
+          .setTypeName("." + imported.getPackage() + ".M"));
+    }
+    file.addMessageType(message);
+    return FileDescriptor.buildFrom(file.build(), imports.toArray(new FileDescriptor[0]));
   }
 
   @Test
