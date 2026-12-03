@@ -19,7 +19,9 @@ package io.confluent.kafka.schemaregistry.encryption.azure;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
+import static org.junit.Assert.assertTrue;
 
+import com.azure.core.exception.AzureException;
 import com.azure.core.http.HttpClient;
 import com.azure.core.http.HttpHeaderName;
 import com.azure.core.http.HttpHeaders;
@@ -30,9 +32,13 @@ import com.azure.core.http.HttpRequest;
 import com.azure.core.http.HttpResponse;
 import com.azure.core.http.policy.RetryStrategy;
 import com.azure.core.util.Context;
+import com.azure.security.keyvault.keys.cryptography.CryptographyClient;
+import com.azure.security.keyvault.keys.cryptography.CryptographyClientBuilder;
+import com.azure.security.keyvault.keys.cryptography.models.EncryptionAlgorithm;
 import java.nio.ByteBuffer;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
+import java.security.GeneralSecurityException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -125,6 +131,84 @@ public class DeadlineRetryPolicyTest {
     HttpResponse response = vault.pipeline(BUDGET).send(request()).block();
     assertEquals(503, response.getStatusCode());
     assertEquals(6, vault.requests.size());
+  }
+
+  @Test
+  public void callsInOneOperationShareTheBudget() {
+    // 8s per attempt: the first call gets two attempts (16s), so the second call cannot fit a
+    // 15s attempt in what is left of 30s and is not sent.
+    FakeVault vault = new FakeVault(Duration.ofSeconds(8), attempt -> 503);
+    HttpPipeline pipeline = vault.pipeline(BUDGET);
+    try (DeadlineRetryPolicy.OperationScope scope = DeadlineRetryPolicy.beginOperation()) {
+      assertEquals(503, pipeline.sendSync(request(), Context.NONE).getStatusCode());
+      assertEquals(2, vault.requests.size());
+      assertThrows(AzureException.class, () -> pipeline.sendSync(request(), Context.NONE));
+      assertThrows(AzureException.class, () -> pipeline.send(request()).block());
+      assertEquals(2, vault.requests.size());
+    }
+    // The scope is gone, so the next call starts a budget of its own.
+    assertEquals(503, pipeline.sendSync(request(), Context.NONE).getStatusCode());
+    assertEquals(4, vault.requests.size());
+  }
+
+  @Test
+  public void laterCallInAnOperationIsRefusedOnceTheFirstUsedTheBudget() {
+    FakeVault vault = new FakeVault(Duration.ofSeconds(4), attempt -> 503);
+    HttpPipeline pipeline = vault.pipeline(BUDGET);
+    try (DeadlineRetryPolicy.OperationScope scope = DeadlineRetryPolicy.beginOperation()) {
+      pipeline.sendSync(request(), Context.NONE);
+      // 4, 8, 12 fit (12 + 15 = 27); after the fourth attempt 16 + 15 = 31 does not.
+      assertEquals(4, vault.requests.size());
+      // 16s used: nothing more is sent, where a fresh budget would have allowed four attempts.
+      assertThrows(AzureException.class, () -> pipeline.sendSync(request(), Context.NONE));
+      assertEquals(4, vault.requests.size());
+    }
+  }
+
+  @Test
+  public void fastCallsInOneOperationAllRun() {
+    FakeVault vault = new FakeVault(Duration.ofMillis(10), attempt -> 200);
+    HttpPipeline pipeline = vault.pipeline(BUDGET);
+    try (DeadlineRetryPolicy.OperationScope scope = DeadlineRetryPolicy.beginOperation();
+        DeadlineRetryPolicy.OperationScope nested = DeadlineRetryPolicy.beginOperation()) {
+      for (int i = 0; i < 3; i++) {
+        assertEquals(200, pipeline.sendSync(request(), Context.NONE).getStatusCode());
+      }
+    }
+    assertEquals(3, vault.requests.size());
+  }
+
+  @Test
+  public void withoutABudgetAnOperationScopeChangesNothing() {
+    FakeVault vault = new FakeVault(Duration.ofHours(1), attempt -> 503);
+    HttpPipeline pipeline = vault.pipeline(null);
+    try (DeadlineRetryPolicy.OperationScope scope = DeadlineRetryPolicy.beginOperation()) {
+      pipeline.sendSync(request(), Context.NONE);
+      pipeline.sendSync(request(), Context.NONE);
+    }
+    assertEquals(12, vault.requests.size());
+  }
+
+  @Test
+  public void aeadEncryptSharesOneBudgetAcrossTheKeyFetchAndTheCryptoCall() {
+    // Through the real CryptographyClient: it fetches the key (GET) and then encrypts (POST).
+    // The hung-ish vault uses up the budget on the GET, so the POST must not be sent.
+    FakeVault vault = new FakeVault(Duration.ofSeconds(8), attempt -> 503);
+    CryptographyClient client = new CryptographyClientBuilder()
+        .pipeline(vault.pipeline(BUDGET))
+        .keyIdentifier("https://vault.example/keys/key1/0123456789abcdef0123456789abcdef")
+        .buildClient();
+    AzureKmsAead aead = new AzureKmsAead(client, EncryptionAlgorithm.RSA_OAEP_256);
+
+    assertThrows(GeneralSecurityException.class, () -> aead.encrypt(new byte[] {1}, new byte[0]));
+    assertEquals(2, vault.requests.size());
+    for (HttpRequest sent : vault.requests) {
+      assertEquals(HttpMethod.GET, sent.getHttpMethod());
+    }
+
+    // The next operation starts a budget of its own.
+    assertThrows(GeneralSecurityException.class, () -> aead.decrypt(new byte[] {1}, new byte[0]));
+    assertTrue(vault.requests.size() > 2);
   }
 
   @Test

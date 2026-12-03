@@ -272,7 +272,8 @@ public final class AzureKmsClient implements KmsClient {
     // a decrypt-only call site never triggers a wasted version-resolution round trip: getAead() is
     // called for both encrypt and decrypt, and decrypt's own resolution (if needed at all) comes
     // from whatever version is embedded in the ciphertext, not from re-resolving "current" here.
-    // Same pipeline as the wrap, so the lookup shares its timeouts; it has a budget of its own.
+    // Same pipeline as the wrap, and called from inside encrypt, so the lookup shares its
+    // timeouts and its operation budget.
     Supplier<Map.Entry<CryptographyClient, String>> encryptTarget = () -> {
       try {
         String resolvedKeyUri = AzureKmsDriver.getVersionedKeyId(clientConfigs, keyUri, pipeline);
