@@ -180,8 +180,7 @@ public final class AzureKmsClient implements KmsClient {
       return new RetryPolicy(
           new ExponentialBackoff(DEFAULT_MAX_RETRIES, RETRY_BASE_DELAY, RETRY_MAX_DELAY));
     }
-    // fromConfigs guarantees both are present. A timed-out attempt drops the connection, so each
-    // retry costs connect + request.
+    // Both are present (see fromConfigs). Each retry reconnects, so it costs connect + request.
     Duration attempt = timeouts.connectTimeout().get().plus(timeouts.requestTimeout().get());
     return new DeadlineRetryPolicy(DEFAULT_MAX_RETRIES, RETRY_BASE_DELAY, RETRY_MAX_DELAY,
         attempt, timeouts.operationTimeout().get());
@@ -272,8 +271,6 @@ public final class AzureKmsClient implements KmsClient {
     // a decrypt-only call site never triggers a wasted version-resolution round trip: getAead() is
     // called for both encrypt and decrypt, and decrypt's own resolution (if needed at all) comes
     // from whatever version is embedded in the ciphertext, not from re-resolving "current" here.
-    // Same pipeline as the wrap, and called from inside encrypt, so the lookup shares its
-    // timeouts and its operation budget.
     Supplier<Map.Entry<CryptographyClient, String>> encryptTarget = () -> {
       try {
         String resolvedKeyUri = AzureKmsDriver.getVersionedKeyId(clientConfigs, keyUri, pipeline);

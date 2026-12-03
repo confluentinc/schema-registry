@@ -40,13 +40,8 @@ import reactor.core.publisher.Mono;
 
 /**
  * Exponential-backoff retry that grants a retry only while
- * {@code elapsed + delay + one worst-case attempt} fits in the operation budget. azure-core's
- * RetryPolicy only counts retries, and a TimeoutPolicy cannot fire for the synchronous client.
- *
- * <p>One wrap or unwrap is several HTTP calls (the SDK fetches the key before the crypto call,
- * and a versionless key may be resolved first). Calls made inside {@link #beginOperation()} share
- * one clock, so the budget covers all of them: a later call is not started at all once another
- * worst-case attempt no longer fits. Outside such a scope each call has a budget of its own.
+ * {@code elapsed + delay + one worst-case attempt} fits in the operation budget. Requests made
+ * inside {@link #beginOperation()} share one budget; otherwise each request has its own.
  */
 final class DeadlineRetryPolicy implements HttpPipelinePolicy {
 
@@ -55,10 +50,9 @@ final class DeadlineRetryPolicy implements HttpPipelinePolicy {
   // The synchronous Key Vault client runs the pipeline on the calling thread.
   private static final ThreadLocal<OperationScope> CURRENT = new ThreadLocal<>();
 
-  /** Marks one KMS operation on this thread; close it when the operation ends. */
   static final class OperationScope implements AutoCloseable {
     private final boolean owner;
-    // Set by the first HTTP call in the scope, from that policy's clock.
+    // Set by the first request in the scope.
     private Long startNanos;
 
     private OperationScope(boolean owner) {
@@ -73,7 +67,7 @@ final class DeadlineRetryPolicy implements HttpPipelinePolicy {
     }
   }
 
-  /** Starts an operation whose HTTP calls share one budget. A nested call joins the outer one. */
+  /** Starts an operation on this thread. A nested call joins the outer one. */
   static OperationScope beginOperation() {
     if (CURRENT.get() != null) {
       return new OperationScope(false);
@@ -106,11 +100,7 @@ final class DeadlineRetryPolicy implements HttpPipelinePolicy {
     this.nanoClock = nanoClock;
   }
 
-  /**
-   * The start of the budget for a call beginning now: the start of the enclosing operation if
-   * there is one, otherwise now. Throws if an earlier call in the operation has already used so
-   * much of the budget that one more worst-case attempt does not fit.
-   */
+  /** Start of this request's budget. Throws if the operation has no room for one attempt. */
   private long operationStart() {
     long now = nanoClock.getAsLong();
     OperationScope scope = CURRENT.get();
@@ -235,7 +225,6 @@ final class DeadlineRetryPolicy implements HttpPipelinePolicy {
       Duration elapsed = Duration.ofNanos(nanoClock.getAsLong() - startNanos);
       Duration needed = elapsed.plus(delay).plus(attempt);
       if (needed.compareTo(budget) > 0) {
-        // WARN: otherwise a failure the deadline cut short looks like exhausted retries.
         log.warn("Not retrying Key Vault request after attempt {} ({}): {} elapsed, next attempt "
             + "would need up to {} of the {} operation timeout",
             tryCount + 1, describe(response, error), elapsed, needed, budget);

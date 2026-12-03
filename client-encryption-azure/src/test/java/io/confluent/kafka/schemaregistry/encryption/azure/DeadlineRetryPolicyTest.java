@@ -117,7 +117,6 @@ public class DeadlineRetryPolicyTest {
 
   @Test
   public void asyncRetriableStatusThenExceptionsStaysWithinTheCap() {
-    // The exhausted chain's error must not be retried again by the first attempt's handler.
     FakeVault vault = new FakeVault(Duration.ofMillis(10),
         attempt -> attempt == 0 ? (Object) 503 : new TimeoutException("response timed out"));
     assertThrows(RuntimeException.class, () -> vault.pipeline(BUDGET).send(request()).block());
@@ -146,7 +145,6 @@ public class DeadlineRetryPolicyTest {
       assertThrows(AzureException.class, () -> pipeline.send(request()).block());
       assertEquals(2, vault.requests.size());
     }
-    // The scope is gone, so the next call starts a budget of its own.
     assertEquals(503, pipeline.sendSync(request(), Context.NONE).getStatusCode());
     assertEquals(4, vault.requests.size());
   }
@@ -159,7 +157,6 @@ public class DeadlineRetryPolicyTest {
       pipeline.sendSync(request(), Context.NONE);
       // 4, 8, 12 fit (12 + 15 = 27); after the fourth attempt 16 + 15 = 31 does not.
       assertEquals(4, vault.requests.size());
-      // 16s used: nothing more is sent, where a fresh budget would have allowed four attempts.
       assertThrows(AzureException.class, () -> pipeline.sendSync(request(), Context.NONE));
       assertEquals(4, vault.requests.size());
     }
@@ -191,8 +188,7 @@ public class DeadlineRetryPolicyTest {
 
   @Test
   public void aeadEncryptSharesOneBudgetAcrossTheKeyFetchAndTheCryptoCall() {
-    // Through the real CryptographyClient: it fetches the key (GET) and then encrypts (POST).
-    // The hung-ish vault uses up the budget on the GET, so the POST must not be sent.
+    // The key fetch (GET) uses up the budget, so the encrypt (POST) must not be sent.
     FakeVault vault = new FakeVault(Duration.ofSeconds(8), attempt -> 503);
     CryptographyClient client = new CryptographyClientBuilder()
         .pipeline(vault.pipeline(BUDGET))
@@ -206,7 +202,6 @@ public class DeadlineRetryPolicyTest {
       assertEquals(HttpMethod.GET, sent.getHttpMethod());
     }
 
-    // The next operation starts a budget of its own.
     assertThrows(GeneralSecurityException.class, () -> aead.decrypt(new byte[] {1}, new byte[0]));
     assertTrue(vault.requests.size() > 2);
   }
