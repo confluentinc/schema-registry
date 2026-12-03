@@ -16,6 +16,7 @@
 
 package io.confluent.kafka.serializers.protobuf;
 
+import com.google.common.collect.Iterables;
 import com.google.protobuf.Message;
 import com.squareup.wire.schema.internal.parser.ProtoFileElement;
 import io.confluent.kafka.schemaregistry.ParsedSchema;
@@ -381,11 +382,14 @@ public abstract class AbstractKafkaProtobufSerializer<T extends Message>
         isKey,
         null,
         schema.rawSchema(),
-        dependencies
+        dependencies,
+        new HashMap<>()
     );
     return schema.copy(s.getReferences(), dependencies);
   }
 
+  // `resolved` holds the files already resolved in this call, by import name, so that a file
+  // reached through several import paths is resolved, and looked up in the registry, once.
   private static Schema resolveDependencies(
       SchemaRegistryClient schemaRegistry,
       boolean normalizeSchema,
@@ -400,51 +404,36 @@ public abstract class AbstractKafkaProtobufSerializer<T extends Message>
       boolean isKey,
       String name,
       ProtoFileElement protoFileElement,
-      Map<String, ProtoFileElement> dependencies
+      Map<String, ProtoFileElement> dependencies,
+      Map<String, Schema> resolved
   ) throws IOException, RestClientException {
     List<SchemaReference> references = new ArrayList<>();
-    for (String dep : protoFileElement.getImports()) {
+    for (String dep : Iterables.concat(
+        protoFileElement.getImports(), protoFileElement.getPublicImports())) {
       if (skipKnownTypes && ProtobufSchema.knownTypes().contains(dep)) {
         dependencies.remove(dep);
         continue;
       }
-      Schema subschema = resolveDependencies(schemaRegistry,
-          normalizeSchema,
-          autoRegisterSchema,
-          propagateSchemaTags,
-          useLatestVersion,
-          latestCompatStrict,
-          latestVersions,
-          skipKnownTypes,
-          strategy,
-          topic,
-          isKey,
-          dep,
-          dependencies.get(dep),
-          dependencies
-      );
-      references.add(new SchemaReference(dep, subschema.getSubject(), subschema.getVersion()));
-    }
-    for (String dep : protoFileElement.getPublicImports()) {
-      if (skipKnownTypes && ProtobufSchema.knownTypes().contains(dep)) {
-        dependencies.remove(dep);
-        continue;
+      Schema subschema = resolved.get(dep);
+      if (subschema == null) {
+        subschema = resolveDependencies(schemaRegistry,
+            normalizeSchema,
+            autoRegisterSchema,
+            propagateSchemaTags,
+            useLatestVersion,
+            latestCompatStrict,
+            latestVersions,
+            skipKnownTypes,
+            strategy,
+            topic,
+            isKey,
+            dep,
+            dependencies.get(dep),
+            dependencies,
+            resolved
+        );
+        resolved.put(dep, subschema);
       }
-      Schema subschema = resolveDependencies(schemaRegistry,
-          normalizeSchema,
-          autoRegisterSchema,
-          propagateSchemaTags,
-          useLatestVersion,
-          latestCompatStrict,
-          latestVersions,
-          skipKnownTypes,
-          strategy,
-          topic,
-          isKey,
-          dep,
-          dependencies.get(dep),
-          dependencies
-      );
       references.add(new SchemaReference(dep, subschema.getSubject(), subschema.getVersion()));
     }
     ProtobufSchema schema = new ProtobufSchema(protoFileElement, references, dependencies);
