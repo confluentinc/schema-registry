@@ -96,7 +96,6 @@ public class GcpKmsDriverTimeoutsTest {
     KmsClient client = GcpKmsDriver.newKmsClientWithCloudKms(Optional.of(KEY_URI),
         Optional.of(fakeCredentials()), null, KmsTimeouts.NONE);
 
-    // google-http-client's defaults.
     CloudKMS cloudKms = cloudKmsOf(client);
     assertNotNull(cloudKms);
     HttpRequest request = sampleRequest(cloudKms);

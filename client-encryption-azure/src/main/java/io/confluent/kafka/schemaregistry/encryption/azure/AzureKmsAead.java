@@ -88,8 +88,7 @@ public final class AzureKmsAead implements Aead {
     this.clientFactory = clientFactory;
   }
 
-  // encrypt and decrypt each make several Key Vault calls (version lookup, the SDK's key fetch,
-  // the crypto call); the scope makes them share one operation timeout.
+  // The scope makes the Key Vault requests of one encrypt or decrypt share one operation timeout.
   @Override
   public byte[] encrypt(final byte[] plaintext, final byte[] associatedData)
       throws GeneralSecurityException {
