@@ -85,6 +85,7 @@ import jakarta.ws.rs.container.AsyncResponse;
 import jakarta.ws.rs.container.Suspended;
 import jakarta.ws.rs.core.Context;
 import jakarta.ws.rs.core.HttpHeaders;
+import jakarta.ws.rs.core.UriInfo;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
@@ -129,9 +130,27 @@ public class SubjectsResource {
       .weigher((List<Object> key, Computed computed) -> cacheWeight(key, computed.locations()))
       .buildAsync();
 
+  // The request, for asSent; null where the server doesn't inject it.
+  @Context
+  UriInfo uriInfo;
+
   @Inject
   public SubjectsResource(SchemaRegistry schemaRegistry) {
     this.schemaRegistry = schemaRegistry;
+  }
+
+  /**
+   * A query parameter's value, empty if it was sent empty. Not every JAX-RS server hands an
+   * empty value over: Quarkus REST gives it as absent, and so the default in its place.
+   */
+  private String asSent(String name, String value) {
+    if (uriInfo != null) {
+      List<String> sent = uriInfo.getQueryParameters().get(name);
+      if (sent != null && !sent.isEmpty() && sent.get(0).isEmpty()) {
+        return "";
+      }
+    }
+    return value;
   }
 
   @POST
@@ -310,6 +329,8 @@ public class SubjectsResource {
       @Parameter(description = "Whether to return deleted subjects only")
       @QueryParam("deletedOnly") boolean lookupDeletedOnlySubjects
   ) {
+    // Sent empty, the prefix is the default context's subjects, not the default's every context.
+    subjectPrefix = asSent("subjectPrefix", subjectPrefix);
     LookupFilter filter = LookupFilter.DEFAULT;
     // if both deleted && deletedOnly are true, return deleted only
     if (lookupDeletedOnlySubjects) {
@@ -403,6 +424,7 @@ public class SubjectsResource {
       @QueryParam("compatibilityPolicy") String compatibilityPolicy) {
 
     subject = QualifiedSubject.normalize(schemaRegistry.tenant(), subject);
+    compatibilityPolicy = asSent("compatibilityPolicy", compatibilityPolicy);
     if ((fromVersion == null) == (fromId == null) || (toVersion == null) == (toId == null)) {
       throw Errors.invalidProvenanceRequestException("Name each end of the range once: by "
           + "version (fromVersion, toVersion) or by schema id (fromId, toId).");
