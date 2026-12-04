@@ -107,7 +107,7 @@
         <json-schema.version>1.14.6</json-schema.version>
         <json-skema.version>0.33.0</json-skema.version>
         <kcache.version>5.4.0</kcache.version>
-        <proto-google-common-protos.version>2.53.0</proto-google-common-protos.version>
+        <proto-google-common-protos.version>2.74.0</proto-google-common-protos.version>
         <protobuf.maven.plugin.version>2.10.3</protobuf.maven.plugin.version>
         <okio.version>3.4.0</okio.version>
         <re2.version>1.8</re2.version>
