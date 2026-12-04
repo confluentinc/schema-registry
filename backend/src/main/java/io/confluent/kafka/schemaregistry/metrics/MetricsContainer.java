@@ -20,10 +20,10 @@ import io.confluent.kafka.schemaregistry.json.JsonSchema;
 import io.confluent.kafka.schemaregistry.protobuf.ProtobufSchema;
 import io.confluent.kafka.schemaregistry.rest.SchemaRegistryConfig;
 import io.confluent.kafka.schemaregistry.utils.AppInfoParser;
-import io.confluent.rest.Application;
 import io.confluent.rest.RestConfig;
 import org.apache.kafka.clients.CommonClientConfigs;
 import org.apache.kafka.clients.producer.ProducerConfig;
+import org.apache.kafka.common.config.ConfigException;
 import org.apache.kafka.common.MetricName;
 import org.apache.kafka.common.metrics.JmxReporter;
 import org.apache.kafka.common.metrics.KafkaMetricsContext;
@@ -42,6 +42,7 @@ import java.security.cert.Certificate;
 import java.security.cert.X509Certificate;
 import java.util.Collections;
 import java.util.Enumeration;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
@@ -132,8 +133,7 @@ public class MetricsContainer {
   private final MetricsContext metricsContext;
 
   public MetricsContainer(SchemaRegistryConfig config, String kafkaClusterId) {
-    this.configuredTags =
-        Application.parseListToMap(config.getList(RestConfig.METRICS_TAGS_CONFIG));
+    this.configuredTags = parseTags(config.getList(RestConfig.METRICS_TAGS_CONFIG));
 
     List<MetricsReporter> reporters = config.getConfiguredInstances(
         config.getList(ProducerConfig.METRIC_REPORTER_CLASSES_CONFIG),
@@ -245,6 +245,20 @@ public class MetricsContainer {
 
   public MetricsContext getMetricsContext() {
     return metricsContext;
+  }
+
+  // As rest-utils' Application.parseListToMap, message included: that class loads the Jetty
+  // server, which the registry itself does not need.
+  static Map<String, String> parseTags(List<String> entries) {
+    Map<String, String> tags = new HashMap<>();
+    for (String entry : entries) {
+      String[] keyValue = entry.split("\\s*:\\s*", -1);
+      if (keyValue.length != 2) {
+        throw new ConfigException("Map entry should be of form <key>:<value");
+      }
+      tags.put(keyValue[0], keyValue[1]);
+    }
+    return tags;
   }
 
   private static MetricsReporter getJmxReporter(SchemaRegistryConfig config) {
