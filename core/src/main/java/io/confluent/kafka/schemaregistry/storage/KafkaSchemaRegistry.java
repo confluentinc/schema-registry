@@ -1231,9 +1231,8 @@ public class KafkaSchemaRegistry extends AbstractSchemaRegistry implements
       String resourceId, String resourceType, List<String> associationTypes,
       boolean cascadeLifecycle)
       throws SchemaRegistryException {
-    // The caller holds the tenant's store lock: kafkaStore.lockFor(subject) from
-    // deleteAssociationsOrForward, or lockForAssociation(context) from mutateAssociations.
-    // Both resolve to the same lock for a tenant, which the queued deletes also take.
+    // Whichever lock the caller holds (see the superclass Javadoc) is the tenant's store lock,
+    // which the queued deletes also take.
     List<Association> associations = validateDeleteAssociations(
         resourceId, resourceType, associationTypes, cascadeLifecycle);
     List<String> queued = new ArrayList<>();
