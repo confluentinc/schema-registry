@@ -2958,9 +2958,10 @@ public abstract class AbstractSchemaRegistry implements SchemaRegistry,
    * Deletes the associations for a resource and leaves any cascaded subject deletes to run in
    * the background. The caller holds the tenant's store lock: {@code lockForAssociation(context)}
    * from {@code mutateAssociations}, or the subclass's own delete lock. Each queued delete takes
-   * {@link #lockForAssociation} for its subject's context, so a subclass whose lock covers the
-   * tenant makes a queued delete wait for the request that queued it. A subclass whose
-   * {@code isLeader()} stays false reports every queued delete as not run.
+   * {@link #lockForAssociation} for its subject's tenant-qualified context, the form
+   * {@code mutateAssociations} locks with, so a subclass whose lock covers the tenant makes a
+   * queued delete wait for the request that queued it. A subclass whose {@code isLeader()} stays
+   * false reports every queued delete as not run.
    */
   protected void deleteAssociationsAndQueueCascade(
       String resourceId, String resourceType, List<String> associationTypes,
@@ -2990,7 +2991,7 @@ public abstract class AbstractSchemaRegistry implements SchemaRegistry,
     CascadeDeleteTask delete = new CascadeDeleteTask(qualifiedSubject, resourceId);
     pendingCascadeDeletes.add(delete);
     boolean queued = cascadeDeleteExecutor.submit(
-        lockForAssociation(QualifiedSubject.contextFor(tenant(), qualifiedSubject)), () -> {
+        lockForAssociation(QualifiedSubject.qualifiedContextFor(tenant, qualifiedSubject)), () -> {
         try {
           // If close() already reported this delete as not run, it must not also run
           if (delete.state.compareAndSet(CascadeDeleteTask.QUEUED, CascadeDeleteTask.RUNNING)) {
@@ -3079,7 +3080,8 @@ public abstract class AbstractSchemaRegistry implements SchemaRegistry,
   private void runCascadeDelete(CascadeDeleteTask delete) {
     String qualifiedSubject = delete.subject;
     String resourceId = delete.resourceId;
-    Lock lock = lockForAssociation(QualifiedSubject.contextFor(tenant(), qualifiedSubject));
+    Lock lock = lockForAssociation(
+        QualifiedSubject.qualifiedContextFor(tenant(), qualifiedSubject));
     try {
       // Interruptible so that shutdown can stop a task still waiting behind a store lock
       lock.lockInterruptibly();
