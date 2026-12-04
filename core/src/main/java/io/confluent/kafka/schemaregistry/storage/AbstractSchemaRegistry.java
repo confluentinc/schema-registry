@@ -2406,6 +2406,15 @@ public abstract class AbstractSchemaRegistry implements SchemaRegistry,
     return NO_OP_LOCK;
   }
 
+  /**
+   * Returns the lock that {@link #mutateAssociations} holds while it applies one op request.
+   * The default is {@link #lockForAssociation(String)} whether or not the request is a dry run;
+   * a subclass whose dry runs need no lock can override this.
+   */
+  protected Lock lockForAssociation(String context, boolean dryRun) {
+    return lockForAssociation(context);
+  }
+
   protected CloseableIterator<SchemaRegistryValue> listAssociationValuesByResourceName(
       String resourceName, String resourceNamespace, String resourceType)
       throws StoreException {
@@ -2946,10 +2955,11 @@ public abstract class AbstractSchemaRegistry implements SchemaRegistry,
 
   /**
    * Deletes the associations for a resource and leaves any cascaded subject deletes to run in
-   * the background. The caller holds the store lock for the resource's tenant
-   * ({@code lockFor(subject)} or {@code lockForAssociation(context)}). By default there is no
-   * background executor, so this deletes everything synchronously. Subclasses that want
-   * background deletes must override this method and provide their own executor.
+   * the background. It is never called for a dry run, and the caller holds the store lock for the
+   * resource's tenant ({@code lockFor(subject)} or {@code lockForAssociation(context, false)}).
+   * By default there is no background executor, so this deletes everything synchronously.
+   * Subclasses that want background deletes must override this method and provide their own
+   * executor.
    */
   protected void deleteAssociationsAndQueueCascade(
       String resourceId, String resourceType, List<String> associationTypes,
@@ -3165,7 +3175,7 @@ public abstract class AbstractSchemaRegistry implements SchemaRegistry,
         results.add(new AssociationResult(req.getError(), null));
         continue;
       }
-      Lock lock = lockForAssociation(context);
+      Lock lock = lockForAssociation(context, dryRun);
       lock.lock();
       try {
         req.validate(dryRun);
