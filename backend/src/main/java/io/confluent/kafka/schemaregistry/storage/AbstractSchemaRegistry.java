@@ -100,7 +100,6 @@ import java.util.Comparator;
 import java.util.HashSet;
 import org.apache.kafka.common.config.ConfigDef;
 import org.apache.kafka.common.utils.Time;
-import org.eclipse.jetty.server.Handler;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -205,7 +204,6 @@ public abstract class AbstractSchemaRegistry implements SchemaRegistry,
   protected final MetricsContainer metricsContainer;
   protected final Map<String, SchemaProvider> providers;
   protected final List<SchemaRegistryResourceExtension> resourceExtensions;
-  protected final List<Handler.Singleton> customHandler;
   protected final List<UpdateRequestHandler> updateRequestHandlers;
   protected final SslFactory sslFactory;
   protected final LoadingCache<RawSchema, ParsedSchema> newSchemaCache;
@@ -247,7 +245,6 @@ public abstract class AbstractSchemaRegistry implements SchemaRegistry,
     this.metricsContainer = metricsContainer;
     this.providers = initProviders();
     this.resourceExtensions = initResourceExtensions();
-    this.customHandler = new CopyOnWriteArrayList<>();
     this.updateRequestHandlers = new CopyOnWriteArrayList<>();
     this.ruleSetHandler = new RuleSetHandler();
     String interInstanceListenerNameConfig = config.interInstanceListenerName();
@@ -1549,10 +1546,6 @@ public abstract class AbstractSchemaRegistry implements SchemaRegistry,
     return errorMessages;
   }
 
-  public void removeCustomHandler(Handler.Singleton handler) {
-    customHandler.remove(handler);
-  }
-
   public int normalizeLimit(int suppliedLimit, int defaultLimit, int maxLimit) {
     int limit = defaultLimit;
     if (suppliedLimit > 0 && suppliedLimit <= maxLimit) {
@@ -2322,16 +2315,6 @@ public abstract class AbstractSchemaRegistry implements SchemaRegistry,
     handlers.add(ruleSetHandler);
     handlers.addAll(updateRequestHandlers);
     return new CompositeUpdateRequestHandler(handlers);
-  }
-
-  @Override
-  public List<Handler.Singleton> getCustomHandler() {
-    return customHandler;
-  }
-
-  @Override
-  public void addCustomHandler(Handler.Singleton handler) {
-    customHandler.add(handler);
   }
 
   @Override

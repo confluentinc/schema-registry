@@ -109,7 +109,7 @@ public class SchemaRegistryExtensionTest extends ClusterTestHarness {
   @Test
   public void testExtensionAddedHandler() throws Exception {
     SchemaRegistry kafkaSchemaRegistry = restApp.schemaRegistry();
-    Assert.assertEquals(kafkaSchemaRegistry.getCustomHandler().size(), 2);
+    Assert.assertEquals(CustomHandlers.get(kafkaSchemaRegistry).size(), 2);
 
     String schemaString1 = AvroUtils.parseSchema("{\"type\":\"record\","
             + "\"name\":\"myrecord\","
@@ -118,7 +118,7 @@ public class SchemaRegistryExtensionTest extends ClusterTestHarness {
     restApp.restClient.setBasicAuthCredentialProvider(basicAuthCredentialProvider);
     restApp.restClient.registerSchema(schemaString1, SUBJECT);
     // verify extension added handler and it worked
-    Assert.assertEquals(kafkaSchemaRegistry.getCustomHandler().size(), 3);
+    Assert.assertEquals(CustomHandlers.get(kafkaSchemaRegistry).size(), 3);
 
   }
 
@@ -130,7 +130,7 @@ public class SchemaRegistryExtensionTest extends ClusterTestHarness {
     AtomicReference<TestSecurityOrderHandler> testHandlerRef = new AtomicReference<>();
     // Get the schema registry and find our test handler
     SchemaRegistry kafkaSchemaRegistry = restApp.schemaRegistry();
-    kafkaSchemaRegistry.getCustomHandler().forEach(handler -> {
+    CustomHandlers.get(kafkaSchemaRegistry).forEach(handler -> {
       if (handler instanceof TestSecurityOrderHandler) {
         testHandlerRef.set((TestSecurityOrderHandler) handler);
       }
@@ -257,12 +257,12 @@ public class SchemaRegistryExtensionTest extends ClusterTestHarness {
       SchemaRegistry kafkaSchemaRegistry = schemaRegistry;
       // Create a custom handler that tracks when it's called
       TestSecurityOrderHandler testHandler = new TestSecurityOrderHandler();
-      kafkaSchemaRegistry.addCustomHandler(testHandler);
-      kafkaSchemaRegistry.addCustomHandler(new Handler.Wrapper() {
+      CustomHandlers.add(kafkaSchemaRegistry, testHandler);
+      CustomHandlers.add(kafkaSchemaRegistry, new Handler.Wrapper() {
         @Override
         public boolean handle(Request request, org.eclipse.jetty.server.Response response, Callback callback) throws Exception {
           // adding another handler so we can assert handler is indeed added into the handler chain based on number of handler
-          kafkaSchemaRegistry.addCustomHandler(new Handler.Wrapper());
+          CustomHandlers.add(kafkaSchemaRegistry, new Handler.Wrapper());
           super.handle(request, response, callback);
           return true;
         }

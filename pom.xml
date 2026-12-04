@@ -45,6 +45,8 @@
     </scm>
 
     <modules>
+        <module>backend</module>
+        <module>rest-resources</module>
         <module>core</module>
         <module>schema-types</module>
         <module>client</module>

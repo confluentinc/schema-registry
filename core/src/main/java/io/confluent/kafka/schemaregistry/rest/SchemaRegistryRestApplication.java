@@ -92,21 +92,17 @@ public class SchemaRegistryRestApplication extends Application<SchemaRegistryCon
 
     // This handler runs before first Session, Security or ServletHandler
     context.insertHandler(new RequestHeaderHandler());
-    List<Handler.Singleton> schemaRegistryCustomHandlers =
-            schemaRegistry.getCustomHandler();
-    if (schemaRegistryCustomHandlers != null) {
-      for (Handler.Singleton
-              schemaRegistryCustomHandler : schemaRegistryCustomHandlers) {
-        // add all custom handlers after the security handler.
-        // This is necessary for authentication to be applied before
-        // any of the custom handlers.
-        if (context.getSecurityHandler() != null) {
-          schemaRegistryCustomHandler
-              .setHandler(context.getSecurityHandler().getHandler());
-          context.getSecurityHandler().setHandler(schemaRegistryCustomHandler);
-        } else {
-          context.insertHandler(schemaRegistryCustomHandler);
-        }
+    for (Handler.Singleton
+            schemaRegistryCustomHandler : CustomHandlers.get(schemaRegistry)) {
+      // add all custom handlers after the security handler.
+      // This is necessary for authentication to be applied before
+      // any of the custom handlers.
+      if (context.getSecurityHandler() != null) {
+        schemaRegistryCustomHandler
+            .setHandler(context.getSecurityHandler().getHandler());
+        context.getSecurityHandler().setHandler(schemaRegistryCustomHandler);
+      } else {
+        context.insertHandler(schemaRegistryCustomHandler);
       }
     }
   }

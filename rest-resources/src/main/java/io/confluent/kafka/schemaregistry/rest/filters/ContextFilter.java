@@ -61,12 +61,12 @@ public class ContextFilter implements ContainerRequestFilter {
   public void filter(ContainerRequestContext requestContext) throws IOException {
 
     String method = requestContext.getMethod();
-    String path = requestContext.getUriInfo().getPath(false);
+    String path = EncodedRequest.path(requestContext);
     if (path.startsWith("contexts/")) {
       try {
         UriBuilder builder = requestContext.getUriInfo().getRequestUriBuilder();
         MultivaluedMap<String, String> queryParams =
-            requestContext.getUriInfo().getQueryParameters(false);
+            EncodedRequest.queryParameters(requestContext);
         URI uri = modifyUri(builder, method, path, queryParams);
         requestContext.setRequestUri(uri);
       } catch (IllegalArgumentException e) {
