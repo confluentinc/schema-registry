@@ -236,6 +236,8 @@ public final class TypeAlter {
   // And those it has added, or a type given anew brought, by the name each was added under.
   private final Set<List<String>> addedWithin = new HashSet<>();
   private final Map<List<String>, String> addedAs = new HashMap<>();
+  // The ROWs within an attribute a drop left with none, each by its path.
+  private final Set<List<String>> emptied = new HashSet<>();
   // While a Protobuf type is marked: the path of the attribute the action adds, whose members
   // keep the numbers said for them, as those of an attribute of the type itself do.
   private List<String> adding;
@@ -541,6 +543,7 @@ public final class TypeAlter {
       throw new TypeRefusedException("Type " + subject + " would have no attributes; drop the "
           + (columns ? "topic" : "type") + " instead");
     }
+    refuseEmptied();
 
     LogicalType edited = null;
     if (changesSchema) {
@@ -1650,6 +1653,11 @@ public final class TypeAlter {
       // As at the top: added last, the Avro names pinned, then moved, so that it takes no
       // name another record has.
       AlterAction.AddAttribute a = (AlterAction.AddAttribute) action;
+      // After itself, it is after an attribute the ROW has not, as where it is not split.
+      if (a.name().equals(a.position().after())) {
+        throw new TypeRefusedException("Type " + subject + " has no attribute "
+            + Formats.joined(told(within), a.name()));
+      }
       applyWithin(new AlterAction.AddAttribute(within, a.name(), a.field(), null));
       applyWithin(new AlterAction.MoveAttribute(within, a.name(), a.position()));
       return true;
@@ -1679,6 +1687,12 @@ public final class TypeAlter {
     // A CHECK of the type, or of the attribute that holds it, that reads it: a drop is refused
     // while one does, and a rename rewrites them.
     List<Rule> own = f.getRules();
+    if (action instanceof AlterAction.DropAttribute
+        || action instanceof AlterAction.RenameAttribute) {
+      List<Rule> using = new ArrayList<>(struct().getRules());
+      using.addAll(f.getRules());
+      refuseUnfollowed(using, f.getName(), path);
+    }
     if (action instanceof AlterAction.DropAttribute) {
       List<Rule> using = new ArrayList<>(struct().getRules());
       using.addAll(f.getRules());
@@ -1730,6 +1744,19 @@ public final class TypeAlter {
     Field f = editedPinned.getType() == Schema.Type.STRUCT ? editedPinned.getField(name)
         : null;
     return f == null ? null : f.getSchema();
+  }
+
+  // A drop or a rename within a column is refused while a CHECK reads the column through an
+  // expression whose attributes a path is not followed into: what it reads is not known.
+  private static void refuseUnfollowed(List<Rule> rules, String column, List<String> told) {
+    for (Rule r : rules) {
+      if (Constraints.unfollowed(r.getSql()).contains(column)) {
+        throw new TypeRefusedException("Attribute " + told(told) + " is used by constraint "
+            + (r.getName() != null ? r.getName() : "CHECK (" + r.getSql() + ")")
+            + ", which reads " + Formats.segment(column) + " through an expression a path is "
+            + "not followed into; drop the constraint first");
+      }
+    }
   }
 
   // A drop is refused while a CHECK reads the attribute at a path, as checkPath() gives it;
@@ -1919,7 +1946,7 @@ public final class TypeAlter {
     String imported = importedAs(type);
     for (SchemaReference r : references) {
       Set<String> names = r.getName().equals(imported) ? Set.of(imported)
-          : TypeReferences.definedNames(lookup, subject, r);
+          : TypeReferences.declaredTypes(lookup, subject, r);
       if (names != null && names.contains(imported)) {
         QualifiedSubject ref = QualifiedSubject.create(QualifiedSubject.DEFAULT_TENANT,
             TypeReferences.referenced(subject, r.getSubject()));
@@ -2007,6 +2034,10 @@ public final class TypeAlter {
         whole.addAll(from);
         List<String> read = checkPath(f.getSchema(), from);
         List<Rule> rules = f.getRules();
+        if (action instanceof AlterAction.DropAttribute
+            || action instanceof AlterAction.RenameAttribute) {
+          refuseUnfollowed(rules, f.getName(), whole);
+        }
         if (action instanceof AlterAction.DropAttribute) {
           refuseUsed(rules, read, whole);
         } else if (action instanceof AlterAction.RenameAttribute) {
@@ -2155,13 +2186,9 @@ public final class TypeAlter {
               + "attribute in it; use two statements");
         }
       }
+      // Judged on what the statement leaves, as the type's own attributes are.
       if (fields.isEmpty()) {
-        throw new TypeRefusedException(plural == null
-            ? "Attribute " + path + " of type " + subject + " would have no attributes; drop "
-              + "it, or give it another type"
-            : "The " + plural + " of attribute " + path.substring(0, path.lastIndexOf('.'))
-              + " of type " + subject + " would have no attributes; give attribute "
-              + path.substring(0, path.lastIndexOf('.')) + " another type");
+        emptied.add(new ArrayList<>(at));
       }
     } else if (action instanceof AlterAction.MoveAttribute) {
       AlterAction.MoveAttribute a = (AlterAction.MoveAttribute) action;
@@ -2448,7 +2475,7 @@ public final class TypeAlter {
   // What the statement has said of the attributes at and below a path follows the path's
   // new name.
   private void renamedWithin(List<String> was, List<String> now) {
-    for (Set<List<String>> paths : List.of(addedWithin, droppedWithin)) {
+    for (Set<List<String>> paths : List.of(addedWithin, droppedWithin, emptied)) {
       for (List<String> path : new ArrayList<>(paths)) {
         if (startsWith(path, was)) {
           paths.remove(path);
@@ -2470,6 +2497,80 @@ public final class TypeAlter {
     addedWithin.removeIf(p -> p.size() > gone.size() && startsWith(p, gone));
     previousWithin.keySet().removeIf(p -> p.size() > gone.size() && startsWith(p, gone));
     addedAs.keySet().removeIf(p -> p.size() > gone.size() && startsWith(p, gone));
+  }
+
+  // A ROW within an attribute that a drop left with no attributes, and that still has none.
+  private void refuseEmptied() {
+    for (List<String> path : emptied) {
+      Schema target = target();
+      Field f = target.getType() == Schema.Type.STRUCT ? target.getField(path.get(0)) : null;
+      Schema row = f == null ? null : typeAt(f.getSchema(), path, 1);
+      if (row == null || row.getType() != Schema.Type.STRUCT || !row.getFields().isEmpty()) {
+        continue;
+      }
+      String last = path.get(path.size() - 1);
+      String plural = path.size() == 1 ? null : AlterAction.ELEMENT.equals(last) ? "elements"
+          : AlterAction.KEY.equals(last) ? "keys" : AlterAction.VALUE.equals(last) ? "values"
+          : null;
+      Schema holder = plural == null ? null
+          : typeAt(f.getSchema(), path.subList(0, path.size() - 1), 1);
+      if (holder != null && holder.getType() != Schema.Type.STRUCT) {
+        String of = told(path.subList(0, path.size() - 1));
+        throw new TypeRefusedException("The " + plural + " of attribute " + of + " of type "
+            + subject + " would have no attributes; give attribute " + of + " another type");
+      }
+      throw new TypeRefusedException("Attribute " + told(path) + " of type " + subject
+          + " would have no attributes; drop it, or give it another type");
+    }
+  }
+
+  // The type at a path within a type, from its k-th name; null if it has none there.
+  private static Schema typeAt(Schema type, List<String> path, int k) {
+    if (k == path.size()) {
+      return type;
+    }
+    String part = path.get(k);
+    switch (type.getType()) {
+      case STRUCT: {
+        Field f = type.getField(part);
+        return f == null ? null : typeAt(f.getSchema(), path, k + 1);
+      }
+      case ARRAY:
+      case MULTISET:
+        return AlterAction.ELEMENT.equals(part) ? typeAt(type.getElementType(), path, k + 1)
+            : null;
+      case MAP:
+        return AlterAction.KEY.equals(part) ? typeAt(type.getKeyType(), path, k + 1)
+            : AlterAction.VALUE.equals(part) ? typeAt(type.getValueType(), path, k + 1) : null;
+      default:
+        return null;
+    }
+  }
+
+  // Every attribute within a type, which a type of another kind drops.
+  private void droppedAll(Schema was, List<String> at) {
+    switch (was.getType()) {
+      case STRUCT:
+        for (Field f : was.getFields()) {
+          List<String> path = pathOf(at, f.getName());
+          droppedWithin.add(path);
+          String storedName = previousWithin.get(path);
+          if (storedName != null) {
+            droppedWithin.add(pathOf(at, storedName));
+          }
+        }
+        break;
+      case ARRAY:
+      case MULTISET:
+        droppedAll(was.getElementType(), pathOf(at, AlterAction.ELEMENT));
+        break;
+      case MAP:
+        droppedAll(was.getKeyType(), pathOf(at, AlterAction.KEY));
+        droppedAll(was.getValueType(), pathOf(at, AlterAction.VALUE));
+        break;
+      default:
+        break;
+    }
   }
 
   // The attributes within one a type given anew brings to a ROW it had, which it adds: no
@@ -2508,6 +2609,8 @@ public final class TypeAlter {
   // not given again in the statement.
   private void droppedBy(Schema was, Schema now, List<String> at) {
     if (was.getType() != now.getType()) {
+      // A type of another kind has none of them.
+      droppedAll(was, at);
       return;
     }
     switch (was.getType()) {
@@ -2591,10 +2694,12 @@ public final class TypeAlter {
       }
       case ARRAY:
       case MULTISET:
-        return isAt(type.getElementType(), path, k + 1);
+        return AlterAction.ELEMENT.equals(path.get(k))
+            && isAt(type.getElementType(), path, k + 1);
       case MAP:
-        return isAt(AlterAction.KEY.equals(path.get(k)) ? type.getKeyType()
-            : type.getValueType(), path, k + 1);
+        return (AlterAction.KEY.equals(path.get(k)) || AlterAction.VALUE.equals(path.get(k)))
+            && isAt(AlterAction.KEY.equals(path.get(k)) ? type.getKeyType()
+              : type.getValueType(), path, k + 1);
       default:
         return false;
     }

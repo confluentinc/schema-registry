@@ -22,6 +22,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import com.google.protobuf.Descriptors.Descriptor;
 import io.confluent.kafka.schemaregistry.client.rest.entities.ProvenanceField;
 import io.confluent.kafka.schemaregistry.client.rest.entities.ProvenanceVersion;
+import io.confluent.kafka.schemaregistry.client.rest.entities.SchemaReference;
 import io.confluent.kafka.schemaregistry.protobuf.ProtobufSchema;
 import io.confluent.kafka.schemaregistry.type.logical.LogicalTypeToDdlConverter;
 import io.confluent.kafka.schemaregistry.type.logical.Schema;
@@ -35,6 +36,7 @@ import io.confluent.kafka.schemaregistry.type.logical.statements.AlterAction.Ren
 import io.confluent.kafka.schemaregistry.type.logical.statements.TypeScripts.BodyKind;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.stream.Collectors;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -898,5 +900,85 @@ class TypeAlterNestedPathTest {
     registry.alter("nrd", new RenameAttribute(R, "a", "z"), new DropAttribute(R, "z", false),
         new AlterAttributeType("r", "ROW(b INT)"));
     assertThat(names("nrd", "r")).containsExactly("b");
+  }
+  // A CHECK reading a column through an expression a path is not followed into blocks a drop
+  // or a rename within the column: what it reads is not known.
+  @ParameterizedTest
+  @EnumSource(value = SchemaType.class, names = {"AVRO", "PROTOBUF"})
+  void aCheckThroughAComputedRowBlocksADropOrRenameWithin(SchemaType format) {
+    create("ncr", format, "(id INT NOT NULL, r ROW(a INT, b INT), l ARRAY<ROW(a INT)>, "
+        + "CONSTRAINT c CHECK ((COALESCE(r, r)).a < r.b), "
+        + "CONSTRAINT d CHECK (EVERY(COALESCE(l, l), e, e.a > 0)))");
+    for (AlterAction action : List.of(new DropAttribute(R, "b", false),
+        new RenameAttribute(R, "a", "z"))) {
+      assertThatThrownBy(() -> registry.alter("ncr", action))
+          .isInstanceOf(TypeRefusedException.class)
+          .hasMessageEndingWith("is used by constraint c, which reads r through an expression "
+              + "a path is not followed into; drop the constraint first");
+    }
+    assertThatThrownBy(() -> registry.alter("ncr", new RenameAttribute(L, "a", "z")))
+        .isInstanceOf(TypeRefusedException.class)
+        .hasMessage("Attribute l.element.a is used by constraint d, which reads l through an "
+            + "expression a path is not followed into; drop the constraint first");
+    registry.alter("ncr", new AddAttribute(R, "x", "INT", null));
+    assertThat(names("ncr", "r")).containsExactly("a", "b", "x");
+  }
+
+  // A ROW a drop leaves empty within an attribute is judged on what the statement leaves.
+  @ParameterizedTest
+  @EnumSource(value = SchemaType.class, names = {"AVRO", "PROTOBUF"})
+  void aRowEmptiedWithinIsJudgedAtTheEnd(SchemaType format) {
+    create("nem", format, "(id INT NOT NULL, r ROW(a INT), l ARRAY<ROW(x INT)>, t INT)");
+    registry.alter("nem", new DropAttribute(R, "a", false), new AddAttribute(R, "b", "INT", null));
+    assertThat(names("nem", "r")).containsExactly("b");
+    registry.alter("nem", new DropAttribute(R, "b", false), new DropAttribute("r", false));
+    assertThatThrownBy(() -> registry.alter("nem", new DropAttribute(L, "x", false),
+        new RenameAttribute("l", "l2")))
+        .isInstanceOf(TypeRefusedException.class)
+        .hasMessage("The elements of attribute l2 of type nem would have no attributes; give "
+            + "attribute l2 another type");
+  }
+
+  // A ROW given another kind of type drops what was within it; a dropped name is not found in
+  // a collection's elements by a name that is no part of it.
+  @ParameterizedTest
+  @EnumSource(value = SchemaType.class, names = {"AVRO", "PROTOBUF"})
+  void aKindChangedDropsWhatWasWithin(SchemaType format) {
+    create("nkc", format, "(id INT NOT NULL, r ROW(a INT, b INT))");
+    assertThatThrownBy(() -> registry.alter("nkc", new AlterAttributeType("r", "INT"),
+        new AlterAttributeType("r", "ROW(a INT, b INT)")))
+        .isInstanceOf(TypeRefusedException.class)
+        .hasMessage("Attribute r.a is dropped by this statement, so its name cannot be given to "
+            + "another attribute in it; use two statements");
+    registry.alter("nkc", new DropAttribute(R, "a", false),
+        new AlterAttributeType("r", "ARRAY<ROW(b INT)>"));
+    assertThat(at("nkc", "r").getType()).isEqualTo(Schema.Type.ARRAY);
+  }
+
+  // A referred Protobuf type that is not the first its file declares is named by its subject.
+  @Test
+  void aReferredTypeIsNamedByItsSubjectWhereverItsFileDeclaresIt() throws Exception {
+    String lib = "syntax = \"proto3\";\npackage pk3;\nmessage First {\n  int32 u = 1;\n}\n"
+        + "message Other {\n  int32 v = 1;\n}\n";
+    registry.client.register("pm3", new ProtobufSchema(lib));
+    registry.client.register("npo", new ProtobufSchema("syntax = \"proto3\";\nimport \"pm3\";\n"
+        + "message R {\n  int32 id = 1;\n  pk3.Other o = 2;\n}\n",
+        List.of(new SchemaReference("pm3", "pm3", 1)), Map.of("pm3", lib), null, null));
+    assertThatThrownBy(() -> registry.alter("npo", new AddAttribute(List.of("o"), "x", "INT",
+        null)))
+        .isInstanceOf(TypeRefusedException.class)
+        .hasMessage("Attribute o of type npo is of type pm3, whose attributes are altered as "
+            + "that type's");
+  }
+
+  // An attribute added within after itself is after one the ROW has not, in every format.
+  @ParameterizedTest
+  @EnumSource(value = SchemaType.class, names = {"AVRO", "PROTOBUF"})
+  void anAttributeAddedWithinAfterItselfIsAfterNone(SchemaType format) {
+    create("naf", format, BODY);
+    assertThatThrownBy(() -> registry.alter("naf",
+        new AddAttribute(R, "c", "INT", Position.after("c"))))
+        .isInstanceOf(TypeRefusedException.class)
+        .hasMessage("Type naf has no attribute r.c");
   }
 }
