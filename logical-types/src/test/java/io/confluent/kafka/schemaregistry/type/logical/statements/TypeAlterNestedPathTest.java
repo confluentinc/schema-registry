@@ -745,6 +745,16 @@ class TypeAlterNestedPathTest {
     assertThat(at("nsa", "l", AlterAction.ELEMENT).getField("z").getAliases()).isEmpty();
   }
 
+  // Aliases a statement says within a ROW stay, to be judged: a swap by them is refused.
+  @Test
+  void anAliasSaidWithinIsKeptToBeJudged() {
+    create("nas", SchemaType.AVRO, "(id INT NOT NULL, e ROW(x INT, y INT))");
+    assertThatThrownBy(() -> registry.alter("nas", new AlterAttributeType("e",
+        "ROW(x INT WITH ('avro.aliases' = 'y'), y INT WITH ('avro.aliases' = 'x'))")))
+        .isInstanceOf(TypeRefusedException.class)
+        .hasMessageContaining("would read another attribute's values");
+  }
+
   // A Protobuf UNION within a ROW given a plain type, then another action in the column.
   @Test
   void aUnionWithinGivenAPlainTypeThenAnotherAction() {

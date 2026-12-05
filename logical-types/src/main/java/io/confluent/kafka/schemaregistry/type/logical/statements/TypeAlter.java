@@ -441,11 +441,19 @@ public final class TypeAlter {
     // And the names the others are stored under, which this statement may have changed.
     target.getFields().stream().map(Field::getName).filter(n -> !added.contains(n))
         .map(this::previousName).forEach(names::add);
+    // The type's own struct as the version edited has it.
+    Schema stored = original.getRootSchema();
+    if (stored.getType() == Schema.Type.NAMED_TYPE_REF) {
+      stored = original.getNamedTypes().getOrDefault(stored.getQualifiedName(), stored);
+    }
     List<Field> fields = new ArrayList<>();
     boolean dropped = false;
     for (Field field : target.getFields()) {
-      // And within it, in every ROW.
-      Schema inner = withoutStaleAliases(field.getSchema(), List.of(field.getName()));
+      // And within it, in every ROW: an alias the version edited has, not one said now.
+      Field had = added.contains(field.getName()) || stored.getType() != Schema.Type.STRUCT
+          ? null : stored.getField(previousName(field.getName()));
+      Schema inner = withoutStaleAliases(field.getSchema(), had == null ? null : had.getSchema(),
+          List.of(field.getName()));
       Field f = inner == field.getSchema() ? field
           : copy(field, field.getName(), inner, field.getParams());
       dropped = dropped || f != field;
@@ -2335,7 +2343,7 @@ public final class TypeAlter {
     if (format == SchemaType.PROTOBUF) {
       fields = plainThenUnions(fields);
     } else if (format == SchemaType.AVRO) {
-      fields = withoutStaleAliases(fields, at);
+      fields = withoutStaleAliases(fields, at, false, null);
     }
     List<Field> positioned = new ArrayList<>(fields.size());
     for (int i = 0; i < fields.size(); i++) {
@@ -2349,8 +2357,10 @@ public final class TypeAlter {
   }
 
   // A ROW's attributes without an alias that is now another's name in it, as the type's own
-  // lose one: it would make both attributes the one it names.
-  private List<Field> withoutStaleAliases(List<Field> fields, List<String> at) {
+  // lose one: it would make both attributes the one it names. storedOnly: only an alias the ROW
+  // has in the version edited goes, stored, null where it has not the ROW.
+  private List<Field> withoutStaleAliases(List<Field> fields, List<String> at,
+      boolean storedOnly, Schema stored) {
     Set<String> names = new HashSet<>();
     for (Field f : fields) {
       names.add(f.getName());
@@ -2361,9 +2371,13 @@ public final class TypeAlter {
     }
     List<Field> out = new ArrayList<>();
     for (Field f : fields) {
-      String stored = previousWithin.getOrDefault(pathOf(at, f.getName()), f.getName());
+      String storedName = previousWithin.getOrDefault(pathOf(at, f.getName()), f.getName());
+      Field was = stored == null ? null : stored.getField(storedName);
+      Set<String> had = !storedOnly ? null
+          : was == null ? Set.of() : new HashSet<>(was.getAliases());
       List<String> kept = f.getAliases().stream()
-          .filter(a -> !a.equals(f.getName()) && (!names.contains(a) || a.equals(stored)))
+          .filter(a -> !a.equals(f.getName()) && (!names.contains(a) || a.equals(storedName)
+            || had != null && !had.contains(a)))
           .collect(Collectors.toList());
       if (kept.size() == f.getAliases().size()) {
         out.add(f);
@@ -2382,13 +2396,19 @@ public final class TypeAlter {
 
   // A type without an alias in any ROW within it that is now another's name there; the type
   // itself where none is.
-  private Schema withoutStaleAliases(Schema type, List<String> at) {
+  // stored: the type as the version edited has it; null where it has it not.
+  private Schema withoutStaleAliases(Schema type, Schema stored, List<String> at) {
     final Schema made;
+    Schema was = stored != null && stored.getType() == type.getType() ? stored : null;
     switch (type.getType()) {
       case STRUCT: {
         List<Field> fields = new ArrayList<>();
-        for (Field f : withoutStaleAliases(type.getFields(), at)) {
-          Schema inner = withoutStaleAliases(f.getSchema(), pathOf(at, f.getName()));
+        for (Field f : withoutStaleAliases(type.getFields(), at, true, was)) {
+          List<String> path = pathOf(at, f.getName());
+          Field had = was == null || addedWithin.contains(path) ? null
+              : was.getField(previousWithin.getOrDefault(path, f.getName()));
+          Schema inner = withoutStaleAliases(f.getSchema(), had == null ? null : had.getSchema(),
+              path);
           fields.add(inner == f.getSchema() ? f : copy(f, f.getName(), inner, f.getParams()));
         }
         if (fields.equals(type.getFields())) {
@@ -2400,7 +2420,7 @@ public final class TypeAlter {
       case ARRAY:
       case MULTISET: {
         Schema element = withoutStaleAliases(type.getElementType(),
-            pathOf(at, AlterAction.ELEMENT));
+            was == null ? null : was.getElementType(), pathOf(at, AlterAction.ELEMENT));
         if (element == type.getElementType()) {
           return type;
         }
@@ -2409,8 +2429,10 @@ public final class TypeAlter {
         break;
       }
       case MAP: {
-        Schema key = withoutStaleAliases(type.getKeyType(), pathOf(at, AlterAction.KEY));
-        Schema value = withoutStaleAliases(type.getValueType(), pathOf(at, AlterAction.VALUE));
+        Schema key = withoutStaleAliases(type.getKeyType(), was == null ? null : was.getKeyType(),
+            pathOf(at, AlterAction.KEY));
+        Schema value = withoutStaleAliases(type.getValueType(),
+            was == null ? null : was.getValueType(), pathOf(at, AlterAction.VALUE));
         if (key == type.getKeyType() && value == type.getValueType()) {
           return type;
         }
