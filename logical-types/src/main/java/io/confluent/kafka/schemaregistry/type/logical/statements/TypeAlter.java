@@ -2374,10 +2374,9 @@ public final class TypeAlter {
           + " has attributes added, dropped, renamed, moved and given a type; what else is "
           + "said of one within it is said by giving attribute " + path + " its type again");
     }
+    // Stale Avro aliases go once the statement's actions are made, not those it gives.
     if (format == SchemaType.PROTOBUF) {
       fields = plainThenUnions(fields);
-    } else if (format == SchemaType.AVRO) {
-      fields = withoutStaleAliases(fields, at, false, null);
     }
     List<Field> positioned = new ArrayList<>(fields.size());
     for (int i = 0; i < fields.size(); i++) {
@@ -2391,10 +2390,9 @@ public final class TypeAlter {
   }
 
   // A ROW's attributes without an alias that is now another's name in it, as the type's own
-  // lose one: it would make both attributes the one it names. storedOnly: only an alias the ROW
-  // has in the version edited goes, stored, null where it has not the ROW.
-  private List<Field> withoutStaleAliases(List<Field> fields, List<String> at,
-      boolean storedOnly, Schema stored) {
+  // lose one: it would make both attributes the one it names. Only an alias the ROW has in the
+  // version edited goes, stored, null where it has not the ROW: not one the statement gives.
+  private List<Field> withoutStaleAliases(List<Field> fields, List<String> at, Schema stored) {
     Set<String> names = new HashSet<>();
     for (Field f : fields) {
       names.add(f.getName());
@@ -2407,11 +2405,10 @@ public final class TypeAlter {
     for (Field f : fields) {
       String storedName = previousWithin.getOrDefault(pathOf(at, f.getName()), f.getName());
       Field was = stored == null ? null : stored.getField(storedName);
-      Set<String> had = !storedOnly ? null
-          : was == null ? Set.of() : new HashSet<>(was.getAliases());
+      Set<String> had = was == null ? Set.of() : new HashSet<>(was.getAliases());
       List<String> kept = f.getAliases().stream()
           .filter(a -> !a.equals(f.getName()) && (!names.contains(a) || a.equals(storedName)
-            || had != null && !had.contains(a)))
+            || !had.contains(a)))
           .collect(Collectors.toList());
       if (kept.size() == f.getAliases().size()) {
         out.add(f);
@@ -2437,7 +2434,7 @@ public final class TypeAlter {
     switch (type.getType()) {
       case STRUCT: {
         List<Field> fields = new ArrayList<>();
-        for (Field f : withoutStaleAliases(type.getFields(), at, true, was)) {
+        for (Field f : withoutStaleAliases(type.getFields(), at, was)) {
           List<String> path = pathOf(at, f.getName());
           Field had = was == null || addedWithin.contains(path) ? null
               : was.getField(previousWithin.getOrDefault(path, f.getName()));
@@ -4724,6 +4721,13 @@ public final class TypeAlter {
         // A key and a value that are unions are oneofs of the one entry message, numbered
         // by one counter.
         Counter entry = at.counter();
+        // A number the statement gave a member of either the version edited has not stays its own.
+        for (Schema part : List.of(type.getKeyType(), type.getValueType())) {
+          if (isUnion(part)) {
+            part.getBranches().stream().filter(b -> b.getParams().containsKey(MADE_BEFORE))
+                .forEach(b -> entry.reserve(numberIn(b.getParams())));
+          }
+        }
         result = Schema.createMap(
             renumbered(type.getKeyType(), wasMap ? old.getKeyType() : null,
               entryPart(at, type.getKeyType(), "key"),

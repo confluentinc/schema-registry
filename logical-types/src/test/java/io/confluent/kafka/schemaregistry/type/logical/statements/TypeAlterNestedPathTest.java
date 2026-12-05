@@ -1078,4 +1078,30 @@ class TypeAlterNestedPathTest {
         new AlterAttributeType("q", "MAP<STRING, BIGINT>"));
     assertThat(at("ndp", "q").getType()).isEqualTo(Schema.Type.MAP);
   }
+  // Aliases a statement says within a ROW are judged whatever else it does in that ROW after.
+  @Test
+  void anAliasSwapSaidWithinIsJudgedWhateverFollows() {
+    List<AlterAction> thens = List.of(new AddAttribute(List.of("d", "e"), "z", "INT", null),
+        new MoveAttribute(List.of("d", "e"), "y", Position.first()));
+    for (AlterAction then : thens) {
+      String s = "nsw" + thens.indexOf(then);
+      create(s, SchemaType.AVRO, "(id INT NOT NULL, d ROW(e ROW(x INT, y INT), t INT))");
+      assertThatThrownBy(() -> registry.alter(s, new AlterAttributeType(List.of("d"), "e",
+          "ROW(x INT WITH ('avro.aliases' = 'y'), y INT WITH ('avro.aliases' = 'x'))"), then))
+          .isInstanceOf(TypeRefusedException.class)
+          .hasMessageContaining("would read another attribute's values");
+    }
+  }
+
+  // A number a statement gave a member of a MAP's union key stays its own when the MAP is given
+  // a type again, and no new member takes it.
+  @Test
+  void aMapsUnionKeyKeepsTheNumbersTheStatementGave() {
+    create("nmk", SchemaType.PROTOBUF, "(id INT NOT NULL, r ROW(m MAP<UNION(k INT), STRING>))");
+    registry.alter("nmk",
+        new AlterAttributeType(R, "m", "MAP<UNION(k INT, k2 STRING), STRING>"),
+        new AlterAttributeType(R, "m", "MAP<UNION(k INT, k2 STRING WITH "
+            + "('protobuf.field.number' = '3'), k3 BIGINT), STRING>"));
+    assertThat(version("nmk")).isEqualTo(2);
+  }
 }
