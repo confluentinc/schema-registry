@@ -341,27 +341,48 @@ public final class TypeReferences {
 
   /**
    * Every type a referenced schema declares, by its full name: each message and enum of a
-   * Protobuf file, at any depth, and each named type of an Avro schema. Empty where it cannot be
-   * read.
+   * Protobuf file, at any depth, and each named type of an Avro schema, not those it has from
+   * its own references. Empty where it cannot be read.
    */
   public static Set<String> declaredTypes(TypeLookup lookup, String referrer,
       SchemaReference ref) {
     Set<String> names = new LinkedHashSet<>();
     SchemaMetadata md = lookup.version(referenced(referrer, ref.getSubject()),
         ref.getVersion());
-    try {
-      ParsedSchema parsed = md == null ? null : lookup.parse(md);
-      if (parsed instanceof ProtobufSchema) {
+    ParsedSchema parsed = written(lookup, md);
+    if (parsed instanceof ProtobufSchema) {
+      try {
         FileDescriptor file = ((ProtobufSchema) parsed).toDescriptor().getFile();
         file.getEnumTypes().forEach(e -> names.add(e.getFullName()));
         file.getMessageTypes().forEach(m -> declared(m, names));
-      } else if (parsed instanceof AvroSchema) {
-        declared(((AvroSchema) parsed).rawSchema(), names);
+      } catch (RuntimeException e) {
+        // Unread, it names none.
       }
-    } catch (RuntimeException e) {
-      // Unread, it names none.
+    } else if (parsed instanceof AvroSchema) {
+      declared(((AvroSchema) parsed).rawSchema(), names);
+      // Avro holds the types its references declare as its own.
+      String subject = referenced(referrer, ref.getSubject());
+      for (SchemaReference below : md.getReferences() == null ? List.<SchemaReference>of()
+          : md.getReferences()) {
+        ParsedSchema theirs = written(lookup,
+            lookup.version(referenced(subject, below.getSubject()), below.getVersion()));
+        if (theirs instanceof AvroSchema) {
+          Set<String> held = new HashSet<>();
+          declared(((AvroSchema) theirs).rawSchema(), held);
+          names.removeAll(held);
+        }
+      }
     }
     return names;
+  }
+
+  // A version's schema; null where it cannot be read.
+  private static ParsedSchema written(TypeLookup lookup, SchemaMetadata md) {
+    try {
+      return md == null ? null : lookup.parse(md);
+    } catch (RuntimeException e) {
+      return null;
+    }
   }
 
   private static void declared(Descriptor message, Set<String> names) {

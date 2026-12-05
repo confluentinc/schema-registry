@@ -190,14 +190,15 @@ public final class Constraints {
   }
 
   /**
-   * The columns a constraint reads attributes of through an expression a path is not followed
-   * into: a field or a subscript of a ROW or collection it computes, as
-   * {@code (COALESCE(r, r)).a}, or a macro's variable over one it computes.
+   * What a constraint reads attributes of through an expression a path is not followed into, a
+   * field or a subscript of a ROW or collection it computes, as {@code (COALESCE(r.s, r.s)).a},
+   * or a macro's variable over one: the references within that expression, each by its names
+   * up to a collection's part. What is below one may be read, which is not known.
    */
-  public static Set<String> unfollowed(String sql) {
-    Set<String> columns = new HashSet<>();
-    references(parse(sql), Map.of(), new ArrayList<>(), columns);
-    return columns;
+  public static Set<List<String>> unfollowed(String sql) {
+    Set<List<String>> refs = new HashSet<>();
+    references(parse(sql), Map.of(), new ArrayList<>(), refs);
+    return refs;
   }
 
   // Each column reference as its steps; one through a macro's variable goes through the
@@ -209,9 +210,9 @@ public final class Constraints {
   }
 
   // bound: each variable an enclosing macro binds, to the steps it stands for; null where its
-  // collection is no column reference. unfollowed: the columns read through one that is not.
+  // collection is no column reference. unfollowed: what is read through one that is not.
   private static void references(ParseTree tree, Map<String, List<Step>> bound,
-      List<List<Step>> refs, Set<String> unfollowed) {
+      List<List<Step>> refs, Set<List<String>> unfollowed) {
     List<LogicalTypesParser.Check_exprContext> args = macroArgs(tree);
     if (args != null) {
       references(args.get(0), bound, refs, unfollowed);
@@ -221,7 +222,7 @@ public final class Constraints {
         over = new ArrayList<>(over);
         over.add(new Step(null, VARIABLE));
       } else {
-        columnsIn(args.get(0), bound, unfollowed);
+        namesIn(args.get(0), bound, unfollowed);
       }
       inner.put(args.get(1).getText(), over);
       references(args.get(2), inner, refs, unfollowed);
@@ -234,7 +235,7 @@ public final class Constraints {
       if (steps != null) {
         refs.add(steps);
       } else if (tree instanceof LogicalTypesParser.CheckParenContext) {
-        columnsIn(((LogicalTypesParser.CheckParenContext) tree).check_expr(), bound, unfollowed);
+        namesIn(((LogicalTypesParser.CheckParenContext) tree).check_expr(), bound, unfollowed);
       }
     }
     for (int i = 0; i < tree.getChildCount(); i++) {
@@ -242,19 +243,25 @@ public final class Constraints {
     }
   }
 
-  // The columns an expression reads: a variable's by the column it ranges over.
-  private static void columnsIn(ParseTree tree, Map<String, List<Step>> bound,
-      Set<String> columns) {
+  // The references an expression holds, each by its names up to a collection's part: a
+  // variable's by the reference it ranges over.
+  private static void namesIn(ParseTree tree, Map<String, List<Step>> bound,
+      Set<List<String>> names) {
     if (tree instanceof LogicalTypesParser.ColumnrefContext) {
-      String first = unquote(((LogicalTypesParser.ColumnrefContext) tree).colid().getText());
-      if (!bound.containsKey(first)) {
-        columns.add(first);
-      } else if (bound.get(first) != null) {
-        columns.add(unquote(bound.get(first).get(0).token.getText()));
+      List<Step> steps = steps(tree, bound);
+      if (steps != null) {
+        List<String> path = new ArrayList<>();
+        for (Step s : steps) {
+          if (s.token == null) {
+            break;
+          }
+          path.add(unquote(s.token.getText()));
+        }
+        names.add(path);
       }
     }
     for (int i = 0; i < tree.getChildCount(); i++) {
-      columnsIn(tree.getChild(i), bound, columns);
+      namesIn(tree.getChild(i), bound, names);
     }
   }
 

@@ -1653,12 +1653,12 @@ public final class TypeAlter {
       // As at the top: added last, the Avro names pinned, then moved, so that it takes no
       // name another record has.
       AlterAction.AddAttribute a = (AlterAction.AddAttribute) action;
+      applyWithin(new AlterAction.AddAttribute(within, a.name(), a.field(), null));
       // After itself, it is after an attribute the ROW has not, as where it is not split.
       if (a.name().equals(a.position().after())) {
         throw new TypeRefusedException("Type " + subject + " has no attribute "
             + Formats.joined(told(within), a.name()));
       }
-      applyWithin(new AlterAction.AddAttribute(within, a.name(), a.field(), null));
       applyWithin(new AlterAction.MoveAttribute(within, a.name(), a.position()));
       return true;
     }
@@ -1691,7 +1691,7 @@ public final class TypeAlter {
         || action instanceof AlterAction.RenameAttribute) {
       List<Rule> using = new ArrayList<>(struct().getRules());
       using.addAll(f.getRules());
-      refuseUnfollowed(using, f.getName(), path);
+      refuseUnfollowed(using, path, path);
     }
     if (action instanceof AlterAction.DropAttribute) {
       List<Rule> using = new ArrayList<>(struct().getRules());
@@ -1746,15 +1746,18 @@ public final class TypeAlter {
     return f == null ? null : f.getSchema();
   }
 
-  // A drop or a rename within a column is refused while a CHECK reads the column through an
-  // expression whose attributes a path is not followed into: what it reads is not known.
-  private static void refuseUnfollowed(List<Rule> rules, String column, List<String> told) {
+  // A drop or a rename within a column is refused while a CHECK reads what holds it through an
+  // expression whose attributes a path is not followed into: what it reads is not known. path:
+  // the attribute's, from the attribute the rules are of.
+  private static void refuseUnfollowed(List<Rule> rules, List<String> path, List<String> told) {
     for (Rule r : rules) {
-      if (Constraints.unfollowed(r.getSql()).contains(column)) {
-        throw new TypeRefusedException("Attribute " + told(told) + " is used by constraint "
-            + (r.getName() != null ? r.getName() : "CHECK (" + r.getSql() + ")")
-            + ", which reads " + Formats.segment(column) + " through an expression a path is "
-            + "not followed into; drop the constraint first");
+      for (List<String> read : Constraints.unfollowed(r.getSql())) {
+        if (path.size() > read.size() && startsWith(path, read)) {
+          throw new TypeRefusedException("Attribute " + told(told) + " is used by constraint "
+              + (r.getName() != null ? r.getName() : "CHECK (" + r.getSql() + ")")
+              + ", which reads " + told(read) + " through an expression a path is not "
+              + "followed into; drop the constraint first");
+        }
       }
     }
   }
@@ -1944,10 +1947,14 @@ public final class TypeAlter {
   // declares it, without the context it shares with this type.
   private String typeToAlter(String type) {
     String imported = importedAs(type);
-    for (SchemaReference r : references) {
+    // The reference of its name, before one whose schema declares it.
+    List<SchemaReference> byName = new ArrayList<>();
+    references.stream().filter(r -> r.getName().equals(imported)).forEach(byName::add);
+    references.stream().filter(r -> !r.getName().equals(imported)).forEach(byName::add);
+    for (SchemaReference r : byName) {
       Set<String> names = r.getName().equals(imported) ? Set.of(imported)
           : TypeReferences.declaredTypes(lookup, subject, r);
-      if (names != null && names.contains(imported)) {
+      if (names.contains(imported)) {
         QualifiedSubject ref = QualifiedSubject.create(QualifiedSubject.DEFAULT_TENANT,
             TypeReferences.referenced(subject, r.getSubject()));
         QualifiedSubject own = QualifiedSubject.create(QualifiedSubject.DEFAULT_TENANT, subject);
@@ -2036,7 +2043,7 @@ public final class TypeAlter {
         List<Rule> rules = f.getRules();
         if (action instanceof AlterAction.DropAttribute
             || action instanceof AlterAction.RenameAttribute) {
-          refuseUnfollowed(rules, f.getName(), whole);
+          refuseUnfollowed(rules, from, whole);
         }
         if (action instanceof AlterAction.DropAttribute) {
           refuseUsed(rules, read, whole);
@@ -2692,12 +2699,14 @@ public final class TypeAlter {
         Field f = type.getField(path.get(k));
         return f != null && isAt(f.getSchema(), path, k + 1);
       }
+      // A path ends in a member of a ROW, never in a collection's part.
       case ARRAY:
       case MULTISET:
-        return AlterAction.ELEMENT.equals(path.get(k))
+        return k < path.size() - 1 && AlterAction.ELEMENT.equals(path.get(k))
             && isAt(type.getElementType(), path, k + 1);
       case MAP:
-        return (AlterAction.KEY.equals(path.get(k)) || AlterAction.VALUE.equals(path.get(k)))
+        return k < path.size() - 1
+            && (AlterAction.KEY.equals(path.get(k)) || AlterAction.VALUE.equals(path.get(k)))
             && isAt(AlterAction.KEY.equals(path.get(k)) ? type.getKeyType()
               : type.getValueType(), path, k + 1);
       default:
@@ -3996,13 +4005,47 @@ public final class TypeAlter {
         || action instanceof AlterAction.AddAttributeCheck;
   }
 
+  // A type whose ROWs a drop left empty, until the statement fills them, each hold an attribute
+  // of no name of its own, so that it can be written: none names an Avro type.
+  private static Schema withPlaceholders(Schema type) {
+    final Schema made;
+    switch (type.getType()) {
+      case STRUCT: {
+        List<Field> fields = new ArrayList<>();
+        for (Field f : type.getFields()) {
+          fields.add(copy(f, f.getName(), withPlaceholders(f.getSchema()), f.getParams()));
+        }
+        if (fields.isEmpty()) {
+          fields.add(new Field("placeholder", Schema.create(Schema.Type.INT), 0));
+        }
+        made = Schema.createStruct(fields);
+        break;
+      }
+      case ARRAY:
+        made = Schema.createArray(withPlaceholders(type.getElementType()));
+        break;
+      case MULTISET:
+        made = Schema.createMultiset(withPlaceholders(type.getElementType()));
+        break;
+      case MAP:
+        made = Schema.createMap(withPlaceholders(type.getKeyType()),
+            withPlaceholders(type.getValueType()));
+        break;
+      default:
+        return type;
+    }
+    return copyMetadata(type, made).setParams(type.getParams());
+  }
+
   // The type as it stands with no CHECK on its struct or attributes: one may only hold of the
   // attributes the statement leaves, and no name depends on it.
   private LogicalType withoutChecks() {
     Schema struct = struct();
     List<Field> fields = new ArrayList<>();
     for (Field f : struct.getFields()) {
-      fields.add(Constraints.withRules(f, List.of()));
+      Field written = emptied.isEmpty() ? f
+          : copy(f, f.getName(), withPlaceholders(f.getSchema()), f.getParams());
+      fields.add(Constraints.withRules(written, List.of()));
     }
     Schema bare = copyMetadata(struct, Schema.createStruct(fields))
         .setParams(struct.getParams()).setRules(List.of());

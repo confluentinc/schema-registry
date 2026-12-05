@@ -20,6 +20,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.google.protobuf.Descriptors.Descriptor;
+import io.confluent.kafka.schemaregistry.avro.AvroSchema;
 import io.confluent.kafka.schemaregistry.client.rest.entities.ProvenanceField;
 import io.confluent.kafka.schemaregistry.client.rest.entities.ProvenanceVersion;
 import io.confluent.kafka.schemaregistry.client.rest.entities.SchemaReference;
@@ -35,6 +36,7 @@ import io.confluent.kafka.schemaregistry.type.logical.statements.AlterAction.Pos
 import io.confluent.kafka.schemaregistry.type.logical.statements.AlterAction.RenameAttribute;
 import io.confluent.kafka.schemaregistry.type.logical.statements.TypeScripts.BodyKind;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
@@ -980,5 +982,100 @@ class TypeAlterNestedPathTest {
         new AddAttribute(R, "c", "INT", Position.after("c"))))
         .isInstanceOf(TypeRefusedException.class)
         .hasMessage("Type naf has no attribute r.c");
+  }
+  // Such a CHECK blocks only what is below what it reads through the expression: not another
+  // attribute of the column, nor the attribute it reads, whose references are followed.
+  @ParameterizedTest
+  @EnumSource(value = SchemaType.class, names = {"AVRO", "PROTOBUF"})
+  void aCheckThroughAComputedRowBlocksOnlyWhatItMayRead(SchemaType format) {
+    create("ncb", format, "(id INT NOT NULL, r ROW(s ROW(a INT, b INT), z INT, flag INT, "
+        + "tags ARRAY<INT>), q ROW(a INT, b INT), "
+        + "CONSTRAINT c CHECK ((COALESCE(r.s, r.s)).a > 0), "
+        + "CONSTRAINT d CHECK ((CASE WHEN r.flag > 0 THEN q ELSE q END).a > 0), "
+        + "CONSTRAINT e CHECK (EVERY(COALESCE(r.tags, r.tags), x, x > 0)))");
+    registry.alter("ncb", new DropAttribute(R, "z", false));
+    registry.alter("ncb", new RenameAttribute(R, "flag", "f2"),
+        new RenameAttribute(R, "tags", "tg"));
+    assertThat(ddl("ncb")).contains("WHEN r.f2 > 0").contains("COALESCE(r.tg, r.tg)");
+    assertThatThrownBy(() -> registry.alter("ncb",
+        new RenameAttribute(List.of("r", "s"), "a", "a2")))
+        .isInstanceOf(TypeRefusedException.class)
+        .hasMessage("Attribute r.s.a is used by constraint c, which reads r.s through an "
+            + "expression a path is not followed into; drop the constraint first");
+    assertThatThrownBy(() -> registry.alter("ncb", new DropAttribute(List.of("q"), "b", false)))
+        .isInstanceOf(TypeRefusedException.class)
+        .hasMessageContaining("constraint d, which reads q through an expression");
+  }
+
+  // A ROW a drop leaves empty for a while is filled again after a move or a positional add.
+  @ParameterizedTest
+  @EnumSource(SchemaType.class)
+  void aRowEmptiedForAWhileIsFilledAfterAMove(SchemaType format) {
+    create("nfm", format, "(id INT NOT NULL, r ROW(s ROW(a INT), x INT, y INT), t INT, "
+        + "l ARRAY<ROW(a INT)>)");
+    registry.alter("nfm", new DropAttribute(List.of("r", "s"), "a", false),
+        new MoveAttribute(R, "x", Position.first()),
+        new AddAttribute(List.of("r", "s"), "b", "INT", null));
+    assertThat(names("nfm", "r", "s")).containsExactly("b");
+    registry.alter("nfm", new DropAttribute(L, "a", false),
+        new AddAttribute("u", "INT", Position.first()), new AddAttribute(L, "b", "INT", null));
+    assertThat(names("nfm", "l", AlterAction.ELEMENT)).containsExactly("b");
+    assertThatThrownBy(() -> registry.alter("nfm",
+        new DropAttribute(List.of("r", "s"), "b", false),
+        new MoveAttribute("t", Position.first())))
+        .isInstanceOf(TypeRefusedException.class)
+        .hasMessage("Attribute r.s of type nfm would have no attributes; drop it, or give it "
+            + "another type");
+  }
+
+  // A referred Avro type is named by the subject that declares it, not one that holds it from
+  // a reference of its own.
+  @Test
+  void aReferredAvroTypeIsNamedByTheSubjectThatDeclaresIt() throws Exception {
+    String leaf = "{\"type\":\"record\",\"name\":\"Leaf\",\"namespace\":\"ns\","
+        + "\"fields\":[{\"name\":\"x\",\"type\":\"int\"}]}";
+    String mid = "{\"type\":\"record\",\"name\":\"Mid\",\"namespace\":\"ns\","
+        + "\"fields\":[{\"name\":\"lf\",\"type\":\"ns.Leaf\"}]}";
+    registry.client.register("leaf", new AvroSchema(leaf));
+    registry.client.register("mid", new AvroSchema(mid,
+        List.of(new SchemaReference("leafref", "leaf", 1)), Map.of("leafref", leaf), null));
+    String top = "{\"type\":\"record\",\"name\":\"Top\",\"namespace\":\"ns\",\"fields\":["
+        + "{\"name\":\"id\",\"type\":\"int\"},{\"name\":\"m\",\"type\":\"ns.Mid\"},"
+        + "{\"name\":\"lf\",\"type\":\"ns.Leaf\"}]}";
+    // The resolved schemas in the order Avro reads them: the leaf before what refers to it.
+    Map<String, String> resolved = new LinkedHashMap<>();
+    resolved.put("leafref", leaf);
+    resolved.put("midref", mid);
+    registry.client.register("ntop", new AvroSchema(top,
+        List.of(new SchemaReference("midref", "mid", 1),
+          new SchemaReference("leafref", "leaf", 1)), resolved, null));
+    assertThatThrownBy(() -> registry.alter("ntop", new AddAttribute(List.of("lf"), "c", "INT",
+        null)))
+        .isInstanceOf(TypeRefusedException.class)
+        .hasMessage("Attribute lf of type ntop is of type leaf, whose attributes are altered as "
+            + "that type's");
+  }
+
+  // An attribute added within after itself is refused as a duplicate first, where it is one.
+  @Test
+  void anAttributeAddedWithinAfterItselfIsADuplicateFirst() {
+    create("nad", SchemaType.AVRO, BODY);
+    assertThatThrownBy(() -> registry.alter("nad",
+        new AddAttribute(R, "a", "INT", Position.after("a"))))
+        .isInstanceOf(TypeRefusedException.class)
+        .hasMessage("Type nad already has attribute r.a");
+  }
+
+  // A dropped member named as a collection's part is no part of a collection given after.
+  @ParameterizedTest
+  @EnumSource(value = SchemaType.class, names = {"AVRO", "PROTOBUF"})
+  void aDroppedMemberNamedAsAPartIsNoPart(SchemaType format) {
+    create("ndp", format, "(id INT NOT NULL, w ROW(element INT, z INT), "
+        + "q ROW(key STRING, value INT))");
+    registry.alter("ndp", new DropAttribute(List.of("w"), "element", false),
+        new AlterAttributeType("w", "ARRAY<ROW(z INT)>"));
+    registry.alter("ndp", new AlterAttributeType("q", "MAP<STRING, INT>"),
+        new AlterAttributeType("q", "MAP<STRING, BIGINT>"));
+    assertThat(at("ndp", "q").getType()).isEqualTo(Schema.Type.MAP);
   }
 }
