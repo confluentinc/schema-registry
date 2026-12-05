@@ -763,8 +763,8 @@ class TypeAlterNestedPathTest {
     assertThatThrownBy(() -> registry.alter("nas", new AlterAttributeType("e",
         "ROW(x INT WITH ('avro.aliases' = 'y'), y INT WITH ('avro.aliases' = 'x'))")))
         .isInstanceOf(TypeRefusedException.class)
-        .hasMessage("Attribute e.x cannot have the alias y: it names another attribute beside "
-            + "it, whose data Avro would read as this one's; give it another alias, or none");
+        .hasMessage("Property avro.aliases of attribute e.x cannot be set: it is how the AVRO "
+            + "format reads the attribute's existing data");
   }
 
   // A Protobuf UNION within a ROW given a plain type, then another action in the column.
@@ -1099,8 +1099,8 @@ class TypeAlterNestedPathTest {
       assertThatThrownBy(() -> registry.alter(s, new AlterAttributeType(List.of("d"), "e",
           "ROW(x INT WITH ('avro.aliases' = 'y'), y INT WITH ('avro.aliases' = 'x'))"), then))
           .isInstanceOf(TypeRefusedException.class)
-          .hasMessageMatching("Attribute d\\.e\\.[xy] cannot have the alias [xy]: it names "
-              + "another attribute beside it, .*");
+          .hasMessageMatching("Property avro.aliases of attribute d\\.e\\.[xy] cannot be set: "
+              + ".*");
     }
   }
 
@@ -1371,7 +1371,7 @@ class TypeAlterNestedPathTest {
     assertThatThrownBy(() -> registry.alter("nat", new AlterAttributeType("s",
         "ROW(a INT WITH ('avro.aliases' = 'b'))")))
         .isInstanceOf(TypeRefusedException.class)
-        .hasMessageStartingWith("Attribute s.a cannot have the alias b:");
+        .hasMessageStartingWith("Property avro.aliases of attribute s.a cannot be set");
     assertThatThrownBy(() -> registry.alter("nat",
         new AddAttribute(R, "y", "INT WITH ('avro.aliases' = 'p, q')", null)))
         .isInstanceOf(TypeRefusedException.class)
@@ -1436,10 +1436,11 @@ class TypeAlterNestedPathTest {
         new AddAttribute(R, "n", "INT WITH ('avro.aliases' = 'x')", null)))
         .isInstanceOf(TypeRefusedException.class)
         .hasMessageStartingWith("Attribute r.n cannot have the alias x:");
+    // A member it keeps takes no aliases from a type given anew, as one of the type's own.
     assertThatThrownBy(() -> registry.alter("nas2", new AlterAttributeType("s",
         "ROW(a INT, c INT WITH ('avro.aliases' = 'x'))")))
         .isInstanceOf(TypeRefusedException.class)
-        .hasMessageStartingWith("Attribute s.c cannot have the alias x:");
+        .hasMessageStartingWith("Property avro.aliases of attribute s.c cannot be set");
   }
 
   // A ROW given anew keeps the aliases the members it keeps had.
@@ -1526,15 +1527,13 @@ class TypeAlterNestedPathTest {
     assertThat(names("nnk", "u", "v")).containsExactly("a", "b");
   }
 
-  // A name dropped is told as what it was: an attribute, though its holder is a union now.
+  // Below what changes kind every name is new: one dropped there is given, a branch now.
   @Test
-  void aDroppedNameIsToldAsWhatItWas() {
+  void aNameDroppedIsGivenUnderAChangedKind() {
     create("ndw", SchemaType.AVRO, "(id INT NOT NULL, r ROW(s ROW(a INT, b INT)))");
-    assertThatThrownBy(() -> registry.alter("ndw",
-        new DropAttribute(List.of("r", "s"), "b", false),
-        new AlterAttributeType(R, "s", "UNION(a INT, b BOOLEAN)")))
-        .isInstanceOf(TypeRefusedException.class)
-        .hasMessageStartingWith("Attribute r.s.b is dropped by this statement");
+    registry.alter("ndw", new DropAttribute(List.of("r", "s"), "b", false),
+        new AlterAttributeType(R, "s", "UNION(a INT, b BOOLEAN)"));
+    assertThat(at("ndw", "r", "s").getType()).isEqualTo(Schema.Type.UNION);
   }
 
   // An alias that names a union's branch the statement made names no attribute beside.
@@ -1585,5 +1584,67 @@ class TypeAlterNestedPathTest {
         new AlterAttributeType("r", "ROW(a INT, b INT)")))
         .isInstanceOf(TypeRefusedException.class)
         .hasMessageContaining("is dropped by this statement");
+  }
+  // A JSON column of a referred type made a UNION and a ROW again in one statement gives the
+  // type's members back: refused, as for one of its own; and a name dropped comes back through
+  // a referred type no more.
+  @Test
+  void aReferredTypesMembersAreNotGivenBack() {
+    create("njr", SchemaType.JSON, "(a INT, b STRING)");
+    create("njs", SchemaType.JSON, "(id INT NOT NULL, r njr, q ROW(a INT, b STRING))");
+    assertThatThrownBy(() -> registry.alter("njs",
+        new AlterAttributeType("r", "UNION(a INT, b STRING)"),
+        new AlterAttributeType("r", "ROW(a INT, b STRING)")))
+        .isInstanceOf(TypeRefusedException.class)
+        .hasMessageContaining("is dropped by this statement");
+    assertThatThrownBy(() -> registry.alter("njs", new DropAttribute(List.of("q"), "a", false),
+        new AlterAttributeType("q", "njr")))
+        .isInstanceOf(TypeRefusedException.class)
+        .hasMessageContaining("q.a is dropped by this statement");
+  }
+
+  // A name dropped from a ROW the statement made is not given back in it.
+  @Test
+  void aNameDroppedFromARowMadeIsNotGivenBack() {
+    create("nmr", SchemaType.AVRO, "(id INT NOT NULL, r ROW(a INT))");
+    assertThatThrownBy(() -> registry.alter("nmr", new AddAttribute("z", "ROW(p INT, q INT)"),
+        new DropAttribute(List.of("z"), "q", false),
+        new AddAttribute(List.of("z"), "q", "STRING", null)))
+        .isInstanceOf(TypeRefusedException.class)
+        .hasMessage("Attribute z.q is dropped by this statement, so its name cannot be given to "
+            + "another attribute in it; use two statements");
+  }
+
+  // A Protobuf column made a UNION and given its kind back in one statement keeps its number,
+  // as one within a ROW does: a statement is the change it makes.
+  @Test
+  void aColumnGivenItsKindBackKeepsItsNumber() throws Exception {
+    create("nnb", SchemaType.PROTOBUF, "(id INT NOT NULL, c INT, x ROW(m MULTISET<INT>))");
+    int c = pid("nnb", "c");
+    registry.alter("nnb", new AlterAttributeType("c", "UNION(a INT, b INT)"),
+        new AlterAttributeType("c", "INT"));
+    assertThat(pid("nnb", "c")).isEqualTo(c);
+    assertThat(((ProtobufSchema) registry.schema("nnb")).toDescriptor().findFieldByName("c")
+        .getNumber()).isEqualTo(2);
+    // A multiset the statement made from a ROW is given a type again in it.
+    create("nnm", SchemaType.PROTOBUF, "(id INT NOT NULL, x ROW(a INT, b INT, c INT))");
+    registry.alter("nnm", new AlterAttributeType("x", "MULTISET<INT>"),
+        new AlterAttributeType("x", "MULTISET<BIGINT>"));
+    assertThat(at("nnm", "x").getType()).isEqualTo(Schema.Type.MULTISET);
+  }
+
+  // A stored alias list said again in another order is kept as written; at the top as within.
+  @Test
+  void anAliasListSaidInAnotherOrderIsKept() {
+    create("nao", SchemaType.AVRO, "(id INT NOT NULL, r ROW(x INT, c INT), y INT)");
+    registry.alter("nao", new RenameAttribute(R, "x", "x2"), new RenameAttribute("y", "y2"));
+    registry.alter("nao", new RenameAttribute(R, "x2", "a"), new RenameAttribute("y2", "b"));
+    int v = version("nao");
+    registry.alter("nao", new AlterAttributeType("r",
+        "ROW(a INT WITH ('avro.aliases' = 'x2,x'), c INT)"));
+    assertThat(version("nao")).isEqualTo(v);
+    registry.alter("nao", new AlterAction.SetAttributeWith("b",
+        Map.of("avro.aliases", "y2,y")));
+    assertThat(version("nao")).isEqualTo(v);
   }
 }
