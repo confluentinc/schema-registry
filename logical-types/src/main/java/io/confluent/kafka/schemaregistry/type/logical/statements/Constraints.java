@@ -192,14 +192,30 @@ public final class Constraints {
   /**
    * What a constraint reads attributes of through an expression a path is not followed into, a
    * field or a subscript of a ROW or collection it computes, as {@code (COALESCE(r.s, r.s)).a},
-   * or a macro's variable over one: the references within that expression, each by its names
-   * and collection parts, a step that may be either part once for each. What is below one may be
-   * read, which is not known.
+   * or a macro's variable over one: the references within that expression, each step as the
+   * name it is or the collection parts it may be. What is below one may be read, which is not
+   * known.
    */
-  public static Set<List<String>> unfollowed(String sql) {
-    Set<List<String>> refs = new HashSet<>();
+  public static Set<List<Set<String>>> unfollowed(String sql) {
+    Set<List<Set<String>>> refs = new HashSet<>();
     references(parse(sql), Map.of(), new ArrayList<>(), refs);
     return refs;
+  }
+
+  /**
+   * Whether a path, as {@link #uses} takes one, goes through a reference {@link #unfollowed}
+   * gives, below it: each step of the reference one the path has, a part among those it may be.
+   */
+  public static boolean below(List<String> path, List<Set<String>> read) {
+    if (path.size() <= read.size()) {
+      return false;
+    }
+    for (int i = 0; i < read.size(); i++) {
+      if (!read.get(i).contains(path.get(i))) {
+        return false;
+      }
+    }
+    return true;
   }
 
   // Each column reference as its steps; one through a macro's variable goes through the
@@ -213,7 +229,7 @@ public final class Constraints {
   // bound: each variable an enclosing macro binds, to the steps it stands for; null where its
   // collection is no column reference. unfollowed: what is read through one that is not.
   private static void references(ParseTree tree, Map<String, List<Step>> bound,
-      List<List<Step>> refs, Set<List<String>> unfollowed) {
+      List<List<Step>> refs, Set<List<Set<String>>> unfollowed) {
     List<LogicalTypesParser.Check_exprContext> args = macroArgs(tree);
     if (args != null) {
       references(args.get(0), bound, refs, unfollowed);
@@ -247,7 +263,7 @@ public final class Constraints {
   // The references an expression holds, each by its names up to a collection's part: a
   // variable's by the reference it ranges over.
   private static void namesIn(ParseTree tree, Map<String, List<Step>> bound,
-      Set<List<String>> names) {
+      Set<List<Set<String>>> names) {
     // A CASE is one of its results: what its conditions read is read, as by any reference.
     if (tree instanceof LogicalTypesParser.Case_exprContext) {
       LogicalTypesParser.Case_exprContext c = (LogicalTypesParser.Case_exprContext) tree;
@@ -266,7 +282,7 @@ public final class Constraints {
       if (steps != null) {
         // Whole, as (r).s is r.s: not its base too, only what its subscripts read. Through a
         // collection's part, each part it may be.
-        names.addAll(candidates(steps));
+        names.add(pattern(steps));
         subscriptsIn(tree, bound, names);
         return;
       }
@@ -276,32 +292,18 @@ public final class Constraints {
     }
   }
 
-  // A reference's steps as paths of names and parts, one for each part a step may be.
-  private static List<List<String>> candidates(List<Step> steps) {
-    List<List<String>> paths = new ArrayList<>(List.of(new ArrayList<>()));
+  // A reference's steps, each as the names or parts it may be: one name, or a part of a few.
+  private static List<Set<String>> pattern(List<Step> steps) {
+    List<Set<String>> pattern = new ArrayList<>();
     for (Step s : steps) {
-      List<List<String>> next = new ArrayList<>();
-      for (List<String> p : paths) {
-        if (s.token != null) {
-          List<String> q = new ArrayList<>(p);
-          q.add(unquote(s.token.getText()));
-          next.add(q);
-        } else {
-          for (String part : s.parts) {
-            List<String> q = new ArrayList<>(p);
-            q.add(part);
-            next.add(q);
-          }
-        }
-      }
-      paths = next;
+      pattern.add(s.token != null ? Set.of(unquote(s.token.getText())) : s.parts);
     }
-    return paths;
+    return pattern;
   }
 
   // The references the subscripts along a reference's own path hold.
   private static void subscriptsIn(ParseTree tree, Map<String, List<Step>> bound,
-      Set<List<String>> names) {
+      Set<List<Set<String>>> names) {
     ParseTree node = tree;
     while (node.getChildCount() == 1 && !(node instanceof LogicalTypesParser.ColumnrefContext)) {
       node = node.getChild(0);

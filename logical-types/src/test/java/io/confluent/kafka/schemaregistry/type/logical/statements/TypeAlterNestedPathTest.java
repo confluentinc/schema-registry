@@ -1375,8 +1375,8 @@ class TypeAlterNestedPathTest {
     assertThatThrownBy(() -> registry.alter("nat",
         new AddAttribute(R, "y", "INT WITH ('avro.aliases' = 'p, q')", null)))
         .isInstanceOf(TypeRefusedException.class)
-        .hasMessage("Property avro.aliases of attribute y cannot be 'p, q': its aliases are names, "
-            + "separated by commas with no space around them");
+        .hasMessage("Property avro.aliases of attribute r.y cannot be 'p, q': its aliases are "
+            + "names, separated by commas with no space");
   }
 
   // The advice for a swap back within is told only where its statements run.
@@ -1492,5 +1492,98 @@ class TypeAlterNestedPathTest {
         new AlterAttributeType(D, "t", "ROW(b INT, c INT)")))
         .isInstanceOf(TypeRefusedException.class)
         .hasMessageStartingWith("Attribute d.t.b is dropped by this statement");
+  }
+  // A kind change and back below a union's branch is refused, as one below a ROW is.
+  @Test
+  void aKindChangeAndBackBelowABranchIsRefused() {
+    create("nkr", SchemaType.PROTOBUF,
+        "(id INT NOT NULL, u UNION(a UNION(p INT, q STRING), b INT))");
+    assertThatThrownBy(() -> registry.alter("nkr",
+        new AlterAttributeType("u", "UNION(a ROW(p INT, q STRING), b INT)"),
+        new AlterAttributeType("u", "UNION(a UNION(p INT, q STRING), b INT)")))
+        .isInstanceOf(TypeRefusedException.class)
+        .hasMessageContaining("is dropped by this statement");
+  }
+
+  // A kind change above the ROW that holds a name, as ARRAY to MULTISET, then a type keeping
+  // the names it made, gives none back.
+  @ParameterizedTest
+  @EnumSource(value = SchemaType.class, names = {"AVRO", "JSON"})
+  void aKindChangeAboveTheRowThenATypeKeepingItsNames(SchemaType format) {
+    create("nka2", format, "(id INT NOT NULL, l ARRAY<ROW(a INT, b INT)>)");
+    registry.alter("nka2", new AlterAttributeType("l", "MULTISET<ROW(a INT, b INT)>"),
+        new AlterAttributeType("l", "MULTISET<ROW(a INT, b INT, c INT)>"));
+    assertThat(names("nka2", "l", AlterAction.ELEMENT)).containsExactly("a", "b", "c");
+  }
+
+  // A name a kind change removed is given back under the new kind by ADD or RENAME, as by a type.
+  @Test
+  void aNameIsGivenBackUnderTheNewKindByAddOrRename() {
+    create("nnk", SchemaType.PROTOBUF,
+        "(id INT NOT NULL, u ROW(v UNION(a INT, b STRING)))");
+    registry.alter("nnk", new AlterAttributeType(List.of("u"), "v", "ROW(a INT)"),
+        new AddAttribute(List.of("u", "v"), "b", "STRING", null));
+    assertThat(names("nnk", "u", "v")).containsExactly("a", "b");
+  }
+
+  // A name dropped is told as what it was: an attribute, though its holder is a union now.
+  @Test
+  void aDroppedNameIsToldAsWhatItWas() {
+    create("ndw", SchemaType.AVRO, "(id INT NOT NULL, r ROW(s ROW(a INT, b INT)))");
+    assertThatThrownBy(() -> registry.alter("ndw",
+        new DropAttribute(List.of("r", "s"), "b", false),
+        new AlterAttributeType(R, "s", "UNION(a INT, b BOOLEAN)")))
+        .isInstanceOf(TypeRefusedException.class)
+        .hasMessageStartingWith("Attribute r.s.b is dropped by this statement");
+  }
+
+  // An alias that names a union's branch the statement made names no attribute beside.
+  @Test
+  void anAliasOfABranchTheStatementMadeIsKept() {
+    create("nam2", SchemaType.AVRO, "(id INT NOT NULL, r ROW(x INT))");
+    registry.alter("nam2", new AlterAttributeType("r", "UNION(c INT, d STRING)"),
+        new AlterAttributeType("r", "ROW(e INT WITH ('avro.aliases' = 'c'))"));
+    assertThat(at("nam2", "r").getField("e").getAliases()).containsExactly("c");
+  }
+
+  // An alias holds no space anywhere, and a refused one is told by its attribute's path.
+  @Test
+  void anAliasWithASpaceIsToldByItsPath() {
+    create("nsp", SchemaType.AVRO, "(id INT NOT NULL, r ROW(a INT, s ROW(a INT)))");
+    assertThatThrownBy(() -> registry.alter("nsp",
+        new AddAttribute(R, "y", "INT WITH ('avro.aliases' = 'p q')", null)))
+        .isInstanceOf(TypeRefusedException.class)
+        .hasMessageStartingWith("Property avro.aliases of attribute r.y cannot be 'p q'");
+    assertThatThrownBy(() -> registry.alter("nsp", new AlterAttributeType("r",
+        "ROW(a INT, s ROW(a INT WITH ('avro.aliases' = ' q')))")))
+        .isInstanceOf(TypeRefusedException.class)
+        .hasMessageStartingWith("Property avro.aliases of attribute r.s.a cannot be ' q'");
+  }
+
+  // A type given anew keeps a member's stored aliases; another list for them is refused.
+  @Test
+  void aTypeGivenAnewDoesNotReplaceStoredAliases() {
+    create("nra", SchemaType.AVRO, "(id INT NOT NULL, r ROW(x INT, c INT))");
+    registry.alter("nra", new RenameAttribute(R, "x", "a"));
+    assertThatThrownBy(() -> registry.alter("nra", new AlterAttributeType("r",
+        "ROW(a INT WITH ('avro.aliases' = 'v'), c INT)")))
+        .isInstanceOf(TypeRefusedException.class)
+        .hasMessage("Property avro.aliases of attribute r.a cannot be set: it is how the AVRO "
+            + "format reads the attribute's existing data");
+    registry.alter("nra", new AlterAttributeType("r",
+        "ROW(a INT WITH ('avro.aliases' = 'x'), c INT, d INT)"));
+    assertThat(at("nra", "r").getField("a").getAliases()).containsExactly("x");
+  }
+  // A kind change and back on an attribute of a named type is refused, as on one of its own.
+  @Test
+  void aKindChangeAndBackOfANamedTypeIsRefused() {
+    create("njl", SchemaType.JSON, "(a INT, b INT)");
+    create("njt", SchemaType.JSON, "(id INT NOT NULL, r njl)");
+    assertThatThrownBy(() -> registry.alter("njt",
+        new AlterAttributeType("r", "ROW(a INT, b INT)"),
+        new AlterAttributeType("r", "UNION(a INT, b STRING)"),
+        new AlterAttributeType("r", "ROW(a INT, b INT)")))
+        .isInstanceOf(TypeRefusedException.class)
+        .hasMessageContaining("is dropped by this statement");
   }
 }
