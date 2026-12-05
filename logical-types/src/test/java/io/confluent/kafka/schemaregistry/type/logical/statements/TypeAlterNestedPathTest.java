@@ -90,6 +90,11 @@ class TypeAlterNestedPathTest {
 
   // The provenance id of what is at a path of the latest version.
   private int pid(String subject, String... path) throws Exception {
+    return pid(subject, false, path);
+  }
+
+  // Or of the first, by the path the latest has it at: a JSON reference is read as written.
+  private int pid(String subject, boolean first, String... path) throws Exception {
     Schema type = registry.logicalType(subject, registry.latest(subject)).getRootSchema();
     List<Integer> steps = new ArrayList<>();
     for (String part : path) {
@@ -117,7 +122,7 @@ class TypeAlterNestedPathTest {
     }
     List<ProvenanceVersion> versions = registry.client
         .getProvenanceByVersion(subject, "1", "latest", true).getVersions();
-    for (ProvenanceField f : versions.get(versions.size() - 1).getFields()) {
+    for (ProvenanceField f : versions.get(first ? 0 : versions.size() - 1).getFields()) {
       if (f.getPath().equals(steps)) {
         return f.getPid();
       }
@@ -1585,22 +1590,44 @@ class TypeAlterNestedPathTest {
         .isInstanceOf(TypeRefusedException.class)
         .hasMessageContaining("is dropped by this statement");
   }
-  // A JSON column of a referred type made a UNION and a ROW again in one statement gives the
-  // type's members back: refused, as for one of its own; and a name dropped comes back through
-  // a referred type no more.
+  // Another subject's type is not read for its attributes: within one an earlier action gave a
+  // type in its place no name is given, by any route, nor is such a type given where a name
+  // was dropped; each alone is a change.
   @Test
-  void aReferredTypesMembersAreNotGivenBack() {
+  void aReferredTypesMembersAreNotGivenBack() throws Exception {
     create("njr", SchemaType.JSON, "(a INT, b STRING)");
     create("njs", SchemaType.JSON, "(id INT NOT NULL, r njr, q ROW(a INT, b STRING))");
     assertThatThrownBy(() -> registry.alter("njs",
         new AlterAttributeType("r", "UNION(a INT, b STRING)"),
         new AlterAttributeType("r", "ROW(a INT, b STRING)")))
         .isInstanceOf(TypeRefusedException.class)
-        .hasMessageContaining("is dropped by this statement");
+        .hasMessage("Attribute r.a cannot be given in this statement, which changes attribute r "
+            + "from type njr: that type is not read for the names it had; use two statements");
     assertThatThrownBy(() -> registry.alter("njs", new DropAttribute(List.of("q"), "a", false),
         new AlterAttributeType("q", "njr")))
         .isInstanceOf(TypeRefusedException.class)
-        .hasMessageContaining("q.a is dropped by this statement");
+        .hasMessage("Attribute q cannot be given type njr in this statement, which drops "
+            + "attribute q.a: that type is not read for the names it has; use two statements");
+    assertThatThrownBy(() -> registry.alter("njs",
+        new AlterAttributeType("r", "ROW(a INT, b STRING)"),
+        new AddAttribute(List.of("r"), "z", "INT", null)))
+        .isInstanceOf(TypeRefusedException.class)
+        .hasMessageContaining("Attribute r.z cannot be given in this statement");
+    registry.alter("njs", new AlterAttributeType("r", "ROW(a INT, b STRING, z INT)"));
+    assertThat(pid("njs", "r", "a")).isEqualTo(pid("njs", true, "r", "a"));
+  }
+
+  // A referred type's own names are its own: one written out as it is keeps every id, whatever
+  // the referring type calls its references.
+  @Test
+  void aReferredTypeWrittenOutKeepsItsIds() throws Exception {
+    create("nwt1", SchemaType.JSON, "(s ROW(a INT, b STRING))");
+    create("nwu", SchemaType.JSON, "(x INT, y STRING)");
+    create("nwt2", SchemaType.JSON, "(q nwt1, k INT)");
+    create("nwp", SchemaType.JSON, "(id INT NOT NULL, v nwu, r nwt2, c INT)");
+    registry.alter("nwp", new AlterAttributeType("r",
+        "ROW(q ROW(s ROW(a INT, b STRING)), k INT)"));
+    assertThat(pid("nwp", "r", "q", "s", "a")).isEqualTo(pid("nwp", true, "r", "q", "s", "a"));
   }
 
   // A name dropped from a ROW the statement made is not given back in it.
@@ -1646,5 +1673,85 @@ class TypeAlterNestedPathTest {
     registry.alter("nao", new AlterAction.SetAttributeWith("b",
         Map.of("avro.aliases", "y2,y")));
     assertThat(version("nao")).isEqualTo(v);
+  }
+
+  // A top-level UNION given a type twice in one statement keeps the numbers the first gave the
+  // branches it added, as two statements and one within a ROW do.
+  @Test
+  void aTopLevelUnionRetypedTwiceKeepsTheFirstNumbers() {
+    String type = "(id INT NOT NULL, n INT, u UNION(x INT, y STRING))";
+    create("ntu", SchemaType.PROTOBUF, type);
+    registry.alter("ntu", new AlterAttributeType("u", "UNION(x INT, y STRING, z BOOLEAN)"),
+        new AlterAttributeType("u", "UNION(x INT, y STRING, z BOOLEAN, q DOUBLE)"));
+    create("ntu2", SchemaType.PROTOBUF, type);
+    registry.alter("ntu2", new AlterAttributeType("u", "UNION(x INT, y STRING, z BOOLEAN)"));
+    registry.alter("ntu2",
+        new AlterAttributeType("u", "UNION(x INT, y STRING, z BOOLEAN, q DOUBLE)"));
+    assertThat(((ProtobufSchema) registry.schema("ntu")).toDescriptor().getFields().stream()
+        .map(f -> f.getName() + "=" + f.getNumber()).collect(Collectors.toList()))
+        .isEqualTo(((ProtobufSchema) registry.schema("ntu2")).toDescriptor().getFields()
+          .stream().map(f -> f.getName() + "=" + f.getNumber()).collect(Collectors.toList()));
+  }
+
+  // A column of another kind of collection keeps its number, so its rows are numbered above
+  // those stored at the same place: a plain reader reads none of their values.
+  @Test
+  void aCollectionOfAnotherKindNumbersItsRowsAboveTheStoredOnes() {
+    create("ncm", SchemaType.PROTOBUF, "(id INT NOT NULL, la ARRAY<ROW(a INT, b INT)>)");
+    registry.alter("ncm", new DropAttribute(List.of("la", AlterAction.ELEMENT), "a", false));
+    registry.alter("ncm", new AlterAttributeType("la", "MULTISET<ROW(b INT, c INT)>"));
+    Descriptor la = ((ProtobufSchema) registry.schema("ncm")).toDescriptor()
+        .findFieldByName("la").getMessageType();
+    Descriptor key = la.findFieldByName("value").getMessageType().findFieldByName("key")
+        .getMessageType();
+    assertThat(key.findFieldByName("b").getNumber()).isGreaterThan(2);
+    assertThat(key.findFieldByName("c").getNumber()).isGreaterThan(2);
+    // A map's keys made a multiset's elements: new, at the top as within a ROW.
+    create("ncm2", SchemaType.PROTOBUF, "(id INT NOT NULL, mk MAP<ROW(a INT, b INT), INT>)");
+    registry.alter("ncm2", new AlterAttributeType("mk", "MULTISET<ROW(b INT, c INT)>"));
+    Descriptor keys = ((ProtobufSchema) registry.schema("ncm2")).toDescriptor()
+        .findFieldByName("mk").getMessageType().findFieldByName("value").getMessageType()
+        .findFieldByName("key").getMessageType();
+    assertThat(keys.findFieldByName("b").getNumber()).isGreaterThan(2);
+    assertThat(keys.findFieldByName("c").getNumber()).isGreaterThan(2);
+  }
+
+  // SET DATA TYPE keeps a member's aliases as a type given an attribute does: said again or
+  // left out, never changed.
+  @Test
+  void setDataTypeKeepsAMembersAliases() {
+    registry.create("nsd", SchemaType.AVRO, BodyKind.OTHER,
+        "ARRAY<ROW(a INT WITH ('avro.aliases' = 'x,y'), b INT)>");
+    int v = version("nsd");
+    registry.alter("nsd", new AlterAction.SetDataType("ARRAY<ROW(a INT, b INT)>"));
+    registry.alter("nsd", new AlterAction.SetDataType(
+        "ARRAY<ROW(a INT WITH ('avro.aliases' = 'y,x'), b INT)>"));
+    assertThat(version("nsd")).isEqualTo(v);
+    assertThatThrownBy(() -> registry.alter("nsd", new AlterAction.SetDataType(
+        "ARRAY<ROW(a INT WITH ('avro.aliases' = 'q'), b INT)>")))
+        .isInstanceOf(TypeRefusedException.class)
+        .hasMessage("Property avro.aliases of attribute element.a cannot be set: it is how the "
+            + "AVRO format reads the attribute's existing data");
+    assertThatThrownBy(() -> registry.alter("nsd", new AlterAction.SetDataType(
+        "ARRAY<ROW(a INT, b INT WITH ('avro.aliases' = 'q'))>")))
+        .isInstanceOf(TypeRefusedException.class)
+        .hasMessageContaining("avro.aliases of attribute element.b cannot be set");
+    registry.alter("nsd", new AlterAction.SetDataType("ARRAY<ROW(a INT, b INT, c INT)>"));
+    assertThat(at("nsd", AlterAction.ELEMENT).getField("a").getAliases())
+        .containsExactly("x", "y");
+  }
+
+  // An alias list said again with the attribute's own name, which a rename and back left among
+  // them, says what it has.
+  @Test
+  void anAliasListWithItsOwnNameSaysWhatItHas() {
+    create("non", SchemaType.AVRO, "(id INT NOT NULL, c INT WITH ('avro.aliases' = 'p,q'))");
+    registry.alter("non", new RenameAttribute("c", "d"), new RenameAttribute("d", "c"));
+    int v = version("non");
+    registry.alter("non", new AlterAction.SetAttributeWith("c",
+        Map.of("avro.aliases", "p,q")));
+    registry.alter("non", new AlterAction.SetAttributeWith("c",
+        Map.of("avro.aliases", "q,p,c")));
+    assertThat(version("non")).isEqualTo(v);
   }
 }
