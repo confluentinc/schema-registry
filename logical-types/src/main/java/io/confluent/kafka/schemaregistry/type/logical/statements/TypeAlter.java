@@ -5384,9 +5384,13 @@ public final class TypeAlter {
     }
   }
 
-  // A type said in a statement, with no property of the package's own at any depth, and each
-  // Avro alias a name, written with no space around it.
-  static void refuseInternalParams(Schema type) {
+  /**
+   * Refuses a type a statement says that has a property of this package's own at any depth (a
+   * key starting with U+0001, which marks what a statement does while it is made), or an Avro
+   * alias written with a space around it or empty. Clients that parse a type text themselves,
+   * as for a topic's columns, call it before registering the type.
+   */
+  public static void refuseInternalParams(Schema type) {
     type.getParams().keySet().forEach(TypeAlter::refuseInternal);
     switch (type.getType()) {
       case STRUCT:
