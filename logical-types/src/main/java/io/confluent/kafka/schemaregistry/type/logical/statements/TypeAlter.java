@@ -44,6 +44,7 @@ import io.confluent.kafka.schemaregistry.type.logical.Schema.EnumValue;
 import io.confluent.kafka.schemaregistry.type.logical.Schema.Field;
 import io.confluent.kafka.schemaregistry.type.logical.Schema.UnionBranch;
 import io.confluent.kafka.schemaregistry.type.logical.SchemaType;
+import io.confluent.kafka.schemaregistry.type.logical.avro.LogicalTypeToAvroConverter;
 import io.confluent.kafka.schemaregistry.type.logical.json.JsonToLogicalTypeConverter;
 import io.confluent.kafka.schemaregistry.type.logical.protobuf.CommonConstants;
 import io.confluent.kafka.schemaregistry.type.logical.protobuf.LogicalTypeToProtoConverter;
@@ -52,6 +53,7 @@ import io.confluent.kafka.schemaregistry.utils.JacksonMapper;
 import io.confluent.kafka.schemaregistry.type.logical.provenance.ProvenanceReport;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -229,6 +231,29 @@ public final class TypeAlter {
   // The attributes this statement drops, by their names before and in it, which it may not give
   // another attribute.
   private final Set<String> dropped = new HashSet<>();
+  // The attributes within others the statement has dropped, each by its path.
+  private final Set<List<String>> droppedWithin = new HashSet<>();
+  // And those it has added, or a type given anew brought, by the name each was added under.
+  private final Set<List<String>> addedWithin = new HashSet<>();
+  private final Map<List<String>, String> addedAs = new HashMap<>();
+  // The ROWs within an attribute a drop left with none, each by its path.
+  private final Set<List<String>> emptied = new HashSet<>();
+  // While a Protobuf type is marked: the path of the attribute the action adds, whose members
+  // keep the numbers said for them, as those of an attribute of the type itself do.
+  private List<String> adding;
+  // The name each attribute within another that the statement renamed has in the version
+  // edited, by the path it has now.
+  private final Map<List<String>, String> previousWithin = new HashMap<>();
+  // On a Protobuf field the statement renamed, while it is numbered: the name it is stored by.
+  // No statement can say a property of this name, and none is written with it.
+  private static final String STORED_NAME = "\u0001stored.name";
+  // On a Protobuf member the version edited has not, while it is numbered: made by the
+  // statement before the action, whose number this statement gave it and is kept, or made by the
+  // action, which takes the next number free. Neither is written.
+  private static final String MADE_BEFORE = "\u0001made.before";
+  private static final String MADE_NOW = "\u0001made.now";
+  // On an Avro field renamed within another, until its default is read: the name it had.
+  private static final String RENAMED_FROM = "\u0001renamed.from";
   // The names of the previous version of attributes this statement renames, by their new names.
   private final Map<String, String> previousNames = new HashMap<>();
   // The attributes this statement adds, by their names in it.
@@ -244,6 +269,10 @@ public final class TypeAlter {
   // Whether a name the type had for a definition is now a document's: the reference that
   // had the definition may be of no more use, though no name is.
   private boolean renamed;
+  // The version edited as a Protobuf type, its names pinned, before any action.
+  private Schema editedPinned;
+  // Whether an action within an attribute said a type by name, to be of its latest version.
+  private boolean said;
   private final List<Message> versions = new ArrayList<>();
   // The compatibility policy a SET WITH gives the subject, or null to leave it.
   private String policy;
@@ -414,13 +443,26 @@ public final class TypeAlter {
     // And the names the others are stored under, which this statement may have changed.
     target.getFields().stream().map(Field::getName).filter(n -> !added.contains(n))
         .map(this::previousName).forEach(names::add);
+    // The type's own struct as the version edited has it.
+    Schema stored = original.getRootSchema();
+    if (stored.getType() == Schema.Type.NAMED_TYPE_REF) {
+      stored = original.getNamedTypes().getOrDefault(stored.getQualifiedName(), stored);
+    }
     List<Field> fields = new ArrayList<>();
     boolean dropped = false;
-    for (Field f : target.getFields()) {
-      List<String> kept = f.getAliases().stream()
-          .filter(a -> !a.equals(f.getName())
-            && (!names.contains(a) || a.equals(previousName(f.getName()))))
-          .collect(Collectors.toList());
+    for (Field field : target.getFields()) {
+      // And within it, in every ROW: an alias the version edited has, not one said now.
+      Field had = added.contains(field.getName()) || stored.getType() != Schema.Type.STRUCT
+          ? null : stored.getField(previousName(field.getName()));
+      Schema inner = withoutStaleAliases(field.getSchema(), had == null ? null : had.getSchema(),
+          List.of(field.getName()));
+      Field f = inner == field.getSchema() ? field
+          : copy(field, field.getName(), inner, field.getParams());
+      dropped = dropped || f != field;
+      List<String> kept = keptAliases(f, added.contains(f.getName()) ? f.getName()
+          : previousName(f.getName()), names, had == null ? Set.of()
+          : new HashSet<>(had.getAliases()), takenBeside(target.getFields(), field, this.dropped,
+            stored, had), Formats.segment(f.getName()));
       if (kept.size() == f.getAliases().size()) {
         fields.add(f);
         continue;
@@ -460,8 +502,9 @@ public final class TypeAlter {
     editing = md;
     format = Formats.ofSchemaType(md.getSchemaType());
     original = lookup.logicalType(subject, md);
-    root = original.getRootSchema();
-    namedTypes.putAll(original.getNamedTypes());
+    // A param of the package's own, which a stored version may carry, is not read from it.
+    root = withoutInternalParams(original.getRootSchema());
+    original.getNamedTypes().forEach((n, s) -> namedTypes.put(n, withoutInternalParams(s)));
     externalTypes.addAll(original.getExternalTypes());
     declaredElsewhere.addAll(original.getExternalTypes());
     externalImports.putAll(original.getExternalImports());
@@ -471,6 +514,7 @@ public final class TypeAlter {
       pinProtobufNames(md);
       recordProtobufNumbers();
       current = Message.of(target(), namedTypes);
+      editedPinned = target();
       // A move takes no number: every version's numbers are read only for a statement
       // that may take one.
       if (!actions.stream().allMatch(a -> a instanceof AlterAction.MoveAttribute)) {
@@ -479,22 +523,28 @@ public final class TypeAlter {
     }
 
     List<String> order = attributeNames();
+    List<String> orderWithin = attributesWithin();
     boolean changesSchema = false;
     boolean moved = false;
+    boolean movedWithin = false;
     for (AlterAction action : actions) {
-      if (action instanceof AlterAction.MoveAttribute) {
+      if (!(action instanceof AlterAction.MoveAttribute)) {
+        changesSchema |= apply(action);
+      } else if (action.within().isEmpty()) {
         moved |= apply(action);
       } else {
-        changesSchema |= apply(action);
+        movedWithin |= apply(action);
       }
     }
     // Moves that leave the attributes in the order they were in change nothing.
     changesSchema |= moved && !order.equals(attributeNames());
+    changesSchema |= movedWithin && !orderWithin.equals(attributesWithin());
     // A struct of no attributes is no schema in any format; judged on what the actions leave.
     if (target().getType() == Schema.Type.STRUCT && target().getFields().isEmpty()) {
       throw new TypeRefusedException("Type " + subject + " would have no attributes; drop the "
           + (columns ? "topic" : "type") + " instead");
     }
+    refuseEmptied();
 
     LogicalType edited = null;
     if (changesSchema) {
@@ -1157,24 +1207,15 @@ public final class TypeAlter {
     }
     // Pinned again only after an action that may bring a type with a name of its own.
     final boolean pinned = avroNamesPinned;
-    if (!leavesNamesPinned(action)) {
+    if (!leavesNamesPinned(action) || !action.within().isEmpty()) {
       avroNamesPinned = false;
+    }
+    if (!action.within().isEmpty()) {
+      return applyWithin(action);
     }
     if (action instanceof AlterAction.AddAttribute) {
       AlterAction.AddAttribute a = (AlterAction.AddAttribute) action;
-      // The text is one attribute's: none follows it after a comma, and after a parenthesis
-      // that closes it no clause of a struct, nor a statement of another type.
-      Schema one = !TypeScripts.isOneField(a.name(), a.field()) ? null
-          : parse(aliases -> TypeScripts.fieldScript(a.name(), a.field(), aliases))
-            .getRootSchema();
-      if (one == null || one.getFields().size() != 1 || !one.getParams().isEmpty()
-          || one.getDoc() != null || !one.getTags().isEmpty() || !one.getRules().isEmpty()) {
-        throw new TypeRefusedException("Attribute " + Formats.segment(a.name())
-            + " is given more than one "
-            + "type and its clauses, or clauses out of their order (the type, DEFAULT, "
-            + "CHECK, COMMENT, TAGS, WITH): " + a.field());
-      }
-      Field field = one.getFields().get(0);
+      Field field = parsedField(a.name(), a.field(), Formats.segment(a.name()));
       // A type no format names brings no name: those pinned are all there are.
       avroNamesPinned = pinned && isUnnamedLeaf(field.getSchema());
       List<Field> fields = new ArrayList<>(struct().getFields());
@@ -1185,7 +1226,7 @@ public final class TypeAlter {
       }
       refuseDroppedName(a.name());
       if (format == SchemaType.PROTOBUF) {
-        refuseUnionNumbers(field);
+        refuseUnionNumbers(field, Formats.segment(field.getName()));
       }
       Formats.refuseUnwritable(format, field, knownTypes(field.getSchema()));
       Map<String, Object> params = new LinkedHashMap<>(field.getParams());
@@ -1206,7 +1247,7 @@ public final class TypeAlter {
       if (a.position() != null) {
         List<Field> placed = new ArrayList<>(fields);
         placed.add(at, created);
-        refuseUnionBeforePlain(placed, field.getName(), a.position());
+        refuseUnionBeforePlain(placed, Formats.segment(field.getName()), a.position());
       }
       fields.add(created);
       added.add(field.getName());
@@ -1277,7 +1318,7 @@ public final class TypeAlter {
         moved = fields.remove(i);
       }
       fields.add(at, moved);
-      refuseUnionBeforePlain(fields, moved.getName(), a.position());
+      refuseUnionBeforePlain(fields, Formats.segment(moved.getName()), a.position());
       setStruct(fields);
       return true;
     } else if (action instanceof AlterAction.RenameAttribute) {
@@ -1328,12 +1369,15 @@ public final class TypeAlter {
           params.put(Schema.AVRO_ALIASES, String.join(",", aliases));
         }
       }
-      // The native names of the attribute's types follow its name; pin them to the old one.
-      final Schema type;
+      // The native names of the attribute's types follow its name; pin them to the old one,
+      // unless the statement added it, so that they were never stored.
+      Schema type = f.getSchema();
       try {
-        params.putAll(Formats.typeNameParams(format, edited(), subject, f.getName()));
-        type = withBranchParams(f.getSchema(),
-            Formats.branchTypeNameParams(format, edited(), subject, f.getName()));
+        if (!added.contains(f.getName())) {
+          params.putAll(Formats.typeNameParams(format, edited(), subject, f.getName()));
+          type = withBranchParams(f.getSchema(),
+              Formats.branchTypeNameParams(format, edited(), subject, f.getName()));
+        }
       } catch (TypeRefusedException e) {
         refuseWrappedOneof();
         throw e;
@@ -1350,6 +1394,7 @@ public final class TypeAlter {
       }
       previousNames.put(a.to(), previousName(f.getName()));
       previousNames.remove(f.getName());
+      renamedWithin(List.of(f.getName()), List.of(a.to()));
       if (added.remove(f.getName())) {
         added.add(a.to());
       }
@@ -1373,58 +1418,20 @@ public final class TypeAlter {
       replacing = f.getSchema();
       Schema type = parse(aliases -> TypeScripts.typeScript(a.type(), aliases))
           .getRootSchema();
-      Formats.refuseUnwritable(format, type, knownTypes(type),
-          Formats.segment(f.getName()));
-      Map<String, Object> params = f.getParams();
-      // A type of the same kind keeps the native names pinned on it; another kind gets new.
-      if (keepsNames(f.getSchema(), type)) {
-        type = withNestedNames(type, f.getSchema());
-      } else {
-        params = new LinkedHashMap<>(params);
-        params.keySet().removeIf(Schema::isTypeNameParam);
-      }
-      if (format == SchemaType.AVRO) {
-        type = withDefaults(f.getSchema(), type, Formats.segment(f.getName()));
-      }
-      // The type it has already: nothing changes, and no version is made of it. One that
-      // names a referenced type is said again to refer to that type's latest version.
-      Set<String> named = new HashSet<>();
-      LogicalType.collectNamedRefs(type, named);
-      if (named.isEmpty() && type.equals(f.getSchema()) && params.equals(f.getParams())) {
-        return false;
-      }
-      if (format == SchemaType.PROTOBUF) {
-        Messages root = new Messages(current, versions);
-        type = type.getType() == Schema.Type.UNION
-            ? renumbered(type, f.getSchema(), root, counter(fields),
-              Formats.segment(f.getName()))
-            : renumbered(type, f.getSchema(), numberIn(f.getParams()) > 0
-              ? root.field(numberIn(f.getParams())) : root.field(f.getName()), null,
-              Formats.segment(f.getName()));
-        // A union has no number of its own, only its branches; what replaces it gets a
-        // new one, rather than the lowest free one, a branch's.
-        if (type.getType() != Schema.Type.UNION
-            && f.getSchema().getType() == Schema.Type.UNION) {
-          params = new LinkedHashMap<>(params);
-          params.put(Schema.PROTOBUF_FIELD_NUMBER,
-              String.valueOf(counter(fields).take()));
+      refuseInternalParams(type, Formats.segment(f.getName()));
+      refuseDroppedWithin(f.getName(), type);
+      droppedBy(f.getSchema(), type, List.of(f.getName()));
+      broughtBy(f.getSchema(), type, List.of(f.getName()));
+      for (Map.Entry<List<String>, String> renamed : previousWithin.entrySet()) {
+        if (renamed.getKey().get(0).equals(f.getName()) && !renamedBack(renamed)) {
+          throw renamedWithinRefused(renamed, List.of(f.getName()));
         }
       }
-      // A null default does not apply once the attribute is NOT NULL.
-      if (!type.isNullable() && f.hasDefaultValue() && f.getDefaultValue() == null) {
-        fields.set(i, new Field(f.getName(), type, f.getPosition(), null, false, false,
-            f.getDoc(), f.getTags(), params, f.getRules()));
-      } else if (format == SchemaType.AVRO && f.getDefaultValue() != null) {
-        fields.set(i, new Field(f.getName(), type, f.getPosition(),
-            AvroDefaults.converted(Formats.segment(f.getName()), f.getSchema(), type,
-              f.getDefaultValue()),
-            f.hasDefaultValue(), f.hasDerivedDefault(), f.getDoc(), f.getTags(), params,
-            f.getRules()));
-      } else {
-        fields.set(i, copy(f, f.getName(), type, params));
-      }
-      setStruct(fields);
-      return true;
+      // Numbered as the version edited has it, as one within another is: a statement is read
+      // as the change it makes, whatever its steps.
+      Schema stored = format == SchemaType.PROTOBUF && !added.contains(f.getName())
+          ? storedAttribute(previousName(f.getName())) : null;
+      return retype(fields, i, type, true, stored != null ? stored : f.getSchema(), false);
     } else if (action instanceof AlterAction.SetDataType) {
       AlterAction.SetDataType a = (AlterAction.SetDataType) action;
       Schema target = target();
@@ -1435,6 +1442,7 @@ public final class TypeAlter {
       replacing = target;
       Schema type = parse(aliases -> TypeScripts.typeScript(a.type(), aliases))
           .getRootSchema();
+      refuseInternalParams(type, null);
       Formats.refuseUnwritable(format, type, knownTypes(type), null);
       // An enum keeps its nullability, comment and properties, as with ADD VALUE.
       if (target.getType() == Schema.Type.ENUM && type.getType() == Schema.Type.ENUM) {
@@ -1560,6 +1568,1438 @@ public final class TypeAlter {
     }
   }
 
+  // Gives an attribute of the type a type: one the statement said, or the one it has with what
+  // an action changed within it. said: a type named in it is said again, to be of its latest
+  // version.
+  // numberedAs: the type whose Protobuf numbers it keeps; within: given for an action within it,
+  // so numbered as the version edited has the attribute, and as nothing if it has it not.
+  private boolean retype(List<Field> fields, int i, Schema type, boolean said,
+      Schema numberedAs, boolean within) {
+    Field f = fields.get(i);
+    Formats.refuseUnwritable(format, type, knownTypes(type),
+        Formats.segment(f.getName()));
+    Map<String, Object> params = f.getParams();
+    // A type of the same kind keeps the native names pinned on it; another kind gets new.
+    if (keepsNames(f.getSchema(), type)) {
+      type = withNestedNames(type, f.getSchema(), Formats.segment(f.getName()));
+    } else {
+      params = new LinkedHashMap<>(params);
+      params.keySet().removeIf(Schema::isTypeNameParam);
+    }
+    if (format == SchemaType.AVRO) {
+      type = withDefaults(f.getSchema(), type, Formats.segment(f.getName()));
+    }
+    // The type it has already: nothing changes, and no version is made of it. One that
+    // names a referenced type is said again to refer to that type's latest version.
+    Set<String> named = new HashSet<>();
+    LogicalType.collectNamedRefs(type, named);
+    if ((named.isEmpty() || !said) && type.equals(f.getSchema())
+        && params.equals(f.getParams())) {
+      return false;
+    }
+    if (format == SchemaType.PROTOBUF) {
+      Messages root = new Messages(current, versions);
+      Messages column = within && numberedAs == null ? Messages.none()
+          : numberIn(f.getParams()) > 0 ? root.field(numberIn(f.getParams()))
+          : root.field(previousName(f.getName()));
+      type = type.getType() == Schema.Type.UNION
+          ? renumbered(type, numberedAs, root, counter(fields), Formats.segment(f.getName()))
+          : renumbered(type, numberedAs, column, null, Formats.segment(f.getName()));
+      // A union has no number of its own, only its branches; what replaces it gets a
+      // new one, rather than the lowest free one, a branch's; one the statement made a union
+      // takes back the number the version edited has for it.
+      if (type.getType() != Schema.Type.UNION
+          && f.getSchema().getType() == Schema.Type.UNION) {
+        int stored = numberedAs != null && numberedAs.getType() != Schema.Type.UNION
+            ? root.number(previousName(f.getName())) : 0;
+        params = new LinkedHashMap<>(params);
+        params.put(Schema.PROTOBUF_FIELD_NUMBER,
+            String.valueOf(stored > 0 ? stored : counter(fields).take()));
+      }
+    }
+    // A null default does not apply once the attribute is NOT NULL.
+    if (!type.isNullable() && f.hasDefaultValue() && f.getDefaultValue() == null) {
+      fields.set(i, new Field(f.getName(), type, f.getPosition(), null, false, false,
+          f.getDoc(), f.getTags(), params, f.getRules()));
+    } else if (format == SchemaType.AVRO && f.getDefaultValue() != null) {
+      fields.set(i, new Field(f.getName(), type, f.getPosition(),
+          AvroDefaults.converted(Formats.segment(f.getName()), f.getSchema(), type,
+            f.getDefaultValue()),
+          f.hasDefaultValue(), f.hasDerivedDefault(), f.getDoc(), f.getTags(), params,
+          f.getRules()));
+    } else {
+      fields.set(i, copy(f, f.getName(), type, params));
+    }
+    setStruct(fields);
+    return true;
+  }
+
+  // The one attribute a text gives: its type and clauses.
+  private Field parsedField(String name, String text, String path) {
+    // The text is one attribute's: none follows it after a comma, and after a parenthesis
+    // that closes it no clause of a struct, nor a statement of another type.
+    Schema one = !TypeScripts.isOneField(name, text) ? null
+        : parse(aliases -> TypeScripts.fieldScript(name, text, aliases)).getRootSchema();
+    if (one == null || one.getFields().size() != 1 || !one.getParams().isEmpty()
+        || one.getDoc() != null || !one.getTags().isEmpty() || !one.getRules().isEmpty()) {
+      throw new TypeRefusedException("Attribute " + path
+          + " is given more than one "
+          + "type and its clauses, or clauses out of their order (the type, DEFAULT, "
+          + "CHECK, COMMENT, TAGS, WITH): " + text);
+    }
+    refuseInternalParams(one.getFields().get(0), path);
+    return one.getFields().get(0);
+  }
+
+  /**
+   * An action on an attribute within another: of a ROW attribute, of the elements of an ARRAY
+   * or MULTISET, of the keys or values of a MAP, at any depth. The action is made in the ROW
+   * the path leads to, by the rules an attribute of the type itself has, and the attribute of
+   * the type that holds it is given the type that makes, as a statement giving it would.
+   */
+  private boolean applyWithin(AlterAction action) {
+    List<String> within = action.within();
+    if (format == SchemaType.AVRO && action instanceof AlterAction.AddAttribute
+        && ((AlterAction.AddAttribute) action).position() != null) {
+      // As at the top: added last, the Avro names pinned, then moved, so that it takes no
+      // name another record has.
+      AlterAction.AddAttribute a = (AlterAction.AddAttribute) action;
+      applyWithin(new AlterAction.AddAttribute(within, a.name(), a.field(), null));
+      // After itself, it is after an attribute the ROW has not, as where it is not split.
+      if (a.name().equals(a.position().after())) {
+        throw new TypeRefusedException("Type " + subject + " has no attribute "
+            + Formats.joined(told(within), a.name()));
+      }
+      applyWithin(new AlterAction.MoveAttribute(within, a.name(), a.position()));
+      return true;
+    }
+    if (format == SchemaType.AVRO && action instanceof AlterAction.MoveAttribute) {
+      pinAvroNames();
+    }
+    List<Field> fields = new ArrayList<>(struct().getFields());
+    int i = named(fields, within.get(0));
+    if (i < 0) {
+      throw new TypeRefusedException("Type " + subject + " has no attribute "
+          + Formats.segment(within.get(0)));
+    }
+    Field f = fields.get(i);
+    said = false;
+    List<String> at = new ArrayList<>();
+    at.add(f.getName());
+    Schema type = alteredWithin(f.getSchema(), within, 1, at, Formats.segment(f.getName()),
+        action, null);
+    if (type == null) {
+      return false;
+    }
+    // The attribute the action names, by the names the type has and a collection's part by its
+    // marker: what CHECKs read it by. at leads to the ROW the action is in.
+    List<String> path = pathOf(at, nameOf(action));
+    // A CHECK of the type, or of the attribute that holds it, that reads it: a drop is refused
+    // while one does, and a rename rewrites them.
+    List<Rule> own = f.getRules();
+    if (action instanceof AlterAction.DropAttribute
+        || action instanceof AlterAction.RenameAttribute) {
+      List<Rule> using = new ArrayList<>(struct().getRules());
+      using.addAll(f.getRules());
+      refuseUnfollowed(using, path, path);
+    }
+    if (action instanceof AlterAction.DropAttribute) {
+      List<Rule> using = new ArrayList<>(struct().getRules());
+      using.addAll(f.getRules());
+      refuseUsed(using, path, path);
+    } else if (action instanceof AlterAction.RenameAttribute) {
+      String to = ((AlterAction.RenameAttribute) action).to();
+      own = renamedPath(f.getRules(), path, to);
+      setStructRules(renamedPath(struct().getRules(), path, to));
+      fields = new ArrayList<>(struct().getFields());
+    }
+    fields.set(i, Constraints.withRules(f, own));
+    if (format != SchemaType.PROTOBUF) {
+      return retype(fields, i, type, said, f.getSchema(), true);
+    }
+    // Numbered as the version edited has the attribute: what this statement made is known by
+    // that, a member of the type text it gives anew by the type before the action.
+    Schema numberedAs = added.contains(f.getName()) ? null
+        : storedAttribute(previousName(f.getName()));
+    List<String> renamedTo = null;
+    if (action instanceof AlterAction.RenameAttribute) {
+      renamedTo = new ArrayList<>(path);
+      renamedTo.set(renamedTo.size() - 1, ((AlterAction.RenameAttribute) action).to());
+    }
+    adding = action instanceof AlterAction.AddAttribute ? path : null;
+    type = marked(type, f.getSchema(), numberedAs, List.of(f.getName()), renamedTo,
+        renamedTo == null ? null : ((AlterAction.RenameAttribute) action).from());
+    adding = null;
+    return retype(fields, i, type, said, numberedAs, true);
+  }
+
+  // The name an attribute action gives the attribute it is on, as it is before the action.
+  private static String nameOf(AlterAction action) {
+    if (action instanceof AlterAction.AddAttribute) {
+      return ((AlterAction.AddAttribute) action).name();
+    } else if (action instanceof AlterAction.DropAttribute) {
+      return ((AlterAction.DropAttribute) action).name();
+    } else if (action instanceof AlterAction.RenameAttribute) {
+      return ((AlterAction.RenameAttribute) action).from();
+    } else if (action instanceof AlterAction.MoveAttribute) {
+      return ((AlterAction.MoveAttribute) action).name();
+    }
+    return ((AlterAction.AlterAttributeType) action).name();
+  }
+
+  // The type the version edited gives an attribute of the type itself, its Protobuf names
+  // pinned as they are read; null if none.
+  private Schema storedAttribute(String name) {
+    Field f = editedPinned.getType() == Schema.Type.STRUCT ? editedPinned.getField(name)
+        : null;
+    return f == null ? null : f.getSchema();
+  }
+
+  // A drop or a rename within a column is refused while a CHECK reads what holds it through an
+  // expression whose attributes a path is not followed into: what it reads is not known. path:
+  // the attribute's, from the attribute the rules are of.
+  private static void refuseUnfollowed(List<Rule> rules, List<String> path, List<String> told) {
+    for (Rule r : rules) {
+      for (List<Set<String>> read : Constraints.unfollowed(r.getSql())) {
+        if (Constraints.below(path, read)) {
+          throw new TypeRefusedException("Attribute " + told(told) + " is used by constraint "
+              + (r.getName() != null ? r.getName() : "CHECK (" + r.getSql() + ")")
+              + ", which reads attribute " + told(path.subList(0, read.size()))
+              + " through an expression a path is not followed into; drop the constraint first");
+        }
+      }
+    }
+  }
+
+  // A drop is refused while a CHECK reads the attribute at a path, by names and the markers of
+  // collection parts; told: the attribute's whole path.
+  private static void refuseUsed(List<Rule> rules, List<String> path, List<String> told) {
+    for (Rule r : rules) {
+      if (Constraints.uses(r.getSql(), path)) {
+        throw new TypeRefusedException("Attribute " + told(told) + " is used by constraint "
+            + (r.getName() != null ? r.getName() : "CHECK (" + r.getSql() + ")")
+            + "; drop the constraint first");
+      }
+    }
+  }
+
+  private static List<Rule> renamedPath(List<Rule> rules, List<String> path, String to) {
+    List<Rule> out = new ArrayList<>();
+    for (Rule r : rules) {
+      out.add(new Rule(r.getName(), r.getDoc(), r.getExpr(),
+          Constraints.renamePath(r.getSql(), path, to)));
+    }
+    return out;
+  }
+
+  // A type said for an attribute within which one is renamed: it would say that one anew.
+  // renamed: the renamed attribute's path, to the name it is stored under.
+  private static TypeRefusedException renamedWithinRefused(
+      Map.Entry<List<String>, String> renamed, List<String> self) {
+    List<String> path = renamed.getKey();
+    List<String> was = new ArrayList<>(path);
+    was.set(was.size() - 1, renamed.getValue());
+    return new TypeRefusedException("Attribute " + told(was) + " is renamed to "
+        + Formats.segment(path.get(path.size() - 1)) + " by this statement, so attribute "
+        + told(self) + " cannot be given a type in it: the type would say the attribute anew; "
+        + "use two statements");
+  }
+
+  private static boolean renamedBack(Map.Entry<List<String>, String> renamed) {
+    List<String> path = renamed.getKey();
+    return path.get(path.size() - 1).equals(renamed.getValue());
+  }
+
+  // A path with each collection part by its word, as a path names it.
+  private static List<String> words(List<String> path) {
+    return path.stream().map(p -> Constraints.ELEMENTS.equals(p) ? AlterAction.ELEMENT
+        : Constraints.KEYS.equals(p) ? AlterAction.KEY
+        : Constraints.VALUES.equals(p) ? AlterAction.VALUE : p).collect(Collectors.toList());
+  }
+
+  // A path as refusals tell it: each name quoted where it needs to be, a member named as a
+  // collection's part among them; a collection's part by its word.
+  private static String told(List<String> path) {
+    StringBuilder told = new StringBuilder(Formats.segment(path.get(0)));
+    for (String part : path.subList(1, path.size())) {
+      told.append('.').append(Constraints.ELEMENTS.equals(part) ? AlterAction.ELEMENT
+          : Constraints.KEYS.equals(part) ? AlterAction.KEY
+          : Constraints.VALUES.equals(part) ? AlterAction.VALUE : Formats.member(part));
+    }
+    return told.toString();
+  }
+
+  /**
+   * A Protobuf type given anew within the statement, its members marked as the version edited
+   * has them or not. One it has is numbered as it is there, by the name it is stored under; one
+   * it has not was made by the statement before the action, keeping a number this statement gave
+   * it, or is made by the action. before: the type before the action; stored: as the version
+   * edited has it, null where it has it not.
+   */
+  private Schema marked(Schema now, Schema before, Schema stored, List<String> at,
+      List<String> renamedTo, String renamedFrom) {
+    final Schema made;
+    switch (now.getType()) {
+      case STRUCT: {
+        List<Field> fields = new ArrayList<>();
+        for (Field f : now.getFields()) {
+          List<String> path = pathOf(at, f.getName());
+          String storedName = previousWithin.getOrDefault(path, f.getName());
+          Field was = addedWithin.contains(path) || stored == null
+              || stored.getType() != Schema.Type.STRUCT ? null : stored.getField(storedName);
+          // A oneof the statement made a field is a field new to the message.
+          if (was != null && was.getSchema().getType() == Schema.Type.UNION
+              && f.getSchema().getType() != Schema.Type.UNION) {
+            was = null;
+          }
+          Field prior = before == null || before.getType() != Schema.Type.STRUCT ? null
+              : before.getField(path.equals(renamedTo) ? renamedFrom : f.getName());
+          Map<String, Object> params = new LinkedHashMap<>(f.getParams());
+          if (was == null) {
+            params.put(prior != null || withinAdded(path) ? MADE_BEFORE : MADE_NOW,
+                Boolean.TRUE.toString());
+          } else if (!storedName.equals(f.getName())) {
+            // Numbered as the field it is stored as, whose name it no longer has.
+            params.put(STORED_NAME, storedName);
+          }
+          fields.add(copy(f, f.getName(), marked(f.getSchema(),
+              prior == null ? null : prior.getSchema(), was == null ? null : was.getSchema(),
+              path, renamedTo, renamedFrom), params));
+        }
+        made = Schema.createStruct(fields);
+        break;
+      }
+      case UNION: {
+        List<UnionBranch> branches = new ArrayList<>();
+        for (UnionBranch b : now.getBranches()) {
+          UnionBranch was = stored == null || stored.getType() != Schema.Type.UNION ? null
+              : branch(stored, b.getName());
+          UnionBranch prior = before == null || before.getType() != Schema.Type.UNION ? null
+              : branch(before, b.getName());
+          Map<String, Object> params = new LinkedHashMap<>(b.getParams());
+          if (was == null) {
+            params.put(prior != null || withinAdded(pathOf(at, b.getName())) ? MADE_BEFORE
+                : MADE_NOW, Boolean.TRUE.toString());
+          }
+          branches.add(new UnionBranch(b.getName(), marked(b.getSchema(),
+              prior == null ? null : prior.getSchema(), was == null ? null : was.getSchema(),
+              pathOf(at, b.getName()), renamedTo, renamedFrom), b.getDoc(), params));
+        }
+        made = Schema.createUnion(branches);
+        break;
+      }
+      case ARRAY:
+      case MULTISET: {
+        Schema element = marked(now.getElementType(),
+            ofKind(before, now) ? before.getElementType() : null,
+            ofKind(stored, now) ? stored.getElementType() : null,
+            pathOf(at, Constraints.ELEMENTS), renamedTo, renamedFrom);
+        made = now.getType() == Schema.Type.ARRAY ? Schema.createArray(element)
+            : Schema.createMultiset(element);
+        break;
+      }
+      case MAP:
+        made = Schema.createMap(
+            marked(now.getKeyType(), ofKind(before, now) ? before.getKeyType() : null,
+              ofKind(stored, now) ? stored.getKeyType() : null,
+              pathOf(at, Constraints.KEYS), renamedTo, renamedFrom),
+            marked(now.getValueType(), ofKind(before, now) ? before.getValueType() : null,
+              ofKind(stored, now) ? stored.getValueType() : null,
+              pathOf(at, Constraints.VALUES), renamedTo, renamedFrom));
+        break;
+      default:
+        return now;
+    }
+    return copyMetadata(now, made).setParams(now.getParams());
+  }
+
+  // Whether a path is below the attribute the action adds.
+  private boolean withinAdded(List<String> path) {
+    return adding != null && path.size() > adding.size() && startsWith(path, adding);
+  }
+
+  private static boolean ofKind(Schema was, Schema now) {
+    return was != null && was.getType() == now.getType();
+  }
+
+  // Whether the attribute at a path is one the statement made, or is within one.
+  private boolean madeWithin(List<String> path) {
+    if (added.contains(path.get(0))) {
+      return true;
+    }
+    for (int k = 2; k <= path.size(); k++) {
+      if (addedWithin.contains(path.subList(0, k))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // A named type by the name the statement would say it by: a JSON type's Ref<n> by the
+  // reference it is imported by.
+  private String importedAs(String type) {
+    String uri = externalImports.get(type);
+    return uri == null ? type : uri.contains("#") ? uri.substring(0, uri.indexOf('#')) : uri;
+  }
+
+  // A named type by the type to alter for it: the subject that declares it, among the
+  // references or theirs, by its context too where that is not the default one.
+  private String typeToAlter(String type) {
+    String imported = importedAs(type);
+    String declaring = declaring(imported, subject, references, new HashSet<>());
+    return declaring != null ? declaring : imported;
+  }
+
+  // The subject that declares a type among a referrer's references, or theirs in turn, nearest
+  // first: a reference of the type's name before one whose schema declares it. Null if none.
+  private String declaring(String type, String referrer, List<SchemaReference> refs,
+      Set<String> seen) {
+    List<SchemaReference> byName = new ArrayList<>();
+    refs.stream().filter(r -> r.getName().equals(type)).forEach(byName::add);
+    refs.stream().filter(r -> !r.getName().equals(type)).forEach(byName::add);
+    for (SchemaReference r : byName) {
+      if (r.getName().equals(type)
+          || TypeReferences.declaredTypes(lookup, referrer, r).contains(type)) {
+        return TypeReferences.referenced(referrer, r.getSubject());
+      }
+    }
+    for (SchemaReference r : byName) {
+      String below = TypeReferences.referenced(referrer, r.getSubject());
+      SchemaMetadata md = seen.add(below + "@" + r.getVersion())
+          ? lookup.version(below, r.getVersion()) : null;
+      String found = md == null || md.getReferences() == null ? null
+          : declaring(type, below, md.getReferences(), seen);
+      if (found != null) {
+        return found;
+      }
+    }
+    return null;
+  }
+
+  // The attributes within the type's own, each by its path, in the order they have.
+  private List<String> attributesWithin() {
+    List<String> paths = new ArrayList<>();
+    Schema target = target();
+    if (target.getType() == Schema.Type.STRUCT) {
+      for (Field f : target.getFields()) {
+        attributesWithin(f.getSchema(), Formats.segment(f.getName()), paths);
+      }
+    }
+    return paths;
+  }
+
+  private static void attributesWithin(Schema type, String path, List<String> paths) {
+    switch (type.getType()) {
+      case STRUCT:
+        for (Field f : type.getFields()) {
+          String at = Formats.joined(path, f.getName());
+          paths.add(at);
+          attributesWithin(f.getSchema(), at, paths);
+        }
+        break;
+      case UNION:
+        for (UnionBranch b : type.getBranches()) {
+          attributesWithin(b.getSchema(), Formats.joined(path, b.getName()), paths);
+        }
+        break;
+      case ARRAY:
+      case MULTISET:
+        attributesWithin(type.getElementType(), path + "." + AlterAction.ELEMENT, paths);
+        break;
+      case MAP:
+        attributesWithin(type.getKeyType(), path + "." + AlterAction.KEY, paths);
+        attributesWithin(type.getValueType(), path + "." + AlterAction.VALUE, paths);
+        break;
+      default:
+        break;
+    }
+  }
+
+  // The type with the action made in the ROW the rest of the path leads to; null if the
+  // action leaves it as it is. at: the path so far, by the names the type has; plural: the
+  // part of a collection the type is (elements, keys, values), null for an attribute's.
+  private Schema alteredWithin(Schema type, List<String> parts, int k, List<String> at,
+      String path, AlterAction action, String plural) {
+    String part = k < parts.size() ? parts.get(k) : null;
+    // What the refusals call the type: an attribute, or the part of the collection it is.
+    String holder = plural == null ? null : path.substring(0, path.lastIndexOf('.'));
+    String what = plural == null ? "Attribute " + path + " of type " + subject + " is"
+        : "The " + plural + " of attribute " + holder + " of type " + subject + " are";
+    final Schema made;
+    switch (type.getType()) {
+      case STRUCT: {
+        if (part == null) {
+          return alteredRow(type, at, path, action, plural);
+        }
+        List<Field> fields = new ArrayList<>(type.getFields());
+        int i = find(fields, part);
+        if (i < 0) {
+          throw new TypeRefusedException("Type " + subject + " has no attribute "
+              + Formats.joined(path, part));
+        }
+        Field f = fields.get(i);
+        final int depth = at.size();
+        at.add(f.getName());
+        Schema inner = alteredWithin(f.getSchema(), parts, k + 1, at,
+            Formats.joined(path, f.getName()), action, null);
+        if (inner == null) {
+          return null;
+        }
+        // Its own CHECKs read the attribute by the path from it; at leads to the ROW the action
+        // is in, a collection's part by its marker.
+        List<String> whole = pathOf(at, nameOf(action));
+        List<String> from = whole.subList(depth, whole.size());
+        List<Rule> rules = f.getRules();
+        if (action instanceof AlterAction.DropAttribute
+            || action instanceof AlterAction.RenameAttribute) {
+          refuseUnfollowed(rules, from, whole);
+        }
+        if (action instanceof AlterAction.DropAttribute) {
+          refuseUsed(rules, from, whole);
+        } else if (action instanceof AlterAction.RenameAttribute) {
+          rules = renamedPath(rules, from, ((AlterAction.RenameAttribute) action).to());
+        }
+        fields.set(i, Constraints.withRules(copy(f, f.getName(), inner, f.getParams()), rules));
+        made = Schema.createStruct(fields);
+        break;
+      }
+      case ARRAY:
+      case MULTISET: {
+        if (part == null && AlterAction.ELEMENT.equals(nameOf(action))) {
+          throw noAttribute("elements", path);
+        }
+        if (!AlterAction.ELEMENT.equals(part)) {
+          throw new TypeRefusedException(what + " "
+              + (type.getType() == Schema.Type.ARRAY ? "an ARRAY" : "a MULTISET")
+              + ": an attribute of its elements is named after " + path + "."
+              + AlterAction.ELEMENT);
+        }
+        at.add(Constraints.ELEMENTS);
+        Schema element = alteredWithin(type.getElementType(), parts, k + 1, at,
+            path + "." + part, action, "elements");
+        if (element == null) {
+          return null;
+        }
+        made = type.getType() == Schema.Type.ARRAY ? Schema.createArray(element)
+            : Schema.createMultiset(element);
+        break;
+      }
+      case MAP: {
+        if (part == null && (AlterAction.KEY.equals(nameOf(action))
+            || AlterAction.VALUE.equals(nameOf(action)))) {
+          throw noAttribute(AlterAction.KEY.equals(nameOf(action)) ? "keys" : "values", path);
+        }
+        boolean key = AlterAction.KEY.equals(part);
+        if (!key && !AlterAction.VALUE.equals(part)) {
+          throw new TypeRefusedException(what
+              + " a MAP: an attribute of its keys is named after " + path + "."
+              + AlterAction.KEY + ", and one of its values after " + path + "."
+              + AlterAction.VALUE);
+        }
+        at.add(key ? Constraints.KEYS : Constraints.VALUES);
+        Schema inner = alteredWithin(key ? type.getKeyType() : type.getValueType(), parts,
+            k + 1, at, path + "." + part, action, key ? "keys" : "values");
+        if (inner == null) {
+          return null;
+        }
+        made = key ? Schema.createMap(inner, type.getValueType())
+            : Schema.createMap(type.getKeyType(), inner);
+        break;
+      }
+      case UNION:
+        throw new TypeRefusedException(what + (plural == null ? " a UNION" : " UNIONs")
+            + ", which a path does not go through; give " + (plural == null
+              ? "the attribute its type again" : "attribute " + holder + " its type again"));
+      case NAMED_TYPE_REF:
+        throw new TypeRefusedException(what
+            + " of type " + typeToAlter(type.getQualifiedName())
+            + (externalTypes.contains(type.getQualifiedName())
+              || !namedTypes.containsKey(type.getQualifiedName())
+              ? ", whose attributes are altered as that type's"
+              : ", which the type declares by a name and may have elsewhere: a path does "
+                + "not go into it"));
+      default:
+        throw new TypeRefusedException(what + (plural == null
+            ? " not a ROW, so it has no attributes" : " not ROWs, so they have no attributes"));
+    }
+    return copyMetadata(type, made).setParams(type.getParams());
+  }
+
+  // A collection's elements, keys or values, which an action names as if an attribute.
+  private TypeRefusedException noAttribute(String plural, String path) {
+    return new TypeRefusedException("The " + plural + " of attribute " + path + " of type "
+        + subject + " are no attribute: give attribute " + path + " its type again");
+  }
+
+  // A ROW with an action made among its attributes, as one is among the type's; null if it
+  // leaves the ROW as it is.
+  private Schema alteredRow(Schema row, List<String> at, String path,
+      AlterAction action, String plural) {
+    List<Field> fields = new ArrayList<>(row.getFields());
+    List<Rule> rules = row.getRules();
+    if (action instanceof AlterAction.AddAttribute) {
+      AlterAction.AddAttribute a = (AlterAction.AddAttribute) action;
+      String told = Formats.joined(path, a.name());
+      Field field = parsedField(a.name(), a.field(), told);
+      // As a member new to a type given anew: the next number its message has free.
+      if (format == SchemaType.PROTOBUF
+          && field.getParams().containsKey(Schema.PROTOBUF_FIELD_NUMBER)) {
+        throw new TypeRefusedException("Attribute " + told + " cannot be given a Protobuf "
+            + "field number: an attribute added within another takes the next number its "
+            + "message has free; give it none");
+      }
+      if (format == SchemaType.PROTOBUF) {
+        refuseUnionNumbers(field, told);
+      }
+      if (find(fields, a.name()) >= 0) {
+        throw new TypeRefusedException("Type " + subject + " already has attribute " + told);
+      }
+      if (givenBack(pathOf(at, a.name()))) {
+        throw new TypeRefusedException("Attribute " + told + " is dropped by this statement, "
+            + "so its name cannot be given to another attribute in it; use two statements");
+      }
+      int to = a.position() == null ? fields.size() : placeWithin(fields, a.position(), path);
+      fields.add(to, field);
+      addedWithin.add(pathOf(at, a.name()));
+      addedAs.put(pathOf(at, a.name()), a.name());
+      if (a.position() != null) {
+        refuseUnionBeforePlain(fields, told, a.position());
+      }
+    } else if (action instanceof AlterAction.DropAttribute) {
+      AlterAction.DropAttribute a = (AlterAction.DropAttribute) action;
+      int i = find(fields, a.name());
+      if (i < 0) {
+        if (a.ifExists()) {
+          return null;
+        }
+        throw new TypeRefusedException("Type " + subject + " has no attribute "
+            + Formats.joined(path, a.name()));
+      }
+      for (Rule r : row.getRules()) {
+        if (Constraints.columns(r.getSql()).contains(a.name())) {
+          throw new TypeRefusedException("Attribute " + Formats.joined(path, a.name())
+              + " is used by constraint "
+              + (r.getName() != null ? r.getName() : "CHECK (" + r.getSql() + ")")
+              + "; drop the constraint first");
+        }
+      }
+      fields.remove(i);
+      List<String> gone = pathOf(at, a.name());
+      // By the name it is stored under too, which another attribute is not given in the
+      // statement, nor has been: as for an attribute of the type itself.
+      boolean made = addedWithin.remove(gone);
+      final String storedName = made ? addedAs.getOrDefault(gone, a.name())
+          : previousWithin.getOrDefault(gone, a.name());
+      addedAs.remove(gone);
+      previousWithin.remove(gone);
+      forgetWithin(gone);
+      droppedWithin.add(gone);
+      if (!storedName.equals(a.name())) {
+        droppedWithin.add(pathOf(at, storedName));
+        if (find(fields, storedName) >= 0) {
+          throw new TypeRefusedException("Attribute " + Formats.joined(path, storedName)
+              + " is dropped by this statement, so its name cannot be given to another "
+              + "attribute in it; use two statements");
+        }
+      }
+      // Judged on what the statement leaves, as the type's own attributes are.
+      if (fields.isEmpty()) {
+        emptied.add(new ArrayList<>(at));
+      }
+    } else if (action instanceof AlterAction.MoveAttribute) {
+      AlterAction.MoveAttribute a = (AlterAction.MoveAttribute) action;
+      int i = find(fields, a.name());
+      if (i < 0) {
+        throw new TypeRefusedException("Type " + subject + " has no attribute "
+            + Formats.joined(path, a.name()));
+      }
+      Field moved = fields.remove(i);
+      if (moved.getName().equals(a.position().after())) {
+        throw new TypeRefusedException("Attribute " + Formats.joined(path, moved.getName())
+            + " cannot go after itself");
+      }
+      int to = placeWithin(fields, a.position(), path);
+      if (to == i) {
+        return null;
+      }
+      fields.add(to, moved);
+      refuseUnionBeforePlain(fields, Formats.joined(path, moved.getName()), a.position());
+    } else if (action instanceof AlterAction.AlterAttributeType) {
+      AlterAction.AlterAttributeType a = (AlterAction.AlterAttributeType) action;
+      int i = find(fields, a.name());
+      if (i < 0) {
+        throw new TypeRefusedException("Type " + subject + " has no attribute "
+            + Formats.joined(path, a.name()));
+      }
+      Field f = fields.get(i);
+      Schema type = parse(aliases -> TypeScripts.typeScript(a.type(), aliases))
+          .getRootSchema();
+      refuseInternalParams(type, Formats.joined(path, f.getName()));
+      // A type it names is said again, to be of its latest version.
+      Set<String> named = new HashSet<>();
+      LogicalType.collectNamedRefs(type, named);
+      if (named.isEmpty() && type.equals(f.getSchema())) {
+        return null;
+      }
+      // Within it, a name the statement dropped is not given again, nor one renamed said anew.
+      List<String> self = pathOf(at, f.getName());
+      for (List<String> gone : droppedWithin) {
+        // Below what changed kind, every name is new: none is given back.
+        Schema column = struct().getField(self.get(0)).getSchema();
+        if (gone.size() > self.size() && startsWith(gone, self) && isAt(type, gone, self.size())
+            && !kindChanged(gone, p -> p.size() < self.size()
+              ? typeAt(column, p, 1, this::namedNow)
+              : typeAt(type, p, self.size(), this::namedNow))) {
+          throw droppedRefused(gone, typeAt(type, parentOf(gone), self.size(), this::namedNow));
+        }
+      }
+      for (Map.Entry<List<String>, String> renamed : previousWithin.entrySet()) {
+        if (renamed.getKey().size() > self.size() && startsWith(renamed.getKey(), self)
+            && !renamedBack(renamed)) {
+          throw renamedWithinRefused(renamed, self);
+        }
+      }
+      droppedBy(f.getSchema(), type, self);
+      broughtBy(f.getSchema(), type, self);
+      said = said || !named.isEmpty();
+      // As the type's own attribute given a type: names of another kind are not kept, a UNION
+      // has no number, and an Avro default is read as the new type reads it.
+      Map<String, Object> params = f.getParams();
+      if (!keepsNames(f.getSchema(), type) || type.getType() == Schema.Type.UNION) {
+        params = new LinkedHashMap<>(params);
+        if (!keepsNames(f.getSchema(), type)) {
+          params.keySet().removeIf(Schema::isTypeNameParam);
+        }
+        if (type.getType() == Schema.Type.UNION) {
+          params.remove(Schema.PROTOBUF_FIELD_NUMBER);
+        }
+      }
+      String told = Formats.joined(path, f.getName());
+      if (!type.isNullable() && f.hasDefaultValue() && f.getDefaultValue() == null) {
+        fields.set(i, new Field(f.getName(), type, f.getPosition(), null, false, false,
+            f.getDoc(), f.getTags(), params, f.getRules()));
+      } else if (format == SchemaType.AVRO && f.getDefaultValue() != null) {
+        fields.set(i, new Field(f.getName(), type, f.getPosition(),
+            AvroDefaults.converted(told, f.getSchema(), type, f.getDefaultValue()),
+            f.hasDefaultValue(), f.hasDerivedDefault(), f.getDoc(), f.getTags(), params,
+            f.getRules()));
+      } else {
+        fields.set(i, copy(f, f.getName(), type, params));
+      }
+    } else if (action instanceof AlterAction.RenameAttribute) {
+      AlterAction.RenameAttribute a = (AlterAction.RenameAttribute) action;
+      if (format == SchemaType.JSON) {
+        throw new TypeRefusedException("Attribute " + Formats.joined(path, a.from())
+            + " of JSON type " + subject + " cannot be renamed, since JSON Schema has no alias "
+            + "that keeps the attribute's data");
+      }
+      int i = find(fields, a.from());
+      if (i < 0) {
+        throw new TypeRefusedException("Type " + subject + " has no attribute "
+            + Formats.joined(path, a.from()));
+      }
+      if (a.from().equals(a.to())) {
+        return null;
+      }
+      String told = Formats.joined(path, a.to());
+      if (find(fields, a.to()) >= 0) {
+        throw new TypeRefusedException("Type " + subject + " already has attribute " + told);
+      }
+      List<String> now = pathOf(at, a.to());
+      if (givenBack(now)) {
+        throw new TypeRefusedException("Attribute " + told + " is dropped by this statement, "
+            + "so its name cannot be given to another attribute in it; use two statements");
+      }
+      Field f = fields.get(i);
+      List<Rule> using = new ArrayList<>(f.getRules());
+      using.addAll(rules);
+      for (Rule r : using) {
+        if (Constraints.columns(r.getSql()).contains(f.getName())
+            && Constraints.variables(r.getSql()).contains(a.to())) {
+          throw new TypeRefusedException("Attribute " + Formats.joined(path, a.from())
+              + " cannot be renamed to " + Formats.segment(a.to()) + ": constraint "
+              + (r.getName() != null ? r.getName() : "CHECK (" + r.getSql() + ")")
+              + " uses " + a.to() + " as an iteration variable");
+        }
+      }
+      List<String> was = pathOf(at, f.getName());
+      // The name it is stored under, which its data was written with: not one this
+      // statement gave it, nor that of an attribute the statement adds, nor of one within.
+      String stored = previousWithin.getOrDefault(was, f.getName());
+      boolean made = madeWithin(was);
+      Map<String, Object> params = new LinkedHashMap<>(f.getParams());
+      if (format == SchemaType.AVRO && stored.equals(f.getName()) && !made
+          && !f.getAliases().contains(f.getName())) {
+        List<String> aliases = new ArrayList<>(f.getAliases());
+        aliases.add(f.getName());
+        params.put(Schema.AVRO_ALIASES, String.join(",", aliases));
+      }
+      // The native names of the attribute's types follow its name; pin them to the old one,
+      // where the type was stored with it.
+      Schema type = f.getSchema();
+      if (!isUnnamedLeaf(type) && !made) {
+        try {
+          if (format == SchemaType.AVRO) {
+            Map<String, Object> names = LogicalTypeToAvroConverter.typeNameParams(edited(),
+                LogicalTypeConversion.rowName(subject), words(at), f.getName());
+            if (names == null) {
+              throw new TypeRefusedException("Attribute " + Formats.joined(path, a.from())
+                  + " cannot be renamed: the names its type has in the Avro schema could not "
+                  + "be told, and would not be kept");
+            }
+            params.putAll(names);
+          } else {
+            // A message names the types of its fields by itself, whatever it is within.
+            LogicalType alone = new LogicalType(original.getName(), original.getNamespace(),
+                row, namedTypes, externalTypes, externalImports, references, resolved,
+                Map.of());
+            params.putAll(Formats.typeNameParams(format, alone, subject, f.getName()));
+            type = withBranchParams(type,
+                Formats.branchTypeNameParams(format, alone, subject, f.getName()));
+          }
+        } catch (TypeRefusedException e) {
+          throw e;
+        } catch (RuntimeException e) {
+          throw new TypeRefusedException(refused() + ": no " + format
+              + " schema can be made of it: " + e.getMessage(), e);
+        }
+      }
+      // CHECKs refer to the attribute by name, so they follow the rename.
+      List<Rule> own = new ArrayList<>();
+      for (Rule r : f.getRules()) {
+        own.add(renamed(r, f.getName(), a.to()));
+      }
+      List<Rule> ofRow = new ArrayList<>();
+      for (Rule r : rules) {
+        ofRow.add(renamed(r, f.getName(), a.to()));
+      }
+      rules = ofRow;
+      if (format == SchemaType.AVRO) {
+        params.put(RENAMED_FROM, f.getName());
+      }
+      renamedWithin(was, now);
+      if (!addedWithin.contains(now)) {
+        previousWithin.put(now, stored);
+      }
+      fields.set(i, Constraints.withRules(copy(f, a.to(), type, params), own));
+    } else {
+      throw new TypeRefusedException("Attribute " + path + " of type " + subject
+          + " has attributes added, dropped, renamed, moved and given a type; what else is "
+          + "said of one within it is said by giving attribute " + path + " its type again");
+    }
+    // Stale Avro aliases go once the statement's actions are made, not those it gives.
+    if (format == SchemaType.PROTOBUF) {
+      fields = plainThenUnions(fields);
+    }
+    List<Field> positioned = new ArrayList<>(fields.size());
+    for (int i = 0; i < fields.size(); i++) {
+      Field f = fields.get(i);
+      positioned.add(new Field(f.getName(), f.getSchema(), i, f.getDefaultValue(),
+          f.hasDefaultValue(), f.hasDerivedDefault(), f.getDoc(), f.getTags(), f.getParams(),
+          f.getRules()));
+    }
+    return copyMetadata(row, Schema.createStruct(positioned)).setParams(row.getParams())
+        .setRules(rules);
+  }
+
+  /**
+   * The aliases an attribute keeps. One that is its own name goes. One that is another
+   * attribute's name in the ROW, or the name another is stored under, would make both the one
+   * it names: where the version edited has it, it is stale and goes; where the statement gives
+   * it, it is refused. One that is the name it is stored under stays, as a rename writes it.
+   */
+  // taken: the aliases the others beside it have, and the names the statement dropped there,
+  // which one it gives may not be either: Avro would read that attribute's data by it too.
+  private static List<String> keptAliases(Field f, String storedName, Set<String> names,
+      Set<String> had, Set<String> taken, String told) {
+    List<String> kept = new ArrayList<>();
+    for (String alias : f.getAliases()) {
+      if (alias.equals(f.getName()) || names.contains(alias) && !alias.equals(storedName)
+          && had.contains(alias)) {
+        continue;
+      }
+      if (names.contains(alias) && !alias.equals(storedName)) {
+        throw new TypeRefusedException("Attribute " + told + " cannot have the alias " + alias
+            + ": it names another attribute beside it, whose data Avro would read as this "
+            + "one's; give it another alias, or none");
+      }
+      if (taken.contains(alias) && !alias.equals(storedName) && !had.contains(alias)) {
+        throw new TypeRefusedException("Attribute " + told + " cannot have the alias " + alias
+            + ": another attribute beside it has that name or alias, or had it before this "
+            + "statement, and Avro would read its data as this one's; give it another alias, "
+            + "or none");
+      }
+      kept.add(alias);
+    }
+    return kept;
+  }
+
+  // The aliases of the others beside an attribute, and those the others had in the version
+  // edited, with the names dropped there. own: the field it is stored as, null if none.
+  private static Set<String> takenBeside(List<Field> fields, Field f, Set<String> dropped,
+      Schema stored, Field own) {
+    Set<String> taken = new HashSet<>(dropped);
+    for (Field other : fields) {
+      if (other != f) {
+        taken.addAll(other.getAliases());
+      }
+    }
+    if (stored != null && stored.getType() == Schema.Type.STRUCT) {
+      for (Field other : stored.getFields()) {
+        if (own == null || !other.getName().equals(own.getName())) {
+          taken.addAll(other.getAliases());
+        }
+      }
+    }
+    return taken;
+  }
+
+  // A ROW's attributes without an alias that is now another's name in it, as the type's own
+  // lose one: it would make both attributes the one it names. Only an alias the ROW has in the
+  // version edited goes, stored, null where it has not the ROW: not one the statement gives.
+  private List<Field> withoutStaleAliases(List<Field> fields, List<String> at, Schema stored) {
+    Set<String> droppedHere = new HashSet<>();
+    // Of the ROW as stored: a union's branches a kind change removed are no attributes beside.
+    for (List<String> gone : stored == null || stored.getType() != Schema.Type.STRUCT
+        ? Set.<List<String>>of() : droppedWithin) {
+      if (gone.size() == at.size() + 1 && startsWith(gone, at)
+          && stored.getField(gone.get(gone.size() - 1)) != null) {
+        droppedHere.add(gone.get(gone.size() - 1));
+      }
+    }
+    Set<String> names = new HashSet<>();
+    for (Field f : fields) {
+      names.add(f.getName());
+      List<String> path = pathOf(at, f.getName());
+      if (!addedWithin.contains(path)) {
+        names.add(previousWithin.getOrDefault(path, f.getName()));
+      }
+    }
+    List<Field> out = new ArrayList<>();
+    for (Field f : fields) {
+      List<String> path = pathOf(at, f.getName());
+      String storedName = previousWithin.getOrDefault(path, f.getName());
+      // One the statement added has no history of the one it replaces.
+      Field was = stored == null || addedWithin.contains(path) ? null
+          : stored.getField(storedName);
+      List<String> kept = keptAliases(f, storedName, names,
+          was == null ? Set.of() : new HashSet<>(was.getAliases()),
+          takenBeside(fields, f, droppedHere, stored, was), told(path));
+      if (kept.size() == f.getAliases().size()) {
+        out.add(f);
+        continue;
+      }
+      Map<String, Object> params = new LinkedHashMap<>(f.getParams());
+      if (kept.isEmpty()) {
+        params.remove(Schema.AVRO_ALIASES);
+      } else {
+        params.put(Schema.AVRO_ALIASES, String.join(",", kept));
+      }
+      out.add(copy(f, f.getName(), f.getSchema(), params));
+    }
+    return out;
+  }
+
+  // A type without an alias in any ROW within it that is now another's name there; the type
+  // itself where none is.
+  // stored: the type as the version edited has it; null where it has it not.
+  private Schema withoutStaleAliases(Schema type, Schema stored, List<String> at) {
+    final Schema made;
+    Schema was = stored != null && stored.getType() == type.getType() ? stored : null;
+    switch (type.getType()) {
+      case STRUCT: {
+        List<Field> fields = new ArrayList<>();
+        for (Field f : withoutStaleAliases(type.getFields(), at, was)) {
+          List<String> path = pathOf(at, f.getName());
+          Field had = was == null || addedWithin.contains(path) ? null
+              : was.getField(previousWithin.getOrDefault(path, f.getName()));
+          Schema inner = withoutStaleAliases(f.getSchema(), had == null ? null : had.getSchema(),
+              path);
+          fields.add(inner == f.getSchema() ? f : copy(f, f.getName(), inner, f.getParams()));
+        }
+        if (fields.equals(type.getFields())) {
+          return type;
+        }
+        made = Schema.createStruct(fields);
+        break;
+      }
+      case UNION: {
+        // A branch's ROW is judged as any: its members' aliases among themselves.
+        List<UnionBranch> branches = new ArrayList<>();
+        for (UnionBranch b : type.getBranches()) {
+          UnionBranch had = was == null ? null : branch(was, b.getName());
+          Schema inner = withoutStaleAliases(b.getSchema(), had == null ? null : had.getSchema(),
+              pathOf(at, b.getName()));
+          branches.add(inner == b.getSchema() ? b
+              : new UnionBranch(b.getName(), inner, b.getDoc(), b.getParams()));
+        }
+        if (branches.equals(type.getBranches())) {
+          return type;
+        }
+        made = Schema.createUnion(branches);
+        break;
+      }
+      case ARRAY:
+      case MULTISET: {
+        Schema element = withoutStaleAliases(type.getElementType(),
+            was == null ? null : was.getElementType(), pathOf(at, Constraints.ELEMENTS));
+        if (element == type.getElementType()) {
+          return type;
+        }
+        made = type.getType() == Schema.Type.ARRAY ? Schema.createArray(element)
+            : Schema.createMultiset(element);
+        break;
+      }
+      case MAP: {
+        Schema key = withoutStaleAliases(type.getKeyType(), was == null ? null : was.getKeyType(),
+            pathOf(at, Constraints.KEYS));
+        Schema value = withoutStaleAliases(type.getValueType(),
+            was == null ? null : was.getValueType(), pathOf(at, Constraints.VALUES));
+        if (key == type.getKeyType() && value == type.getValueType()) {
+          return type;
+        }
+        made = Schema.createMap(key, value);
+        break;
+      }
+      default:
+        return type;
+    }
+    return copyMetadata(type, made).setParams(type.getParams());
+  }
+
+  // What the statement has said of the attributes at and below a path follows the path's
+  // new name.
+  private void renamedWithin(List<String> was, List<String> now) {
+    for (Set<List<String>> paths : List.of(addedWithin, droppedWithin, emptied)) {
+      for (List<String> path : new ArrayList<>(paths)) {
+        if (startsWith(path, was)) {
+          paths.remove(path);
+          paths.add(under(now, path, was.size()));
+        }
+      }
+    }
+    for (Map<List<String>, String> names : List.of(previousWithin, addedAs)) {
+      for (List<String> path : new ArrayList<>(names.keySet())) {
+        if (startsWith(path, was)) {
+          names.put(under(now, path, was.size()), names.remove(path));
+        }
+      }
+    }
+  }
+
+  // What the statement said of the attributes within one it drops.
+  private void forgetWithin(List<String> gone) {
+    addedWithin.removeIf(p -> p.size() > gone.size() && startsWith(p, gone));
+    previousWithin.keySet().removeIf(p -> p.size() > gone.size() && startsWith(p, gone));
+    addedAs.keySet().removeIf(p -> p.size() > gone.size() && startsWith(p, gone));
+  }
+
+  // A ROW within an attribute that a drop left with no attributes, and that still has none.
+  private void refuseEmptied() {
+    for (List<String> path : emptied) {
+      Schema target = target();
+      Field f = target.getType() == Schema.Type.STRUCT ? target.getField(path.get(0)) : null;
+      Schema row = f == null ? null : typeAt(f.getSchema(), path, 1);
+      if (row == null || row.getType() != Schema.Type.STRUCT || !row.getFields().isEmpty()) {
+        continue;
+      }
+      String last = path.get(path.size() - 1);
+      String plural = path.size() == 1 ? null : Constraints.ELEMENTS.equals(last) ? "elements"
+          : Constraints.KEYS.equals(last) ? "keys" : Constraints.VALUES.equals(last) ? "values"
+          : null;
+      Schema holder = plural == null ? null
+          : typeAt(f.getSchema(), path.subList(0, path.size() - 1), 1);
+      if (holder != null && holder.getType() != Schema.Type.STRUCT) {
+        String of = told(path.subList(0, path.size() - 1));
+        throw new TypeRefusedException("The " + plural + " of attribute " + of + " of type "
+            + subject + " would have no attributes; give attribute " + of + " another type");
+      }
+      throw new TypeRefusedException("Attribute " + told(path) + " of type " + subject
+          + " would have no attributes; drop it, or give it another type");
+    }
+  }
+
+  // The type at a path within a type, from its k-th name; null if it has none there.
+  private static Schema typeAt(Schema type, List<String> path, int k) {
+    return typeAt(type, path, k, n -> null);
+  }
+
+  // As above, through a union's branches and the named types a type refers to.
+  private static Schema typeAt(Schema type, List<String> path, int k,
+      Function<String, Schema> named) {
+    Schema at = type == null ? null : resolved(type, named);
+    // A type another declares, as a JSON reference's, is told by its reference where it ends.
+    if (at == null || at.getType() == Schema.Type.NAMED_TYPE_REF) {
+      return k == path.size() ? type : null;
+    }
+    if (k == path.size()) {
+      return at;
+    }
+    String part = path.get(k);
+    switch (at.getType()) {
+      case STRUCT: {
+        Field f = at.getField(part);
+        return f == null ? null : typeAt(f.getSchema(), path, k + 1, named);
+      }
+      case UNION: {
+        UnionBranch b = branch(at, part);
+        return b == null ? null : typeAt(b.getSchema(), path, k + 1, named);
+      }
+      case ARRAY:
+      case MULTISET:
+        return Constraints.ELEMENTS.equals(part)
+            ? typeAt(at.getElementType(), path, k + 1, named) : null;
+      case MAP:
+        return Constraints.KEYS.equals(part) ? typeAt(at.getKeyType(), path, k + 1, named)
+            : Constraints.VALUES.equals(part) ? typeAt(at.getValueType(), path, k + 1, named)
+            : null;
+      default:
+        return null;
+    }
+  }
+
+  // A type through the named types it refers to, the type's own or another type's it refers
+  // to (as a JSON reference, which reads as written there), as the statement has them now or
+  // as the version edited had them; the type itself where none is known.
+  private Schema resolvedNow(Schema type) {
+    return resolved(type, this::namedNow);
+  }
+
+  private static Schema resolved(Schema type, Function<String, Schema> named) {
+    Schema at = type;
+    for (int i = 0; at != null && at.getType() == Schema.Type.NAMED_TYPE_REF && i < 100; i++) {
+      Schema next = named.apply(at.getQualifiedName());
+      if (next == null) {
+        return at;
+      }
+      at = next;
+    }
+    return at;
+  }
+
+  private Schema namedNow(String name) {
+    Schema s = namedTypes.containsKey(name) ? namedTypes.get(name) : parsedTypes.get(name);
+    if (s != null || references.isEmpty()) {
+      return s;
+    }
+    Map<String, String> imports = new HashMap<>(externalImports);
+    imports.putAll(parsedImports);
+    return referredType(references, imports, name);
+  }
+
+  private Schema namedStored(String name) {
+    Schema s = original.getNamedTypes().get(name);
+    return s != null || original.getReferences().isEmpty() ? s
+        : referredType(original.getReferences(), original.getExternalImports(), name);
+  }
+
+  // A type another type declares, read through the references; null where none is read.
+  private Schema referredType(List<SchemaReference> to, Map<String, String> imports,
+      String name) {
+    try {
+      return referred(to, imports).get(name);
+    } catch (RuntimeException e) {
+      return null;
+    }
+  }
+
+  // The named types a walk of a type has gone into, each once: one may refer to itself.
+  private final Set<String> entered = new HashSet<>();
+
+  // Whether a walk may go into a type: not into a named type it is already in. Left by left().
+  private boolean enter(Schema type) {
+    return type.getType() != Schema.Type.NAMED_TYPE_REF || entered.add(type.getQualifiedName());
+  }
+
+  private void left(Schema type) {
+    if (type.getType() == Schema.Type.NAMED_TYPE_REF) {
+      entered.remove(type.getQualifiedName());
+    }
+  }
+
+  // Every attribute within a type, which a type of another kind drops.
+  private void droppedAll(Schema type, List<String> at) {
+    if (!enter(type)) {
+      return;
+    }
+    try {
+      droppedAllIn(resolvedNow(type), at);
+    } finally {
+      left(type);
+    }
+  }
+
+  private void droppedAllIn(Schema was, List<String> at) {
+    switch (was.getType()) {
+      case UNION:
+        was.getBranches().forEach(b -> droppedWithin.add(pathOf(at, b.getName())));
+        break;
+      case STRUCT:
+        for (Field f : was.getFields()) {
+          List<String> path = pathOf(at, f.getName());
+          droppedWithin.add(path);
+          String storedName = previousWithin.get(path);
+          if (storedName != null) {
+            droppedWithin.add(pathOf(at, storedName));
+          }
+        }
+        break;
+      case ARRAY:
+      case MULTISET:
+        droppedAll(was.getElementType(), pathOf(at, Constraints.ELEMENTS));
+        break;
+      case MAP:
+        droppedAll(was.getKeyType(), pathOf(at, Constraints.KEYS));
+        droppedAll(was.getValueType(), pathOf(at, Constraints.VALUES));
+        break;
+      default:
+        break;
+    }
+  }
+
+  // The attributes within one a type given anew brings to a ROW it had, which it adds: no
+  // alias nor pinned name of a name they were never stored under.
+  private void broughtBy(Schema before, Schema after, List<String> at) {
+    if (!enter(before)) {
+      return;
+    }
+    try {
+      broughtByIn(resolvedNow(before), resolvedNow(after), at);
+    } finally {
+      left(before);
+    }
+  }
+
+  private void broughtByIn(Schema was, Schema now, List<String> at) {
+    if (was.getType() != now.getType()) {
+      return;
+    }
+    switch (now.getType()) {
+      case STRUCT:
+        for (Field f : now.getFields()) {
+          List<String> path = pathOf(at, f.getName());
+          Field had = was.getField(f.getName());
+          if (had == null) {
+            addedWithin.add(path);
+            addedAs.put(path, f.getName());
+          } else {
+            broughtBy(had.getSchema(), f.getSchema(), path);
+          }
+        }
+        break;
+      case ARRAY:
+      case MULTISET:
+        broughtBy(was.getElementType(), now.getElementType(), pathOf(at, Constraints.ELEMENTS));
+        break;
+      case MAP:
+        broughtBy(was.getKeyType(), now.getKeyType(), pathOf(at, Constraints.KEYS));
+        broughtBy(was.getValueType(), now.getValueType(), pathOf(at, Constraints.VALUES));
+        break;
+      default:
+        break;
+    }
+  }
+
+  // The attributes within one a type given anew leaves out, which it drops: their names are
+  // not given again in the statement.
+  private void droppedBy(Schema before, Schema after, List<String> at) {
+    if (!enter(before)) {
+      return;
+    }
+    try {
+      droppedByIn(resolvedNow(before), resolvedNow(after), at);
+    } finally {
+      left(before);
+    }
+  }
+
+  private void droppedByIn(Schema was, Schema now, List<String> at) {
+    if (was.getType() != now.getType()) {
+      // A type of another kind has none of them.
+      droppedAll(was, at);
+      return;
+    }
+    switch (was.getType()) {
+      case STRUCT:
+        for (Field f : was.getFields()) {
+          List<String> path = pathOf(at, f.getName());
+          Field kept = now.getField(f.getName());
+          if (kept == null) {
+            droppedWithin.add(path);
+            String storedName = previousWithin.get(path);
+            if (storedName != null) {
+              droppedWithin.add(pathOf(at, storedName));
+            }
+          } else {
+            droppedBy(f.getSchema(), kept.getSchema(), path);
+          }
+        }
+        break;
+      case UNION:
+        // A branch is a member as a field is: not given back in the statement.
+        for (UnionBranch b : was.getBranches()) {
+          UnionBranch kept = branch(now, b.getName());
+          if (kept == null) {
+            droppedWithin.add(pathOf(at, b.getName()));
+          } else {
+            droppedBy(b.getSchema(), kept.getSchema(), pathOf(at, b.getName()));
+          }
+        }
+        break;
+      case ARRAY:
+      case MULTISET:
+        droppedBy(was.getElementType(), now.getElementType(), pathOf(at, Constraints.ELEMENTS));
+        break;
+      case MAP:
+        droppedBy(was.getKeyType(), now.getKeyType(), pathOf(at, Constraints.KEYS));
+        droppedBy(was.getValueType(), now.getValueType(), pathOf(at, Constraints.VALUES));
+        break;
+      default:
+        break;
+    }
+  }
+
+  private static boolean startsWith(List<String> path, List<String> start) {
+    return path.size() >= start.size() && path.subList(0, start.size()).equals(start);
+  }
+
+  private static List<String> under(List<String> start, List<String> path, int from) {
+    List<String> out = new ArrayList<>(start);
+    out.addAll(path.subList(from, path.size()));
+    return out;
+  }
+
+  private static List<String> pathOf(List<String> at, String name) {
+    List<String> path = new ArrayList<>(at);
+    path.add(name);
+    return path;
+  }
+
+  private int placeWithin(List<Field> others, AlterAction.Position position, String path) {
+    if (position.after() == null) {
+      return 0;
+    }
+    int i = find(others, position.after());
+    if (i < 0) {
+      throw new TypeRefusedException("Type " + subject + " has no attribute "
+          + Formats.joined(path, position.after()));
+    }
+    return i + 1;
+  }
+
+  // An attribute within another that the statement dropped is not in a type the statement
+  // then gives that one: read as one change, it would be the attribute it was. Below what
+  // changed kind every name is new, and is given.
+  private void refuseDroppedWithin(String name, Schema type) {
+    for (List<String> path : droppedWithin) {
+      if (path.get(0).equals(name) && isAt(type, path, 1)
+          && !kindChanged(path, p -> typeAt(type, p, 1, this::namedNow))) {
+        throw droppedRefused(path, typeAt(type, parentOf(path), 1, this::namedNow));
+      }
+    }
+  }
+
+  // A name the statement dropped given back: an attribute's, or a union's branch's, as the
+  // version edited has it. holder: what holds it in the type given, where that has none.
+  private TypeRefusedException droppedRefused(List<String> path, Schema holder) {
+    String name = path.get(path.size() - 1);
+    Schema was = storedAt(parentOf(path));
+    Schema of = was != null ? was : holder;
+    boolean branch = of != null && of.getType() == Schema.Type.UNION;
+    return new TypeRefusedException((branch ? "Branch " + Formats.segment(name) + " of "
+        + holding(told(parentOf(path))) : "Attribute " + told(path))
+        + " is dropped by this statement, so its name cannot be given to another "
+        + (branch ? "branch" : "attribute") + " in it; use two statements");
+  }
+
+  private static List<String> parentOf(List<String> path) {
+    return path.subList(0, path.size() - 1);
+  }
+
+  // Whether anything holding a dropped name, from the column down, is of another kind than the
+  // version edited has there, as a kind change makes it: the names below are new, not the
+  // stored ones given back. now: the type given at a path.
+  private boolean kindChanged(List<String> gone, Function<List<String>, Schema> now) {
+    List<String> parent = parentOf(gone);
+    for (int k = 1; k <= parent.size(); k++) {
+      Schema stored = storedAt(parent.subList(0, k));
+      Schema given = now.apply(parent.subList(0, k));
+      // A holder the statement made has no stored kind to change from.
+      if (given == null || stored != null && kindOf(stored) != kindOf(given)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // A type's kind; one another type declares, and none of the statement's could be read, holds
+  // attributes, as a ROW.
+  private static Schema.Type kindOf(Schema type) {
+    return type.getType() == Schema.Type.NAMED_TYPE_REF ? Schema.Type.STRUCT : type.getType();
+  }
+
+  // A name the statement dropped from the ROW at a path, given back to it: refused where the
+  // ROW, and all that holds it, is of the kind the version edited has.
+  private boolean givenBack(List<String> path) {
+    if (!droppedWithin.contains(path)) {
+      return false;
+    }
+    Schema column = struct().getField(path.get(0)).getSchema();
+    return !kindChanged(path, p -> typeAt(column, p, 1, this::namedNow));
+  }
+
+  // The type at a path as the version edited has it, by the names it is stored under; null
+  // where it has none.
+  private Schema storedAt(List<String> path) {
+    if (added.contains(path.get(0))) {
+      return null;
+    }
+    Schema storedTarget = targetOf(original);
+    Field column = storedTarget.getType() == Schema.Type.STRUCT
+        ? storedTarget.getField(previousName(path.get(0))) : null;
+    if (column == null) {
+      return null;
+    }
+    List<String> stored = new ArrayList<>(List.of(column.getName()));
+    for (int k = 2; k <= path.size(); k++) {
+      if (madeWithin(path.subList(0, k))) {
+        return null;
+      }
+      stored.add(previousWithin.getOrDefault(path.subList(0, k), path.get(k - 1)));
+    }
+    return typeAt(withoutInternalParams(column.getSchema()), stored, 1, this::namedStored);
+  }
+
+  private boolean isAt(Schema given, List<String> path, int k) {
+    if (k == path.size()) {
+      return true;
+    }
+    Schema type = resolvedNow(given);
+    switch (type.getType()) {
+      case STRUCT: {
+        Field f = type.getField(path.get(k));
+        return f != null && isAt(f.getSchema(), path, k + 1);
+      }
+      case UNION: {
+        UnionBranch b = branch(type, path.get(k));
+        return b != null && isAt(b.getSchema(), path, k + 1);
+      }
+      // A path ends in a member of a ROW, never in a collection's part.
+      case ARRAY:
+      case MULTISET:
+        return k < path.size() - 1 && Constraints.ELEMENTS.equals(path.get(k))
+            && isAt(type.getElementType(), path, k + 1);
+      case MAP:
+        return k < path.size() - 1
+            && (Constraints.KEYS.equals(path.get(k)) || Constraints.VALUES.equals(path.get(k)))
+            && isAt(Constraints.KEYS.equals(path.get(k)) ? type.getKeyType()
+              : type.getValueType(), path, k + 1);
+      default:
+        return false;
+    }
+  }
+
+
   // The most recent version, soft-deleted or not.
   private SchemaMetadata mostRecent(int version) {
     SchemaMetadata md = lookup.version(subject, version);
@@ -1630,7 +3070,9 @@ public final class TypeAlter {
     ColumnIds.Version next = ids.next();
     Map<List<Integer>, ColumnIds.Move> uses = new HashMap<>();
     Map<List<Integer>, List<Integer>> continued = ColumnIds.continued(ids,
-        name -> added.contains(name) ? null : previousName(name), uses);
+        name -> added.contains(name) ? null : previousName(name),
+        path -> madeWithin(path) ? null
+            : previousWithin.getOrDefault(path, path.get(path.size() - 1)), uses);
     Map<Integer, ProvenanceReport.Member> before = ids.base().byId();
     String at = " of version " + base.getVersion() + " of type " + subject;
     Set<List<Integer>> kept = new HashSet<>();
@@ -1661,15 +3103,19 @@ public final class TypeAlter {
       }
       String name = next.name(m.getPath());
       String why = pairs != null ? "would read another attribute's values, those of "
-          + ids.base().name(pairs.getPath()) + at
-          : "would not read its own values, those of " + ids.base().name(own.getPath()) + at;
+          + ids.base().told(pairs.getPath()) + at
+          : "would not read its own values, those of " + ids.base().told(own.getPath()) + at;
       String other = previousName(name);
+      if (pairs != null && m.getPath().size() > 1) {
+        swapBackRefused(next.at(m.getPath()), ids.base().at(pairs.getPath()), why);
+      }
       if (pairs != null && m.getPath().size() == 1 && !other.equals(name)
           && ids.base().name(pairs.getPath()).equals(name)
           && previousName(other).equals(name)) {
         // Aliases carried from an earlier swap of the two read a swap back as no rename.
         String temp = name + "_tmp";
-        for (int n = 2; find(struct().getFields(), temp) >= 0 || dropped.contains(temp); n++) {
+        for (int n = 2; find(struct().getFields(), temp) >= 0 || dropped.contains(temp)
+            || hasName(targetOf(original), temp); n++) {
           temp = name + "_tmp" + n;
         }
         String one = Formats.segment(name);
@@ -1681,8 +3127,60 @@ public final class TypeAlter {
             + one + " TO " + third + ", then RENAME ATTRIBUTE " + two + " TO " + one
             + ", then RENAME ATTRIBUTE " + third + " TO " + two);
       }
-      throw new TypeRefusedException("Attribute " + name + " " + why);
+      throw new TypeRefusedException("Attribute " + next.told(m.getPath()) + " " + why);
     }
+  }
+
+  /**
+   * A swap back within another refused, as one of the type's own attributes is: the aliases of
+   * the two swap their names already, so the statement that swaps them back reads each as the
+   * other; three statements do it. Nothing where the refusal is no such swap.
+   */
+  private void swapBackRefused(List<String> path, List<String> pairs, String why) {
+    String name = path.get(path.size() - 1);
+    if (addedWithin.contains(path) || !pairs.get(pairs.size() - 1).equals(name)) {
+      return;
+    }
+    String other = previousWithin.getOrDefault(path, name);
+    List<String> parent = path.subList(0, path.size() - 1);
+    List<String> otherPath = pathOf(parent, other);
+    if (other.equals(name) || !name.equals(previousWithin.get(otherPath))) {
+      return;
+    }
+    // Told only where its statements run: the ROW holding them is where it was stored.
+    if (added.contains(parent.get(0)) || !previousName(parent.get(0)).equals(parent.get(0))) {
+      return;
+    }
+    for (int k = 2; k <= parent.size(); k++) {
+      if (previousWithin.containsKey(parent.subList(0, k)) || madeWithin(parent.subList(0, k))) {
+        return;
+      }
+    }
+    Schema target = target();
+    Field column = target.getType() == Schema.Type.STRUCT ? target.getField(path.get(0)) : null;
+    Schema row = column == null ? null : typeAt(column.getSchema(), parent, 1);
+    Schema storedTarget = targetOf(original);
+    Field storedColumn = storedTarget.getType() == Schema.Type.STRUCT
+        ? storedTarget.getField(path.get(0)) : null;
+    Schema storedRow = storedColumn == null ? null : typeAt(storedColumn.getSchema(), parent, 1);
+    String temp = name + "_tmp";
+    for (int n = 2; hasName(row, temp) || hasName(storedRow, temp)
+        || droppedWithin.contains(pathOf(parent, temp)); n++) {
+      temp = name + "_tmp" + n;
+    }
+    String one = told(path);
+    String two = told(otherPath);
+    throw new TypeRefusedException("Attribute " + one + " " + why + ": the aliases of attribute "
+        + one + " and attribute " + two + " already swap their names, so they cannot be swapped "
+        + "back in one "
+        + "statement; swap them in three: RENAME ATTRIBUTE " + one + " TO "
+        + Formats.segment(temp) + ", then RENAME ATTRIBUTE " + two + " TO "
+        + Formats.member(name) + ", then RENAME ATTRIBUTE " + told(pathOf(parent, temp))
+        + " TO " + Formats.member(other));
+  }
+
+  private static boolean hasName(Schema row, String name) {
+    return row != null && row.getType() == Schema.Type.STRUCT && row.getField(name) != null;
   }
 
   /**
@@ -2777,12 +4275,12 @@ public final class TypeAlter {
   }
 
   // A position that would put a union before an attribute that is not one cannot be kept.
-  private void refuseUnionBeforePlain(List<Field> fields, String name,
+  private void refuseUnionBeforePlain(List<Field> fields, String told,
       AlterAction.Position position) {
     if (format != SchemaType.PROTOBUF || plainThenUnions(fields).equals(fields)) {
       return;
     }
-    throw new TypeRefusedException("Attribute " + Formats.segment(name) + " cannot be placed "
+    throw new TypeRefusedException("Attribute " + told + " cannot be placed "
         + (position.after() == null ? "first" : "after " + Formats.segment(position.after()))
         + " in PROTOBUF "
         + "type " + subject + ": a Protobuf message declares its unions after its other "
@@ -2848,13 +4346,47 @@ public final class TypeAlter {
         || action instanceof AlterAction.AddAttributeCheck;
   }
 
+  // A type whose ROWs a drop left empty, until the statement fills them, each hold an attribute
+  // of no name of its own, so that it can be written: none names an Avro type.
+  private static Schema withPlaceholders(Schema type) {
+    final Schema made;
+    switch (type.getType()) {
+      case STRUCT: {
+        List<Field> fields = new ArrayList<>();
+        for (Field f : type.getFields()) {
+          fields.add(copy(f, f.getName(), withPlaceholders(f.getSchema()), f.getParams()));
+        }
+        if (fields.isEmpty()) {
+          fields.add(new Field("placeholder", Schema.create(Schema.Type.INT), 0));
+        }
+        made = Schema.createStruct(fields);
+        break;
+      }
+      case ARRAY:
+        made = Schema.createArray(withPlaceholders(type.getElementType()));
+        break;
+      case MULTISET:
+        made = Schema.createMultiset(withPlaceholders(type.getElementType()));
+        break;
+      case MAP:
+        made = Schema.createMap(withPlaceholders(type.getKeyType()),
+            withPlaceholders(type.getValueType()));
+        break;
+      default:
+        return type;
+    }
+    return copyMetadata(type, made).setParams(type.getParams());
+  }
+
   // The type as it stands with no CHECK on its struct or attributes: one may only hold of the
   // attributes the statement leaves, and no name depends on it.
   private LogicalType withoutChecks() {
     Schema struct = struct();
     List<Field> fields = new ArrayList<>();
     for (Field f : struct.getFields()) {
-      fields.add(Constraints.withRules(f, List.of()));
+      Field written = emptied.isEmpty() ? f
+          : copy(f, f.getName(), withPlaceholders(f.getSchema()), f.getParams());
+      fields.add(Constraints.withRules(written, List.of()));
     }
     Schema bare = copyMetadata(struct, Schema.createStruct(fields))
         .setParams(struct.getParams()).setRules(List.of());
@@ -3314,6 +4846,11 @@ public final class TypeAlter {
       this(current, all, List.of());
     }
 
+    // For a member the version edited has not: no number of any version is its own.
+    static Messages none() {
+      return new Messages(null, List.of(), List.of());
+    }
+
     Messages field(String name) {
       return field(current == null ? null : current.find(name), name);
     }
@@ -3393,7 +4930,7 @@ public final class TypeAlter {
     if (Objects.equals(was, now)) {
       return;
     }
-    throw new TypeRefusedException("Attribute " + path + " cannot be given "
+    throw new TypeRefusedException("Attribute " + holder(path) + " cannot be given "
         + (now == null ? "a type of its own" : "the type " + now
           + (was == null ? ", which another type declares" : ""))
         + ": it is of " + (was == null ? "a type of its own"
@@ -3432,19 +4969,42 @@ public final class TypeAlter {
     switch (type.getType()) {
       case STRUCT: {
         Counter inner = at.counter();
+        // A number the statement gave a member the version edited has not stays its own.
+        for (Field f : type.getFields()) {
+          if (f.getParams().containsKey(MADE_BEFORE)) {
+            inner.reserve(numberIn(f.getParams()));
+          }
+          if (f.getSchema().getType() == Schema.Type.UNION) {
+            f.getSchema().getBranches().stream()
+                .filter(b -> b.getParams().containsKey(MADE_BEFORE))
+                .forEach(b -> inner.reserve(numberIn(b.getParams())));
+            Object storedAs = f.getParams().get(STORED_NAME);
+            Field had = f.getParams().containsKey(MADE_BEFORE)
+                || f.getParams().containsKey(MADE_NOW) || old == null
+                || old.getType() != Schema.Type.STRUCT ? null
+                : old.getField(storedAs != null ? (String) storedAs : f.getName());
+            reserveKept(inner, f.getSchema(), had == null ? null : had.getSchema());
+          }
+        }
         List<Field> fields = new ArrayList<>();
         for (Field f : type.getFields()) {
-          Field was = old != null && old.getType() == Schema.Type.STRUCT
-              ? old.getField(f.getName()) : null;
+          // A field the statement renamed is the one stored under the name it had.
+          Map<String, Object> params = new LinkedHashMap<>(f.getParams());
+          Object renamedFrom = params.remove(STORED_NAME);
+          boolean before = params.remove(MADE_BEFORE) != null;
+          boolean made = before | params.remove(MADE_NOW) != null;
+          String stored = renamedFrom != null ? (String) renamedFrom : f.getName();
+          Field was = made || old == null || old.getType() != Schema.Type.STRUCT ? null
+              : old.getField(stored);
           Schema wasType = was != null ? was.getSchema() : null;
           String member = Formats.joined(path, f.getName());
           // A union attribute is a oneof of this row; others are messages of their own.
           Schema s = f.getSchema().getType() == Schema.Type.UNION
               ? renumbered(f.getSchema(), wasType, at, inner, member)
-              : renumbered(f.getSchema(), wasType, at.field(f.getName()), null, member);
-          Map<String, Object> params = new LinkedHashMap<>(f.getParams());
-          if (s.getType() != Schema.Type.UNION) {
-            int n = at.number(f.getName());
+              : renumbered(f.getSchema(), wasType, made ? Messages.none() : at.field(stored),
+                null, member);
+          if (s.getType() != Schema.Type.UNION && !(before && numberIn(params) > 0)) {
+            int n = made ? 0 : at.number(stored);
             refuseOtherNumber("Attribute " + member, params, n);
             params.put(Schema.PROTOBUF_FIELD_NUMBER,
                 String.valueOf(n > 0 ? n : inner.take()));
@@ -3456,23 +5016,32 @@ public final class TypeAlter {
       }
       case UNION: {
         Counter counter = next != null ? next : at.counter();
+        if (next == null) {
+          type.getBranches().stream().filter(b -> b.getParams().containsKey(MADE_BEFORE))
+              .forEach(b -> counter.reserve(numberIn(b.getParams())));
+          reserveKept(counter, type, old);
+        }
         List<UnionBranch> branches = new ArrayList<>();
         for (UnionBranch b : type.getBranches()) {
+          Map<String, Object> params = new LinkedHashMap<>(b.getParams());
+          boolean before = params.remove(MADE_BEFORE) != null;
+          boolean made = before | params.remove(MADE_NOW) != null;
           // A branch's member may be named <oneof>_<branch>, so it is found by the
           // number its namesake had, or else by its namesake's native name: the reader
           // records numbers only where they are not sequential.
-          UnionBranch was = old != null && old.getType() == Schema.Type.UNION
-              ? branch(old, b.getName()) : null;
+          UnionBranch was = made || old == null || old.getType() != Schema.Type.UNION ? null
+              : branch(old, b.getName());
           int n = was == null ? 0 : numberIn(was.getParams()) > 0
               ? numberIn(was.getParams()) : at.number(memberName(was));
-          Map<String, Object> params = new LinkedHashMap<>(b.getParams());
-          refuseOtherNumber("Branch " + b.getName()
-              + (path != null ? " of attribute " + path : ""), params, n);
-          params.put(Schema.PROTOBUF_FIELD_NUMBER,
-              String.valueOf(n > 0 ? n : counter.take()));
+          if (!(before && numberIn(params) > 0)) {
+            refuseOtherNumber("Branch " + b.getName()
+                + (path != null ? " of " + holding(path) : ""), params, n);
+            params.put(Schema.PROTOBUF_FIELD_NUMBER,
+                String.valueOf(n > 0 ? n : counter.take()));
+          }
           branches.add(new UnionBranch(b.getName(),
               renumbered(b.getSchema(), was != null ? was.getSchema() : null,
-                at.field(n), null, Formats.joined(path, b.getName())),
+                made ? Messages.none() : at.field(n), null, Formats.joined(path, b.getName())),
               b.getDoc(), params));
         }
         result = Schema.createUnion(branches);
@@ -3481,14 +5050,15 @@ public final class TypeAlter {
       case ARRAY:
         result = Schema.createArray(renumbered(type.getElementType(),
             old != null && old.getType() == Schema.Type.ARRAY ? old.getElementType() : null,
-            at, null, path));
+            at, null, partOf(path, AlterAction.ELEMENT)));
         break;
       case MULTISET: {
         // Entries of the element, as the key, and its count.
         boolean wasMultiset = old != null && old.getType() == Schema.Type.MULTISET;
         result = Schema.createMultiset(renumbered(type.getElementType(),
             wasMultiset ? old.getElementType() : null,
-            entryPart(at, type.getElementType(), "key"), null, path));
+            entryPart(at, type.getElementType(), "key"), null,
+            partOf(path, AlterAction.ELEMENT)));
         if (wasMultiset) {
           Message now = entryOf(result);
           refuseMovedEntryField("multiset's count", last(at.current()), last(now));
@@ -3503,13 +5073,22 @@ public final class TypeAlter {
         // A key and a value that are unions are oneofs of the one entry message, numbered
         // by one counter.
         Counter entry = at.counter();
+        // A number the statement gave a member of either the version edited has not stays its own.
+        for (Schema part : List.of(type.getKeyType(), type.getValueType())) {
+          if (isUnion(part)) {
+            part.getBranches().stream().filter(b -> b.getParams().containsKey(MADE_BEFORE))
+                .forEach(b -> entry.reserve(numberIn(b.getParams())));
+          }
+        }
+        reserveKept(entry, type.getKeyType(), wasMap ? old.getKeyType() : null);
+        reserveKept(entry, type.getValueType(), wasMap ? old.getValueType() : null);
         result = Schema.createMap(
             renumbered(type.getKeyType(), wasMap ? old.getKeyType() : null,
               entryPart(at, type.getKeyType(), "key"),
-              isUnion(type.getKeyType()) ? entry : null, path),
+              isUnion(type.getKeyType()) ? entry : null, partOf(path, AlterAction.KEY)),
             renumbered(type.getValueType(), wasMap ? old.getValueType() : null,
               entryPart(at, type.getValueType(), VALUE),
-              isUnion(type.getValueType()) ? entry : null, path));
+              isUnion(type.getValueType()) ? entry : null, partOf(path, AlterAction.VALUE)));
         if (wasMap) {
           Message now = entryOf(result);
           if (!isUnion(old.getKeyType()) && !isUnion(type.getKeyType())) {
@@ -3671,8 +5250,16 @@ public final class TypeAlter {
     switch (type.getType()) {
       case STRUCT: {
         List<Field> fields = new ArrayList<>();
-        for (Field f : type.getFields()) {
-          Field was = old.getField(f.getName());
+        for (Field field : type.getFields()) {
+          // A field renamed is the one of the name it had.
+          Object from = field.getParams().get(RENAMED_FROM);
+          Field f = field;
+          if (from != null) {
+            Map<String, Object> params = new LinkedHashMap<>(field.getParams());
+            params.remove(RENAMED_FROM);
+            f = copy(field, field.getName(), field.getSchema(), params);
+          }
+          Field was = old.getField(from != null ? (String) from : f.getName());
           if (was != null) {
             String member = Formats.joined(path, f.getName());
             fields.add(defaulted(f, was,
@@ -3796,16 +5383,58 @@ public final class TypeAlter {
   // A new union's members are numbered as the type's new fields are: a number said for
   // one is refused, not left out. One said for the union itself is refused with every
   // attribute's, at any depth.
-  private static void refuseUnionNumbers(Field field) {
+  private static void refuseUnionNumbers(Field field, String path) {
     if (field.getSchema().getType() != Schema.Type.UNION) {
       return;
     }
     for (UnionBranch b : field.getSchema().getBranches()) {
       if (b.getParams().containsKey(Schema.PROTOBUF_FIELD_NUMBER)) {
-        throw new TypeRefusedException("Branch " + b.getName() + " of attribute "
-            + Formats.segment(field.getName())
+        throw new TypeRefusedException("Branch " + b.getName() + " of attribute " + path
             + " cannot be given a Protobuf field number: the members of "
             + "a new UNION are numbered as the type's new fields are; give it none");
+      }
+    }
+  }
+
+  // The attribute a path names, or that holds the collection part it ends in: a part is the
+  // word unquoted, a member so named is quoted.
+  private static String holder(String path) {
+    String at = path;
+    while (at.endsWith("." + AlterAction.ELEMENT) || at.endsWith("." + AlterAction.KEY)
+        || at.endsWith("." + AlterAction.VALUE)) {
+      at = at.substring(0, at.lastIndexOf('.'));
+    }
+    return at;
+  }
+
+  // What a path names, as a member's holder: an attribute, or the elements, keys or values of
+  // a collection the path ends in, "the elements of attribute lu".
+  private static String holding(String path) {
+    for (String[] part : new String[][] {{AlterAction.ELEMENT, "elements"},
+        {AlterAction.KEY, "keys"}, {AlterAction.VALUE, "values"}}) {
+      if (path.endsWith("." + part[0])) {
+        return "the " + part[1] + " of " + holding(path.substring(0, path.lastIndexOf('.')));
+      }
+    }
+    return "attribute " + path;
+  }
+
+  // A collection's part as a path names it, below the attribute of a path; null for none.
+  private static String partOf(String path, String part) {
+    return path == null ? null : path + "." + part;
+  }
+
+  // The numbers a union's branches keep from the type it is numbered as, which may be one this
+  // statement gave: no new member takes them.
+  private static void reserveKept(Counter counter, Schema union, Schema old) {
+    if (old == null || !isUnion(union) || !isUnion(old)) {
+      return;
+    }
+    for (UnionBranch b : union.getBranches()) {
+      UnionBranch was = b.getParams().containsKey(MADE_BEFORE)
+          || b.getParams().containsKey(MADE_NOW) ? null : branch(old, b.getName());
+      if (was != null) {
+        counter.reserve(numberIn(was.getParams()));
       }
     }
   }
@@ -3839,8 +5468,18 @@ public final class TypeAlter {
       this.taken = taken;
     }
 
+    // A number a member keeps, which no new one takes.
+    void reserve(int number) {
+      if (number > 0) {
+        taken.add(number);
+      }
+    }
+
     int take() {
       int number = unreserved(next);
+      while (!below && taken.contains(number)) {
+        number = unreserved(number + 1);
+      }
       if (below || number > MAX_NUMBER) {
         number = below ? number : 1;
         below = true;
@@ -3868,14 +5507,136 @@ public final class TypeAlter {
   private void refuseNativeParams(Map<String, String> with, Map<String, Object> params,
       String kind, String name) {
     for (Map.Entry<String, String> e : with.entrySet()) {
+      refuseInternal(e.getKey());
       Object was = params.get(e.getKey());
       if (Schema.isFormatNativeParam(e.getKey())
-          && (was == null || !was.toString().equals(e.getValue()))) {
+          && (was == null || !sameValue(e.getKey(), was.toString(), e.getValue()))) {
         throw new TypeRefusedException("Property " + e.getKey() + " of " + kind + " " + name
             + " cannot be set: it is how the " + format + " format reads the " + kind
             + "'s existing data");
       }
     }
+  }
+
+  // Whether a property says what it has: an Avro alias list the same names in any order.
+  private static boolean sameValue(String key, String was, String now) {
+    return key.equals(Schema.AVRO_ALIASES)
+        ? new HashSet<>(Arrays.asList(was.split(","))).equals(
+          new HashSet<>(Arrays.asList(now.split(","))))
+        : was.equals(now);
+  }
+
+  // A property of the package's own, marking what a statement does while it is made, by its
+  // first character: no statement says one, nor is one read from a stored version.
+  private static boolean isInternal(String key) {
+    return key.startsWith("\u0001");
+  }
+
+  private static void refuseInternal(String key) {
+    if (isInternal(key)) {
+      throw new TypeRefusedException("Property " + key.replace("\u0001", "\\u0001")
+          + " cannot be set: it is no format's, and kept for the statement's own use");
+    }
+  }
+
+  /**
+   * Refuses a type a statement says that has a property of this package's own at any depth (a
+   * key starting with U+0001, which marks what a statement does while it is made), or an Avro
+   * alias that is empty or holds a space. Clients that parse a type text themselves, as for a
+   * topic's columns, call it before registering the type.
+   */
+  public static void refuseInternalParams(Schema type) {
+    refuseInternalParams(type, null);
+  }
+
+  // path: the attribute the type is of, by its path; null for the type's own.
+  private static void refuseInternalParams(Schema type, String path) {
+    type.getParams().keySet().forEach(TypeAlter::refuseInternal);
+    switch (type.getType()) {
+      case STRUCT:
+        for (Field f : type.getFields()) {
+          refuseInternalParams(f, Formats.joined(path, f.getName()));
+        }
+        break;
+      case UNION:
+        for (UnionBranch b : type.getBranches()) {
+          b.getParams().keySet().forEach(TypeAlter::refuseInternal);
+          refuseInternalParams(b.getSchema(), Formats.joined(path, b.getName()));
+        }
+        break;
+      case ARRAY:
+      case MULTISET:
+        refuseInternalParams(type.getElementType(), partOf(path, AlterAction.ELEMENT));
+        break;
+      case MAP:
+        refuseInternalParams(type.getKeyType(), partOf(path, AlterAction.KEY));
+        refuseInternalParams(type.getValueType(), partOf(path, AlterAction.VALUE));
+        break;
+      default:
+        break;
+    }
+  }
+
+  // An attribute a statement says, by its path, and its type.
+  private static void refuseInternalParams(Field f, String path) {
+    f.getParams().keySet().forEach(TypeAlter::refuseInternal);
+    Object aliases = f.getParams().get(Schema.AVRO_ALIASES);
+    if (aliases != null && Arrays.stream(aliases.toString().split(",", -1))
+        .anyMatch(a -> a.isEmpty() || a.chars().anyMatch(Character::isWhitespace))) {
+      throw new TypeRefusedException("Property " + Schema.AVRO_ALIASES + " of attribute "
+          + path + " cannot be '" + aliases + "': its aliases are names, separated by commas "
+          + "with no space");
+    }
+    refuseInternalParams(f.getSchema(), path);
+  }
+
+  // A type read from a stored version without any property of the package's own on its
+  // attributes and members, where one would be read.
+  private static Schema withoutInternalParams(Schema type) {
+    final Schema made;
+    switch (type.getType()) {
+      case STRUCT: {
+        List<Field> fields = new ArrayList<>();
+        for (Field f : type.getFields()) {
+          fields.add(copy(f, f.getName(), withoutInternalParams(f.getSchema()),
+              withoutInternal(f.getParams())));
+        }
+        made = Schema.createStruct(fields);
+        break;
+      }
+      case UNION: {
+        List<UnionBranch> branches = new ArrayList<>();
+        for (UnionBranch b : type.getBranches()) {
+          branches.add(new UnionBranch(b.getName(), withoutInternalParams(b.getSchema()),
+              b.getDoc(), withoutInternal(b.getParams())));
+        }
+        made = Schema.createUnion(branches);
+        break;
+      }
+      case ARRAY:
+        made = Schema.createArray(withoutInternalParams(type.getElementType()));
+        break;
+      case MULTISET:
+        made = Schema.createMultiset(withoutInternalParams(type.getElementType()));
+        break;
+      case MAP:
+        made = Schema.createMap(withoutInternalParams(type.getKeyType()),
+            withoutInternalParams(type.getValueType()));
+        break;
+      default:
+        return type;
+    }
+    // Read only on attributes and members, where it is stripped; the type itself as it was.
+    return made.equals(type) ? type : copyMetadata(type, made).setParams(type.getParams());
+  }
+
+  private static Map<String, Object> withoutInternal(Map<String, Object> params) {
+    if (params.keySet().stream().noneMatch(TypeAlter::isInternal)) {
+      return params;
+    }
+    Map<String, Object> kept = new LinkedHashMap<>(params);
+    kept.keySet().removeIf(TypeAlter::isInternal);
+    return kept;
   }
 
   // The index an attribute takes among the others at a position.
@@ -3945,7 +5706,8 @@ public final class TypeAlter {
   // A replacing type keeps, at every level below it, the native names pinned on the members it
   // keeps, one of the name and the kind it was, whatever name the replacement pins on it: the
   // type is the one it was, which another name would not be.
-  private Schema withNestedNames(Schema type, Schema old) {
+  // path: the attribute the type is of, by its path.
+  private Schema withNestedNames(Schema type, Schema old, String path) {
     if (old == null || type.getType() != old.getType()) {
       return type;
     }
@@ -3955,9 +5717,26 @@ public final class TypeAlter {
         List<Field> fields = new ArrayList<>();
         for (Field f : type.getFields()) {
           Field was = old.getField(f.getName());
-          fields.add(was == null || !keepsNames(was.getSchema(), f.getSchema()) ? f
-              : copy(f, f.getName(), withNestedNames(f.getSchema(), was.getSchema()),
-                  withTypeNames(f.getParams(), was.getParams())));
+          String at = Formats.joined(path, f.getName());
+          final Field kept = was == null || !keepsNames(was.getSchema(), f.getSchema()) ? f
+              : copy(f, f.getName(), withNestedNames(f.getSchema(), was.getSchema(), at),
+                  withTypeNames(f.getParams(), was.getParams()));
+          // Its aliases are how Avro reads its data, which another list would not: as a
+          // property of an attribute of the type's own, they are not changed, only said again.
+          // Its own name among them goes once the statement is made.
+          Set<String> had = new HashSet<>(was == null ? List.of() : was.getAliases());
+          had.remove(f.getName());
+          Set<String> given = new HashSet<>(f.getAliases());
+          given.remove(f.getName());
+          if (format == SchemaType.AVRO && was != null && !given.isEmpty() && !given.equals(had)) {
+            throw new TypeRefusedException("Property " + Schema.AVRO_ALIASES + " of attribute "
+                + at + " cannot be set: it is how the AVRO format reads the attribute's "
+                + "existing data");
+          }
+          // So it keeps them as it had them, said again or not.
+          fields.add(was == null || was.getAliases().isEmpty() ? kept
+              : copy(kept, kept.getName(), kept.getSchema(),
+                  withAliasesOf(kept.getParams(), was.getParams())));
         }
         result = Schema.createStruct(fields);
         break;
@@ -3970,7 +5749,8 @@ public final class TypeAlter {
           branches.add(was == null ? b : !keepsNames(was.getSchema(), b.getSchema(), true)
               ? new UnionBranch(b.getName(), b.getSchema(), b.getDoc(),
                   withFieldName(b.getParams(), was.getParams()))
-              : new UnionBranch(b.getName(), withNestedNames(b.getSchema(), was.getSchema()),
+              : new UnionBranch(b.getName(), withNestedNames(b.getSchema(), was.getSchema(),
+                  Formats.joined(path, b.getName())),
                   b.getDoc(), withTypeNames(b.getParams(), was.getParams())));
         }
         result = Schema.createUnion(branches);
@@ -3978,20 +5758,31 @@ public final class TypeAlter {
       }
       case ARRAY:
         result = Schema.createArray(
-            withNestedNames(type.getElementType(), old.getElementType()));
+            withNestedNames(type.getElementType(), old.getElementType(),
+              partOf(path, AlterAction.ELEMENT)));
         break;
       case MULTISET:
         result = Schema.createMultiset(
-            withNestedNames(type.getElementType(), old.getElementType()));
+            withNestedNames(type.getElementType(), old.getElementType(),
+              partOf(path, AlterAction.ELEMENT)));
         break;
       case MAP:
-        result = Schema.createMap(withNestedNames(type.getKeyType(), old.getKeyType()),
-            withNestedNames(type.getValueType(), old.getValueType()));
+        result = Schema.createMap(
+            withNestedNames(type.getKeyType(), old.getKeyType(), partOf(path, AlterAction.KEY)),
+            withNestedNames(type.getValueType(), old.getValueType(),
+              partOf(path, AlterAction.VALUE)));
         break;
       default:
         return type;
     }
     return copyMetadata(type, result).setParams(type.getParams());
+  }
+
+  private static Map<String, Object> withAliasesOf(Map<String, Object> params,
+      Map<String, Object> was) {
+    Map<String, Object> out = new LinkedHashMap<>(params);
+    out.put(Schema.AVRO_ALIASES, was.get(Schema.AVRO_ALIASES));
+    return out;
   }
 
   private static Map<String, Object> withFieldName(Map<String, Object> params,
