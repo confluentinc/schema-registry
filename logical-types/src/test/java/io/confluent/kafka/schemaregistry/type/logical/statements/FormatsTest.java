@@ -355,7 +355,7 @@ class FormatsTest {
     assertThatThrownBy(() -> Formats.refuseUnwritable(SchemaType.JSON,
         struct("(e STRUCT<b ARRAY<STRUCT<c UNION(p INT, q INT)>>>)")))
         .isInstanceOf(TypeRefusedException.class)
-        .hasMessageStartingWith("A UNION of attribute e.b.c in a JSON type cannot have");
+        .hasMessageStartingWith("A UNION of attribute e.b.element.c in a JSON type cannot have");
     StringBuilder many = new StringBuilder("(u UNION(");
     for (int i = 0; i < 4000; i++) {
       many.append(i > 0 ? ", " : "").append("b").append(i).append(" INT");
@@ -397,7 +397,7 @@ class FormatsTest {
     assertThatThrownBy(() -> Formats.refuseUnwritable(SchemaType.JSON,
         struct("(id INT, l ARRAY<UNION(p INT, q STRUCT<w UNION(a INT, b BIGINT)>)>)")))
         .isInstanceOf(TypeRefusedException.class)
-        .hasMessageStartingWith("A UNION of attribute l.q.w in a JSON type");
+        .hasMessageStartingWith("A UNION of attribute l.element.q.w in a JSON type");
     Formats.refuseUnwritable(SchemaType.PROTOBUF, struct("(id INT, e ENUM('A', "
         + "'B' WITH ('protobuf.enum.number' = '19000'), "
         + "'C' WITH ('protobuf.enum.number' = '19999'), "
