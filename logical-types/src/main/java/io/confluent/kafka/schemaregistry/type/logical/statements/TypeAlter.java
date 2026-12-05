@@ -460,7 +460,8 @@ public final class TypeAlter {
       dropped = dropped || f != field;
       List<String> kept = keptAliases(f, added.contains(f.getName()) ? f.getName()
           : previousName(f.getName()), names, had == null ? Set.of()
-          : new HashSet<>(had.getAliases()), Formats.segment(f.getName()));
+          : new HashSet<>(had.getAliases()), takenBeside(target.getFields(), field, this.dropped),
+          Formats.segment(f.getName()));
       if (kept.size() == f.getAliases().size()) {
         fields.add(f);
         continue;
@@ -500,8 +501,9 @@ public final class TypeAlter {
     editing = md;
     format = Formats.ofSchemaType(md.getSchemaType());
     original = lookup.logicalType(subject, md);
-    root = original.getRootSchema();
-    namedTypes.putAll(original.getNamedTypes());
+    // A param of the package's own, which a stored version may carry, is not read from it.
+    root = withoutInternalParams(original.getRootSchema());
+    original.getNamedTypes().forEach((n, s) -> namedTypes.put(n, withoutInternalParams(s)));
     externalTypes.addAll(original.getExternalTypes());
     declaredElsewhere.addAll(original.getExternalTypes());
     externalImports.putAll(original.getExternalImports());
@@ -1415,7 +1417,7 @@ public final class TypeAlter {
       replacing = f.getSchema();
       Schema type = parse(aliases -> TypeScripts.typeScript(a.type(), aliases))
           .getRootSchema();
-      refuseDroppedWithin(f.getName(), type);
+      refuseDroppedWithin(f.getName(), f.getSchema(), type);
       droppedBy(f.getSchema(), type, List.of(f.getName()));
       broughtBy(f.getSchema(), type, List.of(f.getName()));
       for (Map.Entry<List<String>, String> renamed : previousWithin.entrySet()) {
@@ -1751,7 +1753,7 @@ public final class TypeAlter {
         if (path.size() > read.size() && startsWith(path, read)) {
           throw new TypeRefusedException("Attribute " + told(told) + " is used by constraint "
               + (r.getName() != null ? r.getName() : "CHECK (" + r.getSql() + ")")
-              + ", which reads " + told(read) + " through an expression a path is not "
+              + ", which reads attribute " + told(read) + " through an expression a path is not "
               + "followed into; drop the constraint first");
         }
       }
@@ -2230,7 +2232,9 @@ public final class TypeAlter {
       // Within it, a name the statement dropped is not given again, nor one renamed said anew.
       List<String> self = pathOf(at, f.getName());
       for (List<String> gone : droppedWithin) {
-        if (gone.size() > self.size() && startsWith(gone, self) && isAt(type, gone, self.size())) {
+        // One the type before the action has already, as a kind change made it, is not given back.
+        if (gone.size() > self.size() && startsWith(gone, self) && isAt(type, gone, self.size())
+            && !isAt(f.getSchema(), gone, self.size())) {
           throw new TypeRefusedException("Attribute " + told(gone) + " is dropped by this "
               + "statement, so its name cannot be given to another attribute in it; use two "
               + "statements");
@@ -2391,8 +2395,10 @@ public final class TypeAlter {
    * it names: where the version edited has it, it is stale and goes; where the statement gives
    * it, it is refused. One that is the name it is stored under stays, as a rename writes it.
    */
+  // taken: the aliases the others beside it have, and the names the statement dropped there,
+  // which one it gives may not be either: Avro would read that attribute's data by it too.
   private static List<String> keptAliases(Field f, String storedName, Set<String> names,
-      Set<String> had, String told) {
+      Set<String> had, Set<String> taken, String told) {
     List<String> kept = new ArrayList<>();
     for (String alias : f.getAliases()) {
       if (alias.equals(f.getName()) || names.contains(alias) && !alias.equals(storedName)
@@ -2404,15 +2410,38 @@ public final class TypeAlter {
             + ": it names another attribute beside it, whose data Avro would read as this "
             + "one's; give it another alias, or none");
       }
+      if (taken.contains(alias) && !alias.equals(storedName) && !had.contains(alias)) {
+        throw new TypeRefusedException("Attribute " + told + " cannot have the alias " + alias
+            + ": another attribute beside it has that name or alias, or had it before this "
+            + "statement, and Avro would read its data as this one's; give it another alias, "
+            + "or none");
+      }
       kept.add(alias);
     }
     return kept;
+  }
+
+  // The aliases of the others beside an attribute, with the names dropped there.
+  private static Set<String> takenBeside(List<Field> fields, Field f, Set<String> dropped) {
+    Set<String> taken = new HashSet<>(dropped);
+    for (Field other : fields) {
+      if (other != f) {
+        taken.addAll(other.getAliases());
+      }
+    }
+    return taken;
   }
 
   // A ROW's attributes without an alias that is now another's name in it, as the type's own
   // lose one: it would make both attributes the one it names. Only an alias the ROW has in the
   // version edited goes, stored, null where it has not the ROW: not one the statement gives.
   private List<Field> withoutStaleAliases(List<Field> fields, List<String> at, Schema stored) {
+    Set<String> droppedHere = new HashSet<>();
+    for (List<String> gone : droppedWithin) {
+      if (gone.size() == at.size() + 1 && startsWith(gone, at)) {
+        droppedHere.add(gone.get(gone.size() - 1));
+      }
+    }
     Set<String> names = new HashSet<>();
     for (Field f : fields) {
       names.add(f.getName());
@@ -2429,7 +2458,8 @@ public final class TypeAlter {
       Field was = stored == null || addedWithin.contains(path) ? null
           : stored.getField(storedName);
       List<String> kept = keptAliases(f, storedName, names,
-          was == null ? Set.of() : new HashSet<>(was.getAliases()), told(pathOf(at, f.getName())));
+          was == null ? Set.of() : new HashSet<>(was.getAliases()),
+          takenBeside(fields, f, droppedHere), told(path));
       if (kept.size() == f.getAliases().size()) {
         out.add(f);
         continue;
@@ -2710,9 +2740,11 @@ public final class TypeAlter {
 
   // An attribute within another that the statement dropped is not in a type the statement
   // then gives that one: read as one change, it would be the attribute it was.
-  private void refuseDroppedWithin(String name, Schema type) {
+  // before: the attribute's type before the action, which may have the name already, as a kind
+  // change made it.
+  private void refuseDroppedWithin(String name, Schema before, Schema type) {
     for (List<String> path : droppedWithin) {
-      if (path.get(0).equals(name) && isAt(type, path, 1)) {
+      if (path.get(0).equals(name) && isAt(type, path, 1) && !isAt(before, path, 1)) {
         throw new TypeRefusedException("Attribute " + told(path)
             + " is dropped by this statement, so its name cannot be given to another "
             + "attribute in it; use two statements");
@@ -2863,7 +2895,8 @@ public final class TypeAlter {
           && previousName(other).equals(name)) {
         // Aliases carried from an earlier swap of the two read a swap back as no rename.
         String temp = name + "_tmp";
-        for (int n = 2; find(struct().getFields(), temp) >= 0 || dropped.contains(temp); n++) {
+        for (int n = 2; find(struct().getFields(), temp) >= 0 || dropped.contains(temp)
+            || hasName(targetOf(original), temp); n++) {
           temp = name + "_tmp" + n;
         }
         String one = Formats.segment(name);
@@ -2895,22 +2928,40 @@ public final class TypeAlter {
     if (other.equals(name) || !name.equals(previousWithin.get(otherPath))) {
       return;
     }
+    // Told only where its statements run: the ROW holding them is where it was stored.
+    if (added.contains(parent.get(0)) || !previousName(parent.get(0)).equals(parent.get(0))) {
+      return;
+    }
+    for (int k = 2; k <= parent.size(); k++) {
+      if (previousWithin.containsKey(parent.subList(0, k)) || madeWithin(parent.subList(0, k))) {
+        return;
+      }
+    }
     Schema target = target();
     Field column = target.getType() == Schema.Type.STRUCT ? target.getField(path.get(0)) : null;
     Schema row = column == null ? null : typeAt(column.getSchema(), parent, 1);
+    Schema storedTarget = targetOf(original);
+    Field storedColumn = storedTarget.getType() == Schema.Type.STRUCT
+        ? storedTarget.getField(path.get(0)) : null;
+    Schema storedRow = storedColumn == null ? null : typeAt(storedColumn.getSchema(), parent, 1);
     String temp = name + "_tmp";
-    for (int n = 2; row != null && row.getType() == Schema.Type.STRUCT
-        && (row.getField(temp) != null || droppedWithin.contains(pathOf(parent, temp))); n++) {
+    for (int n = 2; hasName(row, temp) || hasName(storedRow, temp)
+        || droppedWithin.contains(pathOf(parent, temp)); n++) {
       temp = name + "_tmp" + n;
     }
     String one = told(path);
     String two = told(otherPath);
-    throw new TypeRefusedException("Attribute " + one + " " + why + ": the aliases of " + one
-        + " and " + two + " already swap their names, so they cannot be swapped back in one "
+    throw new TypeRefusedException("Attribute " + one + " " + why + ": the aliases of attribute "
+        + one + " and attribute " + two + " already swap their names, so they cannot be swapped "
+        + "back in one "
         + "statement; swap them in three: RENAME ATTRIBUTE " + one + " TO "
         + Formats.segment(temp) + ", then RENAME ATTRIBUTE " + two + " TO "
         + Formats.member(name) + ", then RENAME ATTRIBUTE " + told(pathOf(parent, temp))
         + " TO " + Formats.member(other));
+  }
+
+  private static boolean hasName(Schema row, String name) {
+    return row != null && row.getType() == Schema.Type.STRUCT && row.getField(name) != null;
   }
 
   /**
@@ -3701,6 +3752,7 @@ public final class TypeAlter {
       dropUnusedReferences();
     }
     LogicalType lt = parseWithReferences(builder, names);
+    refuseInternalParams(lt.getRootSchema());
     lt.getReferences().forEach(r -> stated.add(r.getName()));
     parsedTypes = lt.getNamedTypes();
     parsedImports = lt.getExternalImports();
@@ -4765,7 +4817,7 @@ public final class TypeAlter {
               ? numberIn(was.getParams()) : at.number(memberName(was));
           if (!(before && numberIn(params) > 0)) {
             refuseOtherNumber("Branch " + b.getName()
-                + (path != null ? " of attribute " + path : ""), params, n);
+                + (path != null ? " of " + holding(path) : ""), params, n);
             params.put(Schema.PROTOBUF_FIELD_NUMBER,
                 String.valueOf(n > 0 ? n : counter.take()));
           }
@@ -5137,6 +5189,18 @@ public final class TypeAlter {
     return at;
   }
 
+  // What a path names, as a member's holder: an attribute, or the elements, keys or values of
+  // a collection the path ends in, "the elements of attribute lu".
+  private static String holding(String path) {
+    for (String[] part : new String[][] {{AlterAction.ELEMENT, "elements"},
+        {AlterAction.KEY, "keys"}, {AlterAction.VALUE, "values"}}) {
+      if (path.endsWith("." + part[0])) {
+        return "the " + part[1] + " of " + holding(path.substring(0, path.lastIndexOf('.')));
+      }
+    }
+    return "attribute " + path;
+  }
+
   // A collection's part as a path names it, below the attribute of a path; null for none.
   private static String partOf(String path, String part) {
     return path == null ? null : path + "." + part;
@@ -5225,6 +5289,7 @@ public final class TypeAlter {
   private void refuseNativeParams(Map<String, String> with, Map<String, Object> params,
       String kind, String name) {
     for (Map.Entry<String, String> e : with.entrySet()) {
+      refuseInternal(e.getKey());
       Object was = params.get(e.getKey());
       if (Schema.isFormatNativeParam(e.getKey())
           && (was == null || !was.toString().equals(e.getValue()))) {
@@ -5233,6 +5298,97 @@ public final class TypeAlter {
             + "'s existing data");
       }
     }
+  }
+
+  // A property of the package's own, marking what a statement does while it is made, by its
+  // first character: no statement says one, nor is one read from a stored version.
+  private static boolean isInternal(String key) {
+    return key.startsWith("\u0001");
+  }
+
+  private static void refuseInternal(String key) {
+    if (isInternal(key)) {
+      throw new TypeRefusedException("Property " + key.replace("\u0001", "\\u0001")
+          + " cannot be set: it is no format's, and kept for the statement's own use");
+    }
+  }
+
+  // A type said in a statement, with no property of the package's own at any depth.
+  private static void refuseInternalParams(Schema type) {
+    type.getParams().keySet().forEach(TypeAlter::refuseInternal);
+    switch (type.getType()) {
+      case STRUCT:
+        for (Field f : type.getFields()) {
+          f.getParams().keySet().forEach(TypeAlter::refuseInternal);
+          refuseInternalParams(f.getSchema());
+        }
+        break;
+      case UNION:
+        for (UnionBranch b : type.getBranches()) {
+          b.getParams().keySet().forEach(TypeAlter::refuseInternal);
+          refuseInternalParams(b.getSchema());
+        }
+        break;
+      case ARRAY:
+      case MULTISET:
+        refuseInternalParams(type.getElementType());
+        break;
+      case MAP:
+        refuseInternalParams(type.getKeyType());
+        refuseInternalParams(type.getValueType());
+        break;
+      default:
+        break;
+    }
+  }
+
+  // A type read from a stored version without any property of the package's own on its
+  // attributes and members, where one would be read.
+  private static Schema withoutInternalParams(Schema type) {
+    final Schema made;
+    switch (type.getType()) {
+      case STRUCT: {
+        List<Field> fields = new ArrayList<>();
+        for (Field f : type.getFields()) {
+          fields.add(copy(f, f.getName(), withoutInternalParams(f.getSchema()),
+              withoutInternal(f.getParams())));
+        }
+        made = Schema.createStruct(fields);
+        break;
+      }
+      case UNION: {
+        List<UnionBranch> branches = new ArrayList<>();
+        for (UnionBranch b : type.getBranches()) {
+          branches.add(new UnionBranch(b.getName(), withoutInternalParams(b.getSchema()),
+              b.getDoc(), withoutInternal(b.getParams())));
+        }
+        made = Schema.createUnion(branches);
+        break;
+      }
+      case ARRAY:
+        made = Schema.createArray(withoutInternalParams(type.getElementType()));
+        break;
+      case MULTISET:
+        made = Schema.createMultiset(withoutInternalParams(type.getElementType()));
+        break;
+      case MAP:
+        made = Schema.createMap(withoutInternalParams(type.getKeyType()),
+            withoutInternalParams(type.getValueType()));
+        break;
+      default:
+        return type;
+    }
+    // Read only on attributes and members, where it is stripped; the type itself as it was.
+    return made.equals(type) ? type : copyMetadata(type, made).setParams(type.getParams());
+  }
+
+  private static Map<String, Object> withoutInternal(Map<String, Object> params) {
+    if (params.keySet().stream().noneMatch(TypeAlter::isInternal)) {
+      return params;
+    }
+    Map<String, Object> kept = new LinkedHashMap<>(params);
+    kept.keySet().removeIf(TypeAlter::isInternal);
+    return kept;
   }
 
   // The index an attribute takes among the others at a position.

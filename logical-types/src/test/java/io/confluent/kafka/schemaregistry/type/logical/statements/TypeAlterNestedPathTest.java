@@ -923,12 +923,14 @@ class TypeAlterNestedPathTest {
         new RenameAttribute(R, "a", "z"))) {
       assertThatThrownBy(() -> registry.alter("ncr", action))
           .isInstanceOf(TypeRefusedException.class)
-          .hasMessageEndingWith("is used by constraint c, which reads r through an expression "
+          .hasMessageEndingWith("is used by constraint c, which reads attribute r through an "
+              + "expression "
               + "a path is not followed into; drop the constraint first");
     }
     assertThatThrownBy(() -> registry.alter("ncr", new RenameAttribute(L, "a", "z")))
         .isInstanceOf(TypeRefusedException.class)
-        .hasMessage("Attribute l.element.a is used by constraint d, which reads l through an "
+        .hasMessage("Attribute l.element.a is used by constraint d, which reads attribute l "
+            + "through an "
             + "expression a path is not followed into; drop the constraint first");
     registry.alter("ncr", new AddAttribute(R, "x", "INT", null));
     assertThat(names("ncr", "r")).containsExactly("a", "b", "x");
@@ -1008,11 +1010,11 @@ class TypeAlterNestedPathTest {
     assertThatThrownBy(() -> registry.alter("ncb",
         new RenameAttribute(List.of("r", "s"), "a", "a2")))
         .isInstanceOf(TypeRefusedException.class)
-        .hasMessage("Attribute r.s.a is used by constraint c, which reads r.s through an "
+        .hasMessage("Attribute r.s.a is used by constraint c, which reads attribute r.s through an "
             + "expression a path is not followed into; drop the constraint first");
     assertThatThrownBy(() -> registry.alter("ncb", new DropAttribute(List.of("q"), "b", false)))
         .isInstanceOf(TypeRefusedException.class)
-        .hasMessageContaining("constraint d, which reads q through an expression");
+        .hasMessageContaining("constraint d, which reads attribute q through an expression");
   }
 
   // A ROW a drop leaves empty for a while is filled again after a move or a positional add.
@@ -1122,7 +1124,7 @@ class TypeAlterNestedPathTest {
     assertThatThrownBy(() -> registry.alter("nbw",
         new DropAttribute(List.of("r", "s"), "b", false)))
         .isInstanceOf(TypeRefusedException.class)
-        .hasMessageContaining("constraint c, which reads r.s through an expression");
+        .hasMessageContaining("constraint c, which reads attribute r.s through an expression");
   }
 
   // A referred type a reference has from its own reference is named by the subject declaring it.
@@ -1198,7 +1200,7 @@ class TypeAlterNestedPathTest {
     registry.alter("ncc", new DropAttribute(List.of("s", "t"), "b", false));
     assertThatThrownBy(() -> registry.alter("ncc", new DropAttribute(List.of("q"), "a", false)))
         .isInstanceOf(TypeRefusedException.class)
-        .hasMessageContaining("constraint k, which reads q through an expression");
+        .hasMessageContaining("constraint k, which reads attribute q through an expression");
   }
 
   // Under a renamed holder, a new Avro record whose name a renamed one has is refused: the
@@ -1329,8 +1331,73 @@ class TypeAlterNestedPathTest {
     registry.alter("nsb", swap);
     assertThatThrownBy(() -> registry.alter("nsb", swap))
         .isInstanceOf(TypeRefusedException.class)
-        .hasMessageEndingWith("the aliases of r.x and r.y already swap their names, so they "
+        .hasMessageEndingWith("the aliases of attribute r.x and attribute r.y already swap their "
+            + "names, so they "
             + "cannot be swapped back in one statement; swap them in three: RENAME ATTRIBUTE "
             + "r.x TO x_tmp, then RENAME ATTRIBUTE r.y TO x, then RENAME ATTRIBUTE r.x_tmp TO y");
+  }
+  // A kind change and then a type that keeps the names the change made gives none back.
+  @ParameterizedTest
+  @EnumSource(value = SchemaType.class, names = {"AVRO", "PROTOBUF"})
+  void aKindChangeThenATypeKeepingItsNames(SchemaType format) {
+    create("nkk", format, "(id INT NOT NULL, u UNION(x INT, y STRING))");
+    registry.alter("nkk", new AlterAttributeType("u", "ROW(x INT, y STRING)"),
+        new AlterAttributeType("u", "ROW(x INT, y STRING, z INT)"));
+    assertThat(names("nkk", "u")).containsExactly("x", "y", "z");
+  }
+
+  // A property of the package's own is no statement's to set.
+  @Test
+  void aPropertyOfThePackagesOwnIsRefused() {
+    create("nip", SchemaType.PROTOBUF, "(id INT NOT NULL, r ROW(a INT, b INT))");
+    assertThatThrownBy(() -> registry.alter("nip", new AlterAttributeType("r",
+        "ROW(a INT WITH ('\u0001made.before' = 'true', 'protobuf.field.number' = '99'), b INT)")))
+        .isInstanceOf(TypeRefusedException.class)
+        .hasMessage("Property \\u0001made.before cannot be set: it is no format's, and kept for "
+            + "the statement's own use");
+  }
+
+  // An alias given that another attribute beside it has, or that names one the statement drops
+  // there, is refused; one written is read without the spaces around it.
+  @Test
+  void anAliasTakenOrDroppedBesideIsRefused() {
+    create("nat", SchemaType.AVRO, "(id INT NOT NULL, r ROW(x INT, b INT), s ROW(a INT, b INT))");
+    registry.alter("nat", new RenameAttribute(R, "x", "a"));
+    assertThatThrownBy(() -> registry.alter("nat",
+        new AddAttribute(R, "n", "INT WITH ('avro.aliases' = 'x')", null)))
+        .isInstanceOf(TypeRefusedException.class)
+        .hasMessageStartingWith("Attribute r.n cannot have the alias x: another attribute beside "
+            + "it has that name or alias");
+    assertThatThrownBy(() -> registry.alter("nat", new AlterAttributeType("s",
+        "ROW(a INT WITH ('avro.aliases' = 'b'))")))
+        .isInstanceOf(TypeRefusedException.class)
+        .hasMessageStartingWith("Attribute s.a cannot have the alias b:");
+    registry.alter("nat", new AddAttribute(R, "y", "INT WITH ('avro.aliases' = 'p, q')", null));
+    assertThat(at("nat", "r").getField("y").getAliases()).containsExactly("p", "q");
+  }
+
+  // The advice for a swap back within is told only where its statements run.
+  @Test
+  void aSwapBackWithinARenamedHolderGivesNoAdvice() {
+    create("nsh", SchemaType.AVRO, "(id INT NOT NULL, r ROW(x INT, y INT))");
+    registry.alter("nsh", new RenameAttribute(R, "x", "t"), new RenameAttribute(R, "y", "x"),
+        new RenameAttribute(R, "t", "y"));
+    List<String> q = List.of("q");
+    assertThatThrownBy(() -> registry.alter("nsh", new RenameAttribute("r", "q"),
+        new RenameAttribute(q, "x", "t"), new RenameAttribute(q, "y", "x"),
+        new RenameAttribute(q, "t", "y")))
+        .isInstanceOf(TypeRefusedException.class)
+        .hasMessageNotContaining("swap them in three");
+  }
+
+  // A branch of a union in a collection is told as the collection's part's.
+  @Test
+  void aBranchInACollectionIsToldByThePart() {
+    create("nbp", SchemaType.PROTOBUF, "(id INT NOT NULL, lu ARRAY<UNION(a INT, b STRING)>)");
+    assertThatThrownBy(() -> registry.alter("nbp", new AlterAttributeType("lu",
+        "ARRAY<UNION(a INT WITH ('protobuf.field.number' = '2'), b STRING)>")))
+        .isInstanceOf(TypeRefusedException.class)
+        .hasMessageStartingWith("Branch a of the elements of attribute lu cannot be given the "
+            + "Protobuf field number 2");
   }
 }
