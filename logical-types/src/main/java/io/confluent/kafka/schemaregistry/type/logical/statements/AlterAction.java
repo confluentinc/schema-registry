@@ -26,7 +26,32 @@ import java.util.Objects;
  */
 public abstract class AlterAction {
 
+  /** The part of a path that names the elements of an ARRAY or a MULTISET. */
+  public static final String ELEMENT = "element";
+  /** The part of a path that names the keys of a MAP. */
+  public static final String KEY = "key";
+  /** The part of a path that names the values of a MAP. */
+  public static final String VALUE = "value";
+
+  private final List<String> within;
+
   private AlterAction() {
+    this(List.of());
+  }
+
+  private AlterAction(List<String> within) {
+    this.within = List.copyOf(within);
+  }
+
+  /**
+   * The attributes the one an action names is within, outermost first: none for an attribute of
+   * the type itself, {@code r} for one of the ROW attribute r, {@code r, s} for one of the ROW
+   * that r's attribute s is. A collection's part is named as a part of the path is: the
+   * elements of an ARRAY or MULTISET {@link #ELEMENT}, a MAP's keys {@link #KEY} and its
+   * values {@link #VALUE}, as in {@code l, element}.
+   */
+  public List<String> within() {
+    return within;
   }
 
   /**
@@ -100,6 +125,11 @@ public abstract class AlterAction {
     }
 
     public AddAttribute(String name, String field, Position position) {
+      this(List.of(), name, field, position);
+    }
+
+    public AddAttribute(List<String> within, String name, String field, Position position) {
+      super(within);
       this.name = name;
       this.field = field;
       this.position = position;
@@ -128,6 +158,11 @@ public abstract class AlterAction {
     private final Position position;
 
     public MoveAttribute(String name, Position position) {
+      this(List.of(), name, position);
+    }
+
+    public MoveAttribute(List<String> within, String name, Position position) {
+      super(within);
       this.name = name;
       this.position = Objects.requireNonNull(position, "position");
     }
@@ -150,6 +185,11 @@ public abstract class AlterAction {
     private final boolean ifExists;
 
     public DropAttribute(String name, boolean ifExists) {
+      this(List.of(), name, ifExists);
+    }
+
+    public DropAttribute(List<String> within, String name, boolean ifExists) {
+      super(within);
       this.name = name;
       this.ifExists = ifExists;
     }
@@ -172,6 +212,11 @@ public abstract class AlterAction {
     private final String to;
 
     public RenameAttribute(String from, String to) {
+      this(List.of(), from, to);
+    }
+
+    public RenameAttribute(List<String> within, String from, String to) {
+      super(within);
       this.from = from;
       this.to = to;
     }
@@ -194,6 +239,11 @@ public abstract class AlterAction {
     private final String type;
 
     public AlterAttributeType(String name, String type) {
+      this(List.of(), name, type);
+    }
+
+    public AlterAttributeType(List<String> within, String name, String type) {
+      super(within);
       this.name = name;
       this.type = type;
     }
