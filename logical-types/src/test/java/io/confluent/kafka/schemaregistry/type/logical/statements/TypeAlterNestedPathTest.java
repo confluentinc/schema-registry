@@ -1201,15 +1201,32 @@ class TypeAlterNestedPathTest {
         .hasMessageContaining("constraint k, which reads q through an expression");
   }
 
-  // Under a renamed holder, a new Avro record takes a suffix where its name is a renamed one's.
+  // Under a renamed holder, a new Avro record whose name a renamed one has is refused: the
+  // writer cannot tell which of the two is stored, and a stored record keeps its name.
   @Test
-  void aRecordAddedUnderARenamedHolderTakesASuffix() throws Exception {
+  void aRecordAddedUnderARenamedHolderClashingIsRefused() throws Exception {
     create("nrh", SchemaType.AVRO, "(id INT NOT NULL, r ROW(x INT, s ROW(a INT)))");
     registry.alter("nrh", new RenameAttribute("r", "r2"),
         new RenameAttribute(List.of("r2"), "s", "s2"));
-    registry.alter("nrh", new AddAttribute(List.of("r2"), "s", "ROW(z INT)", null));
+    assertThatThrownBy(() -> registry.alter("nrh",
+        new AddAttribute(List.of("r2"), "s", "ROW(z INT)", null)))
+        .isInstanceOf(TypeRefusedException.class)
+        .hasMessageContaining("Avro type name 'nrh_r_s' is used for two different types");
     assertThat(record("nrh", "r2", "s2")).isEqualTo("nrh_r_s");
-    assertThat(record("nrh", "r2", "s")).isEqualTo("nrh_r_s_2");
+  }
+
+  // A record two attributes share keeps its name under a renamed holder: a change to one of them
+  // is refused, not made by renaming the other's stored record.
+  @Test
+  void aSharedStoredRecordIsNotRenamed() throws Exception {
+    create("nsr", SchemaType.AVRO, "(id INT NOT NULL, r ROW(s ROW(a INT)), r_s ROW(a INT))");
+    registry.alter("nsr", new RenameAttribute("r", "r2"));
+    registry.alter("nsr", new RenameAttribute("r_s", "q"));
+    assertThatThrownBy(() -> registry.alter("nsr",
+        new AddAttribute(List.of("q"), "c", "INT", null)))
+        .isInstanceOf(TypeRefusedException.class)
+        .hasMessageContaining("is used for two different types");
+    assertThat(record("nsr", "r2", "s")).isEqualTo("nsr_r_s");
   }
 
   // A member named as a collection's part is a member: in a path refusals tell, and where it
@@ -1256,5 +1273,64 @@ class TypeAlterNestedPathTest {
     assertThat(List.of(pid("nmu", "mu", k, "ki"), pid("nmu", "mu", k, "ks"),
         pid("nmu", "mu", v, "vi"), pid("nmu", "mu", v, "vs"), pid("nmu", "mv", v, "a"),
         pid("nmu", "mv", v, "c"))).isEqualTo(was);
+  }
+  // An alias given to an attribute added in the place of a renamed one is judged as given: it
+  // has no history of the one it replaces.
+  @Test
+  void anAliasGivenToAnAttributeAddedInARenamedOnesPlaceIsJudged() {
+    create("nap", SchemaType.AVRO,
+        "(id INT NOT NULL, r ROW(a INT WITH ('avro.aliases' = 'x'), c INT))");
+    assertThatThrownBy(() -> registry.alter("nap", new RenameAttribute(R, "a", "z"),
+        new AddAttribute(R, "a", "INT WITH ('avro.aliases' = 'x')", null),
+        new AddAttribute(R, "x", "INT", null)))
+        .isInstanceOf(TypeRefusedException.class)
+        .hasMessageStartingWith("Attribute r.a cannot have the alias x:");
+  }
+
+  // A union's branch dropped is not given back in the statement, by whatever route, as a ROW's
+  // attribute is not.
+  @ParameterizedTest
+  @EnumSource(value = SchemaType.class, names = {"AVRO", "PROTOBUF"})
+  void aUnionBranchDroppedIsNotGivenBack(SchemaType format) {
+    create("nub", format, "(id INT NOT NULL, u UNION(x INT, y STRING), "
+        + "r ROW(a INT, v UNION(x INT, y STRING)))");
+    String refused = " is dropped by this statement, so its name cannot be given to another "
+        + "attribute in it; use two statements";
+    assertThatThrownBy(() -> registry.alter("nub", new AlterAttributeType("u", "UNION(x INT)"),
+        new AlterAttributeType("u", "UNION(x INT, y STRING)")))
+        .isInstanceOf(TypeRefusedException.class).hasMessage("Attribute u.y" + refused);
+    assertThatThrownBy(() -> registry.alter("nub", new AlterAttributeType("u", "INT"),
+        new AlterAttributeType("u", "UNION(x INT, y STRING)")))
+        .isInstanceOf(TypeRefusedException.class).hasMessage("Attribute u.x" + refused);
+    assertThatThrownBy(() -> registry.alter("nub", new AlterAttributeType(R, "v", "UNION(x INT)"),
+        new AlterAttributeType(R, "v", "UNION(x INT, y STRING)")))
+        .isInstanceOf(TypeRefusedException.class).hasMessage("Attribute r.v.y" + refused);
+    assertThat(version("nub")).isEqualTo(1);
+  }
+
+  // A Protobuf number refused within a collection given anew is told by the collection's part.
+  @Test
+  void aNumberRefusedWithinACollectionIsToldByThePart() {
+    create("nnp", SchemaType.PROTOBUF, "(id INT NOT NULL, l ARRAY<ROW(x INT, y INT)>)");
+    assertThatThrownBy(() -> registry.alter("nnp", new AlterAttributeType("l",
+        "ARRAY<ROW(x INT, y INT WITH ('protobuf.field.number' = '1'))>")))
+        .isInstanceOf(TypeRefusedException.class)
+        .hasMessageStartingWith("Attribute l.element.y cannot be given the Protobuf field "
+            + "number 1");
+  }
+
+  // Two attributes within a ROW swapped back in one statement are refused with the three
+  // statements that do it, as the type's own are.
+  @Test
+  void aSwapBackWithinSaysHowToDoIt() {
+    create("nsb", SchemaType.AVRO, "(id INT NOT NULL, r ROW(x INT, y INT))");
+    AlterAction[] swap = {new RenameAttribute(R, "x", "t"), new RenameAttribute(R, "y", "x"),
+        new RenameAttribute(R, "t", "y")};
+    registry.alter("nsb", swap);
+    assertThatThrownBy(() -> registry.alter("nsb", swap))
+        .isInstanceOf(TypeRefusedException.class)
+        .hasMessageEndingWith("the aliases of r.x and r.y already swap their names, so they "
+            + "cannot be swapped back in one statement; swap them in three: RENAME ATTRIBUTE "
+            + "r.x TO x_tmp, then RENAME ATTRIBUTE r.y TO x, then RENAME ATTRIBUTE r.x_tmp TO y");
   }
 }

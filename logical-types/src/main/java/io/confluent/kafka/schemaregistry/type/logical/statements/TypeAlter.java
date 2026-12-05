@@ -2423,8 +2423,11 @@ public final class TypeAlter {
     }
     List<Field> out = new ArrayList<>();
     for (Field f : fields) {
-      String storedName = previousWithin.getOrDefault(pathOf(at, f.getName()), f.getName());
-      Field was = stored == null ? null : stored.getField(storedName);
+      List<String> path = pathOf(at, f.getName());
+      String storedName = previousWithin.getOrDefault(path, f.getName());
+      // One the statement added has no history of the one it replaces.
+      Field was = stored == null || addedWithin.contains(path) ? null
+          : stored.getField(storedName);
       List<String> kept = keptAliases(f, storedName, names,
           was == null ? Set.of() : new HashSet<>(was.getAliases()), told(pathOf(at, f.getName())));
       if (kept.size() == f.getAliases().size()) {
@@ -2571,6 +2574,9 @@ public final class TypeAlter {
   // Every attribute within a type, which a type of another kind drops.
   private void droppedAll(Schema was, List<String> at) {
     switch (was.getType()) {
+      case UNION:
+        was.getBranches().forEach(b -> droppedWithin.add(pathOf(at, b.getName())));
+        break;
       case STRUCT:
         for (Field f : was.getFields()) {
           List<String> path = pathOf(at, f.getName());
@@ -2650,6 +2656,17 @@ public final class TypeAlter {
           }
         }
         break;
+      case UNION:
+        // A branch is a member as a field is: not given back in the statement.
+        for (UnionBranch b : was.getBranches()) {
+          UnionBranch kept = branch(now, b.getName());
+          if (kept == null) {
+            droppedWithin.add(pathOf(at, b.getName()));
+          } else {
+            droppedBy(b.getSchema(), kept.getSchema(), pathOf(at, b.getName()));
+          }
+        }
+        break;
       case ARRAY:
       case MULTISET:
         droppedBy(was.getElementType(), now.getElementType(), pathOf(at, Constraints.ELEMENTS));
@@ -2711,6 +2728,10 @@ public final class TypeAlter {
       case STRUCT: {
         Field f = type.getField(path.get(k));
         return f != null && isAt(f.getSchema(), path, k + 1);
+      }
+      case UNION: {
+        UnionBranch b = branch(type, path.get(k));
+        return b != null && isAt(b.getSchema(), path, k + 1);
       }
       // A path ends in a member of a ROW, never in a collection's part.
       case ARRAY:
@@ -2834,6 +2855,9 @@ public final class TypeAlter {
           + ids.base().told(pairs.getPath()) + at
           : "would not read its own values, those of " + ids.base().told(own.getPath()) + at;
       String other = previousName(name);
+      if (pairs != null && m.getPath().size() > 1) {
+        swapBackRefused(next.at(m.getPath()), ids.base().at(pairs.getPath()), why);
+      }
       if (pairs != null && m.getPath().size() == 1 && !other.equals(name)
           && ids.base().name(pairs.getPath()).equals(name)
           && previousName(other).equals(name)) {
@@ -2853,6 +2877,40 @@ public final class TypeAlter {
       }
       throw new TypeRefusedException("Attribute " + next.told(m.getPath()) + " " + why);
     }
+  }
+
+  /**
+   * A swap back within another refused, as one of the type's own attributes is: the aliases of
+   * the two swap their names already, so the statement that swaps them back reads each as the
+   * other; three statements do it. Nothing where the refusal is no such swap.
+   */
+  private void swapBackRefused(List<String> path, List<String> pairs, String why) {
+    String name = path.get(path.size() - 1);
+    if (addedWithin.contains(path) || !pairs.get(pairs.size() - 1).equals(name)) {
+      return;
+    }
+    String other = previousWithin.getOrDefault(path, name);
+    List<String> parent = path.subList(0, path.size() - 1);
+    List<String> otherPath = pathOf(parent, other);
+    if (other.equals(name) || !name.equals(previousWithin.get(otherPath))) {
+      return;
+    }
+    Schema target = target();
+    Field column = target.getType() == Schema.Type.STRUCT ? target.getField(path.get(0)) : null;
+    Schema row = column == null ? null : typeAt(column.getSchema(), parent, 1);
+    String temp = name + "_tmp";
+    for (int n = 2; row != null && row.getType() == Schema.Type.STRUCT
+        && (row.getField(temp) != null || droppedWithin.contains(pathOf(parent, temp))); n++) {
+      temp = name + "_tmp" + n;
+    }
+    String one = told(path);
+    String two = told(otherPath);
+    throw new TypeRefusedException("Attribute " + one + " " + why + ": the aliases of " + one
+        + " and " + two + " already swap their names, so they cannot be swapped back in one "
+        + "statement; swap them in three: RENAME ATTRIBUTE " + one + " TO "
+        + Formats.segment(temp) + ", then RENAME ATTRIBUTE " + two + " TO "
+        + Formats.member(name) + ", then RENAME ATTRIBUTE " + told(pathOf(parent, temp))
+        + " TO " + Formats.member(other));
   }
 
   /**
@@ -4602,7 +4660,7 @@ public final class TypeAlter {
     if (Objects.equals(was, now)) {
       return;
     }
-    throw new TypeRefusedException("Attribute " + path + " cannot be given "
+    throw new TypeRefusedException("Attribute " + holder(path) + " cannot be given "
         + (now == null ? "a type of its own" : "the type " + now
           + (was == null ? ", which another type declares" : ""))
         + ": it is of " + (was == null ? "a type of its own"
@@ -4722,14 +4780,15 @@ public final class TypeAlter {
       case ARRAY:
         result = Schema.createArray(renumbered(type.getElementType(),
             old != null && old.getType() == Schema.Type.ARRAY ? old.getElementType() : null,
-            at, null, path));
+            at, null, partOf(path, AlterAction.ELEMENT)));
         break;
       case MULTISET: {
         // Entries of the element, as the key, and its count.
         boolean wasMultiset = old != null && old.getType() == Schema.Type.MULTISET;
         result = Schema.createMultiset(renumbered(type.getElementType(),
             wasMultiset ? old.getElementType() : null,
-            entryPart(at, type.getElementType(), "key"), null, path));
+            entryPart(at, type.getElementType(), "key"), null,
+            partOf(path, AlterAction.ELEMENT)));
         if (wasMultiset) {
           Message now = entryOf(result);
           refuseMovedEntryField("multiset's count", last(at.current()), last(now));
@@ -4756,10 +4815,10 @@ public final class TypeAlter {
         result = Schema.createMap(
             renumbered(type.getKeyType(), wasMap ? old.getKeyType() : null,
               entryPart(at, type.getKeyType(), "key"),
-              isUnion(type.getKeyType()) ? entry : null, path),
+              isUnion(type.getKeyType()) ? entry : null, partOf(path, AlterAction.KEY)),
             renumbered(type.getValueType(), wasMap ? old.getValueType() : null,
               entryPart(at, type.getValueType(), VALUE),
-              isUnion(type.getValueType()) ? entry : null, path));
+              isUnion(type.getValueType()) ? entry : null, partOf(path, AlterAction.VALUE)));
         if (wasMap) {
           Message now = entryOf(result);
           if (!isUnion(old.getKeyType()) && !isUnion(type.getKeyType())) {
@@ -5065,6 +5124,22 @@ public final class TypeAlter {
             + "a new UNION are numbered as the type's new fields are; give it none");
       }
     }
+  }
+
+  // The attribute a path names, or that holds the collection part it ends in: a part is the
+  // word unquoted, a member so named is quoted.
+  private static String holder(String path) {
+    String at = path;
+    while (at.endsWith("." + AlterAction.ELEMENT) || at.endsWith("." + AlterAction.KEY)
+        || at.endsWith("." + AlterAction.VALUE)) {
+      at = at.substring(0, at.lastIndexOf('.'));
+    }
+    return at;
+  }
+
+  // A collection's part as a path names it, below the attribute of a path; null for none.
+  private static String partOf(String path, String part) {
+    return path == null ? null : path + "." + part;
   }
 
   // The numbers a union's branches keep from the type it is numbered as, which may be one this

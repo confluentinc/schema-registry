@@ -103,6 +103,40 @@ final class ColumnIds {
       return nameFrom(steps(path), 0);
     }
 
+    /**
+     * The attribute at a path by its names from the top-level attribute down, a collection's part
+     * by its marker, as a statement records it.
+     */
+    List<String> at(List<Integer> path) {
+      List<String> at = new ArrayList<>();
+      Schema s = type.getRootSchema();
+      for (int step : path) {
+        s = resolved(s, type);
+        if (s == null) {
+          break;
+        }
+        switch (s.getType()) {
+          case STRUCT:
+            at.add(s.getFields().get(step).getName());
+            s = s.getFields().get(step).getSchema();
+            break;
+          case UNION:
+            at.add(s.getBranches().get(step).getName());
+            s = s.getBranches().get(step).getSchema();
+            break;
+          case MAP:
+            at.add(step == 0 ? Constraints.KEYS : Constraints.VALUES);
+            s = step == 0 ? s.getKeyType() : s.getValueType();
+            break;
+          default:
+            at.add(Constraints.ELEMENTS);
+            s = s.getElementType();
+            break;
+        }
+      }
+      return at;
+    }
+
     /** The attribute at a path as refusals tell it: a collection's part by its word. */
     String told(List<Integer> path) {
       StringBuilder told = new StringBuilder();
@@ -578,8 +612,8 @@ final class ColumnIds {
   /**
    * As above, where an attribute within another may have been renamed: {@code within} gives
    * the name the one at a path of the new version has in the version edited. A path is the
-   * names from the top-level attribute down, the parts of a collection as an action names
-   * them.
+   * names from the top-level attribute down, a collection's part by its marker
+   * ({@link Constraints#ELEMENTS}, {@link Constraints#KEYS}, {@link Constraints#VALUES}).
    */
   static Map<List<Integer>, List<Integer>> continued(Ids ids, UnaryOperator<String> origin,
                              Function<List<String>, String> within,

@@ -4030,10 +4030,10 @@ class TypeAlterTest {
     String[][] paths = {
         {"r", "STRUCT<m INT, s STRUCT<k INT" + nine + ">>", "Attribute r.s.k "},
         {"u", "UNION(p INT, q STRUCT<k INT" + nine + ">)", "Attribute u.q.k "},
-        {"l", "ARRAY<STRUCT<k INT" + nine + ">>", "Attribute l.k "},
-        {"ms", "MULTISET<STRUCT<k INT" + nine + ">>", "Attribute ms.k "},
-        {"mk", "MAP<STRUCT<k INT" + nine + ">, STRING>", "Attribute mk.k "},
-        {"mv", "MAP<STRING, STRUCT<k INT" + nine + ">>", "Attribute mv.k "}};
+        {"l", "ARRAY<STRUCT<k INT" + nine + ">>", "Attribute l.element.k "},
+        {"ms", "MULTISET<STRUCT<k INT" + nine + ">>", "Attribute ms.element.k "},
+        {"mk", "MAP<STRUCT<k INT" + nine + ">, STRING>", "Attribute mk.key.k "},
+        {"mv", "MAP<STRING, STRUCT<k INT" + nine + ">>", "Attribute mv.value.k "}};
     for (String[] path : paths) {
       assertThatThrownBy(() -> registry.alter("pnp", new AlterAttributeType(path[0], path[1])))
           .as(path[1]).isInstanceOf(TypeRefusedException.class)
