@@ -103,6 +103,13 @@ class TypeAlterNestedPathTest {
           steps.add(part.equals(AlterAction.KEY) ? 0 : 1);
           type = part.equals(AlterAction.KEY) ? type.getKeyType() : type.getValueType();
           break;
+        case UNION: {
+          int b = type.getBranches().stream().map(Schema.UnionBranch::getName)
+              .collect(Collectors.toList()).indexOf(part);
+          steps.add(b);
+          type = type.getBranches().get(b).getSchema();
+          break;
+        }
         default:
           steps.add(type.getFields().indexOf(type.getField(part)));
           type = type.getField(part).getSchema();
@@ -1230,5 +1237,24 @@ class TypeAlterNestedPathTest {
         .isInstanceOf(TypeRefusedException.class)
         .hasMessage("Attribute o of type :.c2:tt is of type :.c2:ot, whose attributes are "
             + "altered as that type's");
+  }
+  // A Protobuf MAP's union key and value are oneofs of its entry message: a branch added, which
+  // makes their numbers recorded, keeps the provenance ids of those there.
+  @Test
+  void aMapOfUnionsGivenABranchKeepsItsMembers() throws Exception {
+    create("nmu", SchemaType.PROTOBUF, "(id INT NOT NULL, "
+        + "mu MAP<UNION(ki INT, ks STRING), UNION(vi INT, vs STRING)>, "
+        + "mv MAP<STRING, UNION(a INT, b STRING, c BOOLEAN)>)");
+    String k = AlterAction.KEY;
+    String v = AlterAction.VALUE;
+    List<Integer> was = List.of(pid("nmu", "mu", k, "ki"), pid("nmu", "mu", k, "ks"),
+        pid("nmu", "mu", v, "vi"), pid("nmu", "mu", v, "vs"), pid("nmu", "mv", v, "a"),
+        pid("nmu", "mv", v, "c"));
+    registry.alter("nmu", new AlterAttributeType("mu",
+        "MAP<UNION(ki INT, ks STRING, kb BOOLEAN), UNION(vi INT, vs STRING)>"),
+        new AlterAttributeType("mv", "MAP<STRING, UNION(a INT, c BOOLEAN)>"));
+    assertThat(List.of(pid("nmu", "mu", k, "ki"), pid("nmu", "mu", k, "ks"),
+        pid("nmu", "mu", v, "vi"), pid("nmu", "mu", v, "vs"), pid("nmu", "mv", v, "a"),
+        pid("nmu", "mv", v, "c"))).isEqualTo(was);
   }
 }
