@@ -247,7 +247,9 @@ public final class Constraints {
   // variable's by the reference it ranges over.
   private static void namesIn(ParseTree tree, Map<String, List<Step>> bound,
       Set<List<String>> names) {
-    if (tree instanceof LogicalTypesParser.ColumnrefContext) {
+    if (tree instanceof LogicalTypesParser.ColumnrefContext
+        || tree instanceof LogicalTypesParser.CheckParenContext
+          && ((LogicalTypesParser.CheckParenContext) tree).indirection() != null) {
       List<Step> steps = steps(tree, bound);
       if (steps != null) {
         List<String> path = new ArrayList<>();
@@ -257,11 +259,33 @@ public final class Constraints {
           }
           path.add(unquote(s.token.getText()));
         }
+        // Whole, as (r).s is r.s: not its base too, only what its subscripts read.
         names.add(path);
+        subscriptsIn(tree, bound, names);
+        return;
       }
     }
     for (int i = 0; i < tree.getChildCount(); i++) {
       namesIn(tree.getChild(i), bound, names);
+    }
+  }
+
+  // The references the subscripts along a reference's own path hold.
+  private static void subscriptsIn(ParseTree tree, Map<String, List<Step>> bound,
+      Set<List<String>> names) {
+    ParseTree node = tree;
+    while (node.getChildCount() == 1 && !(node instanceof LogicalTypesParser.ColumnrefContext)) {
+      node = node.getChild(0);
+    }
+    LogicalTypesParser.IndirectionContext indirection = null;
+    if (node instanceof LogicalTypesParser.ColumnrefContext) {
+      indirection = ((LogicalTypesParser.ColumnrefContext) node).indirection();
+    } else if (node instanceof LogicalTypesParser.CheckParenContext) {
+      subscriptsIn(((LogicalTypesParser.CheckParenContext) node).check_expr(), bound, names);
+      indirection = ((LogicalTypesParser.CheckParenContext) node).indirection();
+    }
+    if (indirection != null) {
+      namesIn(indirection, bound, names);
     }
   }
 

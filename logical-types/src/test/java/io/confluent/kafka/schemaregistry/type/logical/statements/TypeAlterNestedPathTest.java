@@ -1104,4 +1104,40 @@ class TypeAlterNestedPathTest {
             + "('protobuf.field.number' = '3'), k3 BIGINT), STRING>"));
     assertThat(version("nmk")).isEqualTo(2);
   }
+  // A bracketed reference in such a CHECK is read whole: it blocks only what is below it.
+  @Test
+  void aBracketedReferenceInAComputedRowBlocksOnlyBelowIt() {
+    create("nbw", SchemaType.AVRO, "(id INT NOT NULL, r ROW(s ROW(a INT, b INT), z INT), "
+        + "CONSTRAINT c CHECK ((COALESCE((r).s, (r).s)).a > 0))");
+    registry.alter("nbw", new DropAttribute(R, "z", false));
+    assertThatThrownBy(() -> registry.alter("nbw",
+        new DropAttribute(List.of("r", "s"), "b", false)))
+        .isInstanceOf(TypeRefusedException.class)
+        .hasMessageContaining("constraint c, which reads r.s through an expression");
+  }
+
+  // A referred type a reference has from its own reference is named by the subject declaring it.
+  @Test
+  void aTypeReferredThroughAReferenceIsNamedByItsSubject() throws Exception {
+    String leaf = "{\"type\":\"record\",\"name\":\"Leaf\",\"namespace\":\"ns\","
+        + "\"fields\":[{\"name\":\"x\",\"type\":\"int\"}]}";
+    String mid = "{\"type\":\"record\",\"name\":\"Mid\",\"namespace\":\"ns\","
+        + "\"fields\":[{\"name\":\"lf\",\"type\":\"ns.Leaf\"}]}";
+    registry.client.register("tleaf", new AvroSchema(leaf));
+    registry.client.register("tmid", new AvroSchema(mid,
+        List.of(new SchemaReference("leafref", "tleaf", 1)), Map.of("leafref", leaf), null));
+    String top = "{\"type\":\"record\",\"name\":\"Top\",\"namespace\":\"ns\",\"fields\":["
+        + "{\"name\":\"id\",\"type\":\"int\"},{\"name\":\"m\",\"type\":\"ns.Mid\"},"
+        + "{\"name\":\"lf\",\"type\":\"ns.Leaf\"}]}";
+    Map<String, String> resolved = new LinkedHashMap<>();
+    resolved.put("leafref", leaf);
+    resolved.put("midref", mid);
+    registry.client.register("ttop", new AvroSchema(top,
+        List.of(new SchemaReference("midref", "tmid", 1)), resolved, null));
+    assertThatThrownBy(() -> registry.alter("ttop", new AddAttribute(List.of("lf"), "c", "INT",
+        null)))
+        .isInstanceOf(TypeRefusedException.class)
+        .hasMessage("Attribute lf of type ttop is of type tleaf, whose attributes are altered as "
+            + "that type's");
+  }
 }

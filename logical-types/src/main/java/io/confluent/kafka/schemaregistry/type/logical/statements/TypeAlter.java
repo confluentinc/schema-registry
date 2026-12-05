@@ -1947,22 +1947,40 @@ public final class TypeAlter {
   // declares it, without the context it shares with this type.
   private String typeToAlter(String type) {
     String imported = importedAs(type);
-    // The reference of its name, before one whose schema declares it.
+    String declaring = declaring(imported, subject, references, new HashSet<>());
+    if (declaring == null) {
+      return imported;
+    }
+    QualifiedSubject found = QualifiedSubject.create(QualifiedSubject.DEFAULT_TENANT, declaring);
+    QualifiedSubject own = QualifiedSubject.create(QualifiedSubject.DEFAULT_TENANT, subject);
+    return found != null && own != null && found.getContext().equals(own.getContext())
+        ? found.getSubject() : declaring;
+  }
+
+  // The subject that declares a type among a referrer's references, or theirs in turn, nearest
+  // first: a reference of the type's name before one whose schema declares it. Null if none.
+  private String declaring(String type, String referrer, List<SchemaReference> refs,
+      Set<String> seen) {
     List<SchemaReference> byName = new ArrayList<>();
-    references.stream().filter(r -> r.getName().equals(imported)).forEach(byName::add);
-    references.stream().filter(r -> !r.getName().equals(imported)).forEach(byName::add);
+    refs.stream().filter(r -> r.getName().equals(type)).forEach(byName::add);
+    refs.stream().filter(r -> !r.getName().equals(type)).forEach(byName::add);
     for (SchemaReference r : byName) {
-      Set<String> names = r.getName().equals(imported) ? Set.of(imported)
-          : TypeReferences.declaredTypes(lookup, subject, r);
-      if (names.contains(imported)) {
-        QualifiedSubject ref = QualifiedSubject.create(QualifiedSubject.DEFAULT_TENANT,
-            TypeReferences.referenced(subject, r.getSubject()));
-        QualifiedSubject own = QualifiedSubject.create(QualifiedSubject.DEFAULT_TENANT, subject);
-        return ref != null && own != null && ref.getContext().equals(own.getContext())
-            ? ref.getSubject() : r.getSubject();
+      if (r.getName().equals(type)
+          || TypeReferences.declaredTypes(lookup, referrer, r).contains(type)) {
+        return TypeReferences.referenced(referrer, r.getSubject());
       }
     }
-    return imported;
+    for (SchemaReference r : byName) {
+      String below = TypeReferences.referenced(referrer, r.getSubject());
+      SchemaMetadata md = seen.add(below + "@" + r.getVersion())
+          ? lookup.version(below, r.getVersion()) : null;
+      String found = md == null || md.getReferences() == null ? null
+          : declaring(type, below, md.getReferences(), seen);
+      if (found != null) {
+        return found;
+      }
+    }
+    return null;
   }
 
   // The attributes within the type's own, each by its path, in the order they have.
