@@ -193,7 +193,8 @@ public final class Constraints {
    * What a constraint reads attributes of through an expression a path is not followed into, a
    * field or a subscript of a ROW or collection it computes, as {@code (COALESCE(r.s, r.s)).a},
    * or a macro's variable over one: the references within that expression, each by its names
-   * up to a collection's part. What is below one may be read, which is not known.
+   * and collection parts, a step that may be either part once for each. What is below one may be
+   * read, which is not known.
    */
   public static Set<List<String>> unfollowed(String sql) {
     Set<List<String>> refs = new HashSet<>();
@@ -263,15 +264,9 @@ public final class Constraints {
           && ((LogicalTypesParser.CheckParenContext) tree).indirection() != null) {
       List<Step> steps = steps(tree, bound);
       if (steps != null) {
-        List<String> path = new ArrayList<>();
-        for (Step s : steps) {
-          if (s.token == null) {
-            break;
-          }
-          path.add(unquote(s.token.getText()));
-        }
-        // Whole, as (r).s is r.s: not its base too, only what its subscripts read.
-        names.add(path);
+        // Whole, as (r).s is r.s: not its base too, only what its subscripts read. Through a
+        // collection's part, each part it may be.
+        names.addAll(candidates(steps));
         subscriptsIn(tree, bound, names);
         return;
       }
@@ -279,6 +274,29 @@ public final class Constraints {
     for (int i = 0; i < tree.getChildCount(); i++) {
       namesIn(tree.getChild(i), bound, names);
     }
+  }
+
+  // A reference's steps as paths of names and parts, one for each part a step may be.
+  private static List<List<String>> candidates(List<Step> steps) {
+    List<List<String>> paths = new ArrayList<>(List.of(new ArrayList<>()));
+    for (Step s : steps) {
+      List<List<String>> next = new ArrayList<>();
+      for (List<String> p : paths) {
+        if (s.token != null) {
+          List<String> q = new ArrayList<>(p);
+          q.add(unquote(s.token.getText()));
+          next.add(q);
+        } else {
+          for (String part : s.parts) {
+            List<String> q = new ArrayList<>(p);
+            q.add(part);
+            next.add(q);
+          }
+        }
+      }
+      paths = next;
+    }
+    return paths;
   }
 
   // The references the subscripts along a reference's own path hold.
