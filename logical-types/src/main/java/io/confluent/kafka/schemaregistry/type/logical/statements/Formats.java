@@ -233,15 +233,20 @@ public final class Formats {
         break;
       case ARRAY:
       case MULTISET:
-        refuseUnwritable(format, schema.getElementType(), named, within);
+        refuseUnwritable(format, schema.getElementType(), named, part(within, AlterAction.ELEMENT));
         break;
       case MAP:
-        refuseUnwritable(format, schema.getKeyType(), named, within);
-        refuseUnwritable(format, schema.getValueType(), named, within);
+        refuseUnwritable(format, schema.getKeyType(), named, part(within, AlterAction.KEY));
+        refuseUnwritable(format, schema.getValueType(), named, part(within, AlterAction.VALUE));
         break;
       default:
         break;
     }
+  }
+
+  // The path of a collection's elements, keys or values, as a path names them.
+  private static String part(String within, String part) {
+    return within == null ? null : within + "." + part;
   }
 
   /**
@@ -256,7 +261,16 @@ public final class Formats {
 
   /** The path of an attribute, or of a member, in the type of the attribute of a path. */
   static String joined(String under, String name) {
-    return under == null ? segment(name) : under + "." + segment(name);
+    return under == null ? segment(name) : under + "." + member(name);
+  }
+
+  /**
+   * A member's name within a path: quoted as {@link #segment} quotes it, and also where it is
+   * a word a path names a collection's elements, keys or values by.
+   */
+  static String member(String name) {
+    return name.equals(AlterAction.ELEMENT) || name.equals(AlterAction.KEY)
+        || name.equals(AlterAction.VALUE) ? "`" + name + "`" : segment(name);
   }
 
   /** A value as a statement gives it, quoted as a literal is: a quote in it is doubled. */
