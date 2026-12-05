@@ -138,11 +138,15 @@ public class LogicalTypeToAvroConverter {
           at = at.getField(part) != null ? at.getField(part).schema() : null;
           break;
         case ARRAY: {
-          // A map whose keys are no strings is an array of entries of a key and a value.
+          // A map whose keys are no strings is an array of entries of a key and a value; a
+          // multiset's, of its element as the key and its count.
           org.apache.avro.Schema element = notNull(at.getElementType());
-          at = "element".equals(part) ? element
-              : element.getType() == org.apache.avro.Schema.Type.RECORD
-                && element.getField(part) != null ? element.getField(part).schema() : null;
+          String step = !CommonConstants.FLINK_MULTISET_TYPE.equals(
+              at.getProp(CommonConstants.FLINK_TYPE)) ? part
+              : "element".equals(part) ? CommonConstants.KEY_FIELD : null;
+          at = "element".equals(step) ? element
+              : step != null && element.getType() == org.apache.avro.Schema.Type.RECORD
+                && element.getField(step) != null ? element.getField(step).schema() : null;
           break;
         }
         case MAP:

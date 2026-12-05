@@ -233,15 +233,20 @@ public final class Formats {
         break;
       case ARRAY:
       case MULTISET:
-        refuseUnwritable(format, schema.getElementType(), named, within);
+        refuseUnwritable(format, schema.getElementType(), named, part(within, AlterAction.ELEMENT));
         break;
       case MAP:
-        refuseUnwritable(format, schema.getKeyType(), named, within);
-        refuseUnwritable(format, schema.getValueType(), named, within);
+        refuseUnwritable(format, schema.getKeyType(), named, part(within, AlterAction.KEY));
+        refuseUnwritable(format, schema.getValueType(), named, part(within, AlterAction.VALUE));
         break;
       default:
         break;
     }
+  }
+
+  // The path of a collection's elements, keys or values, as a path names them.
+  private static String part(String within, String part) {
+    return within == null ? null : within + "." + part;
   }
 
   /**
