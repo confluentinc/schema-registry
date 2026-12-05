@@ -61,9 +61,10 @@ final class AvroTypeNames {
 
   private static final Pattern NAME_PART = Pattern.compile("[A-Za-z_][A-Za-z0-9_]*");
 
-  // How a type got its name: derived from its field, pinned by a param, or its own (a named
-  // type's, the root's).
-  enum Kind { DERIVED, PINNED, FIXED }
+  // How a type got its name: derived from its field, pinned by a param, derived under a type a
+  // param pins (which yields only to a name pinned or fixed), or its own (a named type's, the
+  // root's).
+  enum Kind { DERIVED, PINNED, INHERITED, FIXED }
 
   private static final class Site {
     // The name the walk asked for, and the one given, a suffix if it yielded
@@ -96,6 +97,8 @@ final class AvroTypeNames {
 
   // Walk state.
   private int pinnedDepth;
+  // The depth of each pin entered, innermost first: a type of that depth is the one it pins.
+  private Deque<Integer> pinnedAt = new ArrayDeque<>();
   private int depth;
   private final Map<String, Map<String, Object>> exceptionsByBase = new HashMap<>();
   // The exceptions each entered field or branch replaced, restored on exit: {base, previous}.
@@ -131,14 +134,17 @@ final class AvroTypeNames {
           && !mustYield.contains(e.getValue().get(0))) {
         continue;
       }
+      // A name derived under a pin stands, unless a name pinned or fixed is the same.
+      boolean explicit = e.getValue().stream().map(i -> sites.get(i).kind)
+          .anyMatch(k -> k == Kind.PINNED || k == Kind.FIXED);
       List<String> kept = new ArrayList<>();
       for (int i : e.getValue()) {
-        if (sites.get(i).kind != Kind.DERIVED) {
+        if (!yields(sites.get(i).kind, explicit)) {
           kept.add(body(i));
         }
       }
       for (int i : e.getValue()) {
-        if (sites.get(i).kind != Kind.DERIVED) {
+        if (!yields(sites.get(i).kind, explicit)) {
           continue;
         }
         String body = body(i);
@@ -168,6 +174,10 @@ final class AvroTypeNames {
     return next;
   }
 
+  private static boolean yields(Kind kind, boolean explicit) {
+    return kind == Kind.DERIVED || kind == Kind.INHERITED && explicit;
+  }
+
   private String body(int index) {
     Object type = sites.get(index).type;
     return type != null ? type.toString() : "#" + index;
@@ -176,7 +186,8 @@ final class AvroTypeNames {
   // The name a generated type takes: its own, or the suffix an earlier pass gave it.
   String allocate(String name, Kind kind) {
     int index = sites.size();
-    Kind effective = kind == Kind.DERIVED && pinnedDepth > 0 ? Kind.PINNED : kind;
+    Kind effective = kind != Kind.DERIVED || pinnedDepth == 0 ? kind
+        : pinnedAt.peek() == depth ? Kind.PINNED : Kind.INHERITED;
     String result = name;
     String suffix = renamed.get(index);
     // Under a type renamed since, a type's name derives from the new one and stands.
@@ -269,6 +280,7 @@ final class AvroTypeNames {
     String base = pin != null ? pin : rowName + "_" + fieldName;
     if (pin != null) {
       pinnedDepth++;
+      pinnedAt.push(depth);
     }
     putExceptions(base, params);
     return base;
@@ -303,6 +315,7 @@ final class AvroTypeNames {
     restoreExceptions(params);
     if (params.containsKey(NAME)) {
       pinnedDepth--;
+      pinnedAt.pop();
     }
   }
 
@@ -313,6 +326,7 @@ final class AvroTypeNames {
     String base = pin != null ? pin : derived;
     if (pin != null) {
       pinnedDepth++;
+      pinnedAt.push(depth);
     }
     putExceptions(base, params);
     return base;
@@ -323,17 +337,21 @@ final class AvroTypeNames {
     restoreExceptions(params);
     if (params.containsKey(NAME)) {
       pinnedDepth--;
+      pinnedAt.pop();
     }
   }
 
   // The walk state a declared named type's names are made apart from, restored after it.
   static final class Saved {
     private final int pinnedDepth;
+    private final Deque<Integer> pinnedAt;
     private final int depth;
     private final Map<String, Map<String, Object>> exceptions;
 
-    private Saved(int pinnedDepth, int depth, Map<String, Map<String, Object>> exceptions) {
+    private Saved(int pinnedDepth, Deque<Integer> pinnedAt, int depth,
+        Map<String, Map<String, Object>> exceptions) {
       this.pinnedDepth = pinnedDepth;
+      this.pinnedAt = pinnedAt;
       this.depth = depth;
       this.exceptions = exceptions;
     }
@@ -341,8 +359,10 @@ final class AvroTypeNames {
 
   // A declared named type's names are its own; no field's base or pin reaches into it.
   Saved enterNamedType() {
-    final Saved saved = new Saved(pinnedDepth, depth, new HashMap<>(exceptionsByBase));
+    final Saved saved = new Saved(pinnedDepth, pinnedAt, depth,
+        new HashMap<>(exceptionsByBase));
     pinnedDepth = 0;
+    pinnedAt = new ArrayDeque<>();
     depth = 0;
     exceptionsByBase.clear();
     return saved;
@@ -350,6 +370,7 @@ final class AvroTypeNames {
 
   void exitNamedType(Saved saved) {
     pinnedDepth = saved.pinnedDepth;
+    pinnedAt = saved.pinnedAt;
     depth = saved.depth;
     exceptionsByBase.clear();
     exceptionsByBase.putAll(saved.exceptions);
@@ -368,12 +389,14 @@ final class AvroTypeNames {
       return base + suffix;
     }
     pinnedDepth++;
+    pinnedAt.push(depth);
     return pin;
   }
 
   void exitMapPart(String base, String suffix) {
     if (mapPin(base, suffix) != null) {
       pinnedDepth--;
+      pinnedAt.pop();
     }
   }
 

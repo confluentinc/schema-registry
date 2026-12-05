@@ -26,6 +26,7 @@ import io.confluent.kafka.schemaregistry.type.logical.constraint.ConstraintToCel
 import io.confluent.kafka.schemaregistry.type.logical.constraint.ConstraintValidationContext;
 import io.confluent.kafka.schemaregistry.type.logical.generated.LogicalTypesParser;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -109,6 +110,234 @@ public final class Constraints {
       }
     }
     return sb.toString();
+  }
+
+  /**
+   * In a path given to {@link #uses} or {@link #renamePath}: the elements of an ARRAY or MULTISET,
+   * the keys and the values of a MAP. Any other part is an attribute's name, whatever it is.
+   */
+  public static final String ELEMENTS = "\u0000element";
+  public static final String KEYS = "\u0000key";
+  public static final String VALUES = "\u0000value";
+
+  /**
+   * Whether a constraint reads the attribute at a path: the names from a column down, a
+   * collection's part as {@link #ELEMENTS}, {@link #KEYS} or {@link #VALUES}, which a reference
+   * reaches by a subscript (elements, values) or through a macro's variable (elements, keys). A
+   * reference to it or to what is within it reads it.
+   */
+  public static boolean uses(String sql, List<String> path) {
+    for (List<Step> ref : references(sql)) {
+      if (reaches(ref, path)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // A constraint's SQL with the attribute at a path, as uses() names it, renamed.
+  public static String renamePath(String sql, List<String> path, String to) {
+    String name = bare(to) ? to : TypeScripts.quote(to);
+    Map<Integer, Token> renamed = new LinkedHashMap<>();
+    for (List<Step> ref : references(sql)) {
+      if (reaches(ref, path)) {
+        Token token = ref.get(path.size() - 1).token;
+        renamed.put(token.getStartIndex(), token);
+      }
+    }
+    List<Token> tokens = new ArrayList<>(renamed.values());
+    // From the end, so that earlier offsets still hold; token indexes count code points.
+    tokens.sort((x, y) -> Integer.compare(y.getStartIndex(), x.getStartIndex()));
+    StringBuilder sb = new StringBuilder(sql);
+    for (Token ref : tokens) {
+      sb.replace(sql.offsetByCodePoints(0, ref.getStartIndex()),
+          sql.offsetByCodePoints(0, ref.getStopIndex() + 1), name);
+    }
+    return sb.toString();
+  }
+
+  // One step of a reference: a name, or a part of a collection it goes into.
+  private static final class Step {
+    private final Token token;
+    // The parts it may be: none for a name; elements or values for a subscript; elements or
+    // keys for a macro's variable.
+    private final Set<String> parts;
+
+    private Step(Token token, Set<String> parts) {
+      this.token = token;
+      this.parts = parts;
+    }
+  }
+
+  private static final Set<String> SUBSCRIPT = Set.of(ELEMENTS, VALUES);
+  private static final Set<String> VARIABLE = Set.of(ELEMENTS, KEYS);
+
+  // Whether a reference goes through a path.
+  private static boolean reaches(List<Step> ref, List<String> path) {
+    if (ref.size() < path.size()) {
+      return false;
+    }
+    for (int i = 0; i < path.size(); i++) {
+      Step step = ref.get(i);
+      String part = path.get(i);
+      boolean collection = part.equals(ELEMENTS) || part.equals(KEYS) || part.equals(VALUES);
+      if (collection ? !step.parts.contains(part)
+          : step.token == null || !unquote(step.token.getText()).equals(part)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /**
+   * What a constraint reads attributes of through an expression a path is not followed into, a
+   * field or a subscript of a ROW or collection it computes, as {@code (COALESCE(r.s, r.s)).a},
+   * or a macro's variable over one: the references within that expression, each by its names
+   * up to a collection's part. What is below one may be read, which is not known.
+   */
+  public static Set<List<String>> unfollowed(String sql) {
+    Set<List<String>> refs = new HashSet<>();
+    references(parse(sql), Map.of(), new ArrayList<>(), refs);
+    return refs;
+  }
+
+  // Each column reference as its steps; one through a macro's variable goes through the
+  // collection it ranges over.
+  private static List<List<Step>> references(String sql) {
+    List<List<Step>> refs = new ArrayList<>();
+    references(parse(sql), Map.of(), refs, new HashSet<>());
+    return refs;
+  }
+
+  // bound: each variable an enclosing macro binds, to the steps it stands for; null where its
+  // collection is no column reference. unfollowed: what is read through one that is not.
+  private static void references(ParseTree tree, Map<String, List<Step>> bound,
+      List<List<Step>> refs, Set<List<String>> unfollowed) {
+    List<LogicalTypesParser.Check_exprContext> args = macroArgs(tree);
+    if (args != null) {
+      references(args.get(0), bound, refs, unfollowed);
+      Map<String, List<Step>> inner = new HashMap<>(bound);
+      List<Step> over = steps(args.get(0), bound);
+      if (over != null) {
+        over = new ArrayList<>(over);
+        over.add(new Step(null, VARIABLE));
+      } else {
+        namesIn(args.get(0), bound, unfollowed);
+      }
+      inner.put(args.get(1).getText(), over);
+      references(args.get(2), inner, refs, unfollowed);
+      return;
+    }
+    if (tree instanceof LogicalTypesParser.ColumnrefContext
+        || tree instanceof LogicalTypesParser.CheckParenContext
+          && ((LogicalTypesParser.CheckParenContext) tree).indirection() != null) {
+      List<Step> steps = steps(tree, bound);
+      if (steps != null) {
+        refs.add(steps);
+      } else if (tree instanceof LogicalTypesParser.CheckParenContext) {
+        namesIn(((LogicalTypesParser.CheckParenContext) tree).check_expr(), bound, unfollowed);
+      }
+    }
+    for (int i = 0; i < tree.getChildCount(); i++) {
+      references(tree.getChild(i), bound, refs, unfollowed);
+    }
+  }
+
+  // The references an expression holds, each by its names up to a collection's part: a
+  // variable's by the reference it ranges over.
+  private static void namesIn(ParseTree tree, Map<String, List<Step>> bound,
+      Set<List<String>> names) {
+    // A CASE is one of its results: what its conditions read is read, as by any reference.
+    if (tree instanceof LogicalTypesParser.Case_exprContext) {
+      LogicalTypesParser.Case_exprContext c = (LogicalTypesParser.Case_exprContext) tree;
+      for (LogicalTypesParser.When_clauseContext w : c.when_clause()) {
+        namesIn(w.check_expr(1), bound, names);
+      }
+      if (c.ELSE() != null) {
+        namesIn(c.check_expr(c.check_expr().size() - 1), bound, names);
+      }
+      return;
+    }
+    if (tree instanceof LogicalTypesParser.ColumnrefContext
+        || tree instanceof LogicalTypesParser.CheckParenContext
+          && ((LogicalTypesParser.CheckParenContext) tree).indirection() != null) {
+      List<Step> steps = steps(tree, bound);
+      if (steps != null) {
+        List<String> path = new ArrayList<>();
+        for (Step s : steps) {
+          if (s.token == null) {
+            break;
+          }
+          path.add(unquote(s.token.getText()));
+        }
+        // Whole, as (r).s is r.s: not its base too, only what its subscripts read.
+        names.add(path);
+        subscriptsIn(tree, bound, names);
+        return;
+      }
+    }
+    for (int i = 0; i < tree.getChildCount(); i++) {
+      namesIn(tree.getChild(i), bound, names);
+    }
+  }
+
+  // The references the subscripts along a reference's own path hold.
+  private static void subscriptsIn(ParseTree tree, Map<String, List<Step>> bound,
+      Set<List<String>> names) {
+    ParseTree node = tree;
+    while (node.getChildCount() == 1 && !(node instanceof LogicalTypesParser.ColumnrefContext)) {
+      node = node.getChild(0);
+    }
+    LogicalTypesParser.IndirectionContext indirection = null;
+    if (node instanceof LogicalTypesParser.ColumnrefContext) {
+      indirection = ((LogicalTypesParser.ColumnrefContext) node).indirection();
+    } else if (node instanceof LogicalTypesParser.CheckParenContext) {
+      subscriptsIn(((LogicalTypesParser.CheckParenContext) node).check_expr(), bound, names);
+      indirection = ((LogicalTypesParser.CheckParenContext) node).indirection();
+    }
+    if (indirection != null) {
+      namesIn(indirection, bound, names);
+    }
+  }
+
+  // The steps of an expression that is a column reference, bracketed or not, with what follows
+  // it: a variable's, then its own. Null for any other expression, or a variable of no column.
+  private static List<Step> steps(ParseTree tree, Map<String, List<Step>> bound) {
+    ParseTree node = tree;
+    while (node.getChildCount() == 1 && !(node instanceof LogicalTypesParser.ColumnrefContext)) {
+      node = node.getChild(0);
+    }
+    List<Step> steps;
+    LogicalTypesParser.IndirectionContext indirection;
+    if (node instanceof LogicalTypesParser.ColumnrefContext) {
+      LogicalTypesParser.ColumnrefContext ref = (LogicalTypesParser.ColumnrefContext) node;
+      String first = unquote(ref.colid().getText());
+      if (bound.containsKey(first)) {
+        if (bound.get(first) == null) {
+          return null;
+        }
+        steps = new ArrayList<>(bound.get(first));
+      } else {
+        steps = new ArrayList<>(List.of(new Step(ref.colid().getStart(), Set.of())));
+      }
+      indirection = ref.indirection();
+    } else if (node instanceof LogicalTypesParser.CheckParenContext) {
+      LogicalTypesParser.CheckParenContext paren = (LogicalTypesParser.CheckParenContext) node;
+      steps = steps(paren.check_expr(), bound);
+      if (steps == null) {
+        return null;
+      }
+      indirection = paren.indirection();
+    } else {
+      return null;
+    }
+    if (indirection != null) {
+      for (LogicalTypesParser.Indirection_elContext el : indirection.indirection_el()) {
+        steps.add(el.colid() != null ? new Step(el.colid().getStart(), Set.of())
+            : new Step(null, SUBSCRIPT));
+      }
+    }
+    return steps;
   }
 
   // Whether a name reads back as itself unquoted, which a reserved word such as dec does not.
