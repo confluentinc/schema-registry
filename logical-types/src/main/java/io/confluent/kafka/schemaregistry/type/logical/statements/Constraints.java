@@ -247,6 +247,17 @@ public final class Constraints {
   // variable's by the reference it ranges over.
   private static void namesIn(ParseTree tree, Map<String, List<Step>> bound,
       Set<List<String>> names) {
+    // A CASE is one of its results: what its conditions read is read, as by any reference.
+    if (tree instanceof LogicalTypesParser.Case_exprContext) {
+      LogicalTypesParser.Case_exprContext c = (LogicalTypesParser.Case_exprContext) tree;
+      for (LogicalTypesParser.When_clauseContext w : c.when_clause()) {
+        namesIn(w.check_expr(1), bound, names);
+      }
+      if (c.ELSE() != null) {
+        namesIn(c.check_expr(c.check_expr().size() - 1), bound, names);
+      }
+      return;
+    }
     if (tree instanceof LogicalTypesParser.ColumnrefContext
         || tree instanceof LogicalTypesParser.CheckParenContext
           && ((LogicalTypesParser.CheckParenContext) tree).indirection() != null) {

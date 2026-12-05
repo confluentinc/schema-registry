@@ -718,7 +718,7 @@ class TypeAlterNestedPathTest {
     create("nvl", format, "(id INT NOT NULL, r ROW(value INT, other INT) CHECK (r.value > 0))");
     assertThatThrownBy(() -> registry.alter("nvl", new DropAttribute(R, "value", false)))
         .isInstanceOf(TypeRefusedException.class)
-        .hasMessageContaining("Attribute r.value is used by constraint");
+        .hasMessageContaining("Attribute r.`value` is used by constraint");
     if (format == SchemaType.JSON) {
       return;
     }
@@ -756,7 +756,8 @@ class TypeAlterNestedPathTest {
     assertThatThrownBy(() -> registry.alter("nas", new AlterAttributeType("e",
         "ROW(x INT WITH ('avro.aliases' = 'y'), y INT WITH ('avro.aliases' = 'x'))")))
         .isInstanceOf(TypeRefusedException.class)
-        .hasMessageContaining("would read another attribute's values");
+        .hasMessage("Attribute e.x cannot have the alias y: it names another attribute beside "
+            + "it, whose data Avro would read as this one's; give it another alias, or none");
   }
 
   // A Protobuf UNION within a ROW given a plain type, then another action in the column.
@@ -1089,7 +1090,8 @@ class TypeAlterNestedPathTest {
       assertThatThrownBy(() -> registry.alter(s, new AlterAttributeType(List.of("d"), "e",
           "ROW(x INT WITH ('avro.aliases' = 'y'), y INT WITH ('avro.aliases' = 'x'))"), then))
           .isInstanceOf(TypeRefusedException.class)
-          .hasMessageContaining("would read another attribute's values");
+          .hasMessageMatching("Attribute d\\.e\\.[xy] cannot have the alias [xy]: it names "
+              + "another attribute beside it, .*");
     }
   }
 
@@ -1139,5 +1141,94 @@ class TypeAlterNestedPathTest {
         .isInstanceOf(TypeRefusedException.class)
         .hasMessage("Attribute lf of type ttop is of type tleaf, whose attributes are altered as "
             + "that type's");
+  }
+  // An alias a statement gives that names another attribute beside it, then or by the end of
+  // the statement, is refused, at the top as within.
+  @Test
+  void anAliasGivenThatNamesAnotherAttributeIsRefused() {
+    create("nan2", SchemaType.AVRO, BODY);
+    assertThatThrownBy(() -> registry.alter("nan2",
+        new AddAttribute(R, "y", "INT WITH ('avro.aliases' = 'q')", null),
+        new AddAttribute(R, "q", "INT", null)))
+        .isInstanceOf(TypeRefusedException.class)
+        .hasMessage("Attribute r.y cannot have the alias q: it names another attribute beside "
+            + "it, whose data Avro would read as this one's; give it another alias, or none");
+    assertThatThrownBy(() -> registry.alter("nan2",
+        new AddAttribute(R, "y", "INT WITH ('avro.aliases' = 'a')", null)))
+        .isInstanceOf(TypeRefusedException.class)
+        .hasMessageStartingWith("Attribute r.y cannot have the alias a:");
+    assertThatThrownBy(() -> registry.alter("nan2",
+        new AddAttribute("y", "INT WITH ('avro.aliases' = 'r')")))
+        .isInstanceOf(TypeRefusedException.class)
+        .hasMessageStartingWith("Attribute y cannot have the alias r:");
+    assertThat(version("nan2")).isEqualTo(1);
+  }
+
+  // A union given a type twice in one statement keeps the numbers the first gave its branches,
+  // and no new branch takes one: at the top as within.
+  @Test
+  void aUnionGivenATypeTwiceKeepsTheNumbersTheFirstGave() {
+    create("nut", SchemaType.PROTOBUF, "(id INT NOT NULL, mv MAP<STRING, UNION(vi INT, "
+        + "vs STRING)>, lu ARRAY<UNION(p INT, q STRING)>, r ROW(a INT, u UNION(x INT, y STRING)))");
+    registry.alter("nut",
+        new AlterAttributeType("mv", "MAP<STRING, UNION(vi INT, vs STRING, vb BOOLEAN)>"),
+        new AlterAttributeType("mv", "MAP<STRING, UNION(vi INT, vs STRING, vb BOOLEAN, "
+            + "vd DOUBLE)>"),
+        new AlterAttributeType("lu", "ARRAY<UNION(p INT, q STRING, b BOOLEAN)>"),
+        new AlterAttributeType("lu", "ARRAY<UNION(p INT, q STRING, b BOOLEAN, d DOUBLE)>"),
+        new AlterAttributeType("r", "ROW(a INT, u UNION(x INT, y STRING, b BOOLEAN))"),
+        new AlterAttributeType("r", "ROW(a INT, u UNION(x INT, y STRING, b BOOLEAN, "
+            + "d DOUBLE))"));
+    assertThat(version("nut")).isEqualTo(2);
+  }
+
+  // A ROW read only in a CASE condition of such a CHECK is free: its references are followed.
+  @Test
+  void aCaseConditionDoesNotBlockWhatIsBelowIt() {
+    create("ncc", SchemaType.AVRO, "(id INT NOT NULL, s ROW(t ROW(a INT, b INT), z INT), "
+        + "q ROW(a INT, b INT), "
+        + "CONSTRAINT k CHECK ((CASE WHEN s.t IS NOT NULL THEN q ELSE q END).b > 0))");
+    registry.alter("ncc", new DropAttribute(List.of("s", "t"), "b", false));
+    assertThatThrownBy(() -> registry.alter("ncc", new DropAttribute(List.of("q"), "a", false)))
+        .isInstanceOf(TypeRefusedException.class)
+        .hasMessageContaining("constraint k, which reads q through an expression");
+  }
+
+  // Under a renamed holder, a new Avro record takes a suffix where its name is a renamed one's.
+  @Test
+  void aRecordAddedUnderARenamedHolderTakesASuffix() throws Exception {
+    create("nrh", SchemaType.AVRO, "(id INT NOT NULL, r ROW(x INT, s ROW(a INT)))");
+    registry.alter("nrh", new RenameAttribute("r", "r2"),
+        new RenameAttribute(List.of("r2"), "s", "s2"));
+    registry.alter("nrh", new AddAttribute(List.of("r2"), "s", "ROW(z INT)", null));
+    assertThat(record("nrh", "r2", "s2")).isEqualTo("nrh_r_s");
+    assertThat(record("nrh", "r2", "s")).isEqualTo("nrh_r_s_2");
+  }
+
+  // A member named as a collection's part is a member: in a path refusals tell, and where it
+  // is dropped before its holder is given a collection type.
+  @ParameterizedTest
+  @EnumSource(value = SchemaType.class, names = {"AVRO", "PROTOBUF"})
+  void aMemberNamedAsAPartIsAMember(SchemaType format) {
+    create("nme", format, "(id INT NOT NULL, r ROW(element ROW(x INT, y INT), z INT))");
+    assertThatThrownBy(() -> registry.alter("nme",
+        new DropAttribute(List.of("r", "element"), "nope", false)))
+        .isInstanceOf(TypeRefusedException.class)
+        .hasMessage("Type nme has no attribute r.`element`.nope");
+    registry.alter("nme", new DropAttribute(List.of("r", "element"), "x", false),
+        new AlterAttributeType("r", "ARRAY<ROW(x INT)>"));
+    assertThat(at("nme", "r").getType()).isEqualTo(Schema.Type.ARRAY);
+  }
+
+  // A referred type in a context of its own is named by that context too.
+  @Test
+  void aReferredTypeInAContextIsNamedByIt() {
+    registry.create(":.c2:ot", "ot", SchemaType.AVRO, BodyKind.STRUCT, "(x INT)");
+    registry.create(":.c2:tt", "tt", SchemaType.AVRO, BodyKind.STRUCT, "(z INT, o ot)");
+    assertThatThrownBy(() -> registry.alter(":.c2:tt", new AddAttribute(List.of("o"), "y",
+        "INT", null)))
+        .isInstanceOf(TypeRefusedException.class)
+        .hasMessage("Attribute o of type :.c2:tt is of type :.c2:ot, whose attributes are "
+            + "altered as that type's");
   }
 }

@@ -103,6 +103,43 @@ final class ColumnIds {
       return nameFrom(steps(path), 0);
     }
 
+    /** The attribute at a path as refusals tell it: a collection's part by its word. */
+    String told(List<Integer> path) {
+      StringBuilder told = new StringBuilder();
+      Schema s = type.getRootSchema();
+      for (int step : path) {
+        s = resolved(s, type);
+        if (s == null) {
+          break;
+        }
+        String part;
+        boolean member = true;
+        switch (s.getType()) {
+          case STRUCT:
+            part = s.getFields().get(step).getName();
+            s = s.getFields().get(step).getSchema();
+            break;
+          case UNION:
+            part = s.getBranches().get(step).getName();
+            s = s.getBranches().get(step).getSchema();
+            break;
+          case MAP:
+            part = step == 0 ? AlterAction.KEY : AlterAction.VALUE;
+            member = false;
+            s = step == 0 ? s.getKeyType() : s.getValueType();
+            break;
+          default:
+            part = AlterAction.ELEMENT;
+            member = false;
+            s = s.getElementType();
+            break;
+        }
+        told.append(told.length() == 0 ? Formats.segment(part)
+            : "." + (member ? Formats.member(part) : part));
+      }
+      return told.toString();
+    }
+
     /**
      * The attribute at a path by its names in the deepest use on the path of a type known by
      * one of {@code names}, or null if it is in none.
@@ -654,13 +691,13 @@ final class ColumnIds {
         case ARRAY:
         case MULTISET:
           continued(now.getElementType(), append(nowPath, 0), was.getElementType(),
-              append(wasPath, 0), named(at, AlterAction.ELEMENT));
+              append(wasPath, 0), named(at, Constraints.ELEMENTS));
           break;
         case MAP:
           continued(now.getKeyType(), append(nowPath, 0), was.getKeyType(),
-              append(wasPath, 0), named(at, AlterAction.KEY));
+              append(wasPath, 0), named(at, Constraints.KEYS));
           continued(now.getValueType(), append(nowPath, 1), was.getValueType(),
-              append(wasPath, 1), named(at, AlterAction.VALUE));
+              append(wasPath, 1), named(at, Constraints.VALUES));
           break;
         default:
           break;
