@@ -111,6 +111,90 @@ public final class Constraints {
     return sb.toString();
   }
 
+  /**
+   * Whether a constraint reads the attribute at a path: the names from a column down, a
+   * collection's part as {@code element}, {@code key} or {@code value}, which a reference
+   * reaches by a subscript. A reference to it or to what is within it reads it.
+   */
+  public static boolean uses(String sql, List<String> path) {
+    for (List<Token> ref : references(sql)) {
+      if (reaches(ref, path)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // A constraint's SQL with the attribute at a path, as uses() names it, renamed.
+  public static String renamePath(String sql, List<String> path, String to) {
+    String name = bare(to) ? to : TypeScripts.quote(to);
+    List<Token> renamed = new ArrayList<>();
+    for (List<Token> ref : references(sql)) {
+      if (reaches(ref, path)) {
+        renamed.add(ref.get(path.size() - 1));
+      }
+    }
+    StringBuilder sb = new StringBuilder(sql);
+    // From the end, so that earlier offsets still hold; token indexes count code points.
+    renamed.sort((x, y) -> Integer.compare(y.getStartIndex(), x.getStartIndex()));
+    for (Token ref : renamed) {
+      sb.replace(sql.offsetByCodePoints(0, ref.getStartIndex()),
+          sql.offsetByCodePoints(0, ref.getStopIndex() + 1), name);
+    }
+    return sb.toString();
+  }
+
+  // Whether a reference, a name or a subscript (null) at each step, goes through a path.
+  private static boolean reaches(List<Token> ref, List<String> path) {
+    if (ref.size() < path.size()) {
+      return false;
+    }
+    for (int i = 0; i < path.size(); i++) {
+      Token step = ref.get(i);
+      String part = path.get(i);
+      boolean collection = i > 0 && (part.equals(AlterAction.ELEMENT)
+          || part.equals(AlterAction.KEY) || part.equals(AlterAction.VALUE));
+      if (step == null ? !collection : collection || !unquote(step.getText()).equals(part)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  // Each column reference as its steps: the column's name, then a name or a subscript (null).
+  private static List<List<Token>> references(String sql) {
+    List<List<Token>> refs = new ArrayList<>();
+    references(parse(sql), Set.of(), refs);
+    return refs;
+  }
+
+  private static void references(ParseTree tree, Set<String> bound, List<List<Token>> refs) {
+    List<LogicalTypesParser.Check_exprContext> args = macroArgs(tree);
+    if (args != null) {
+      references(args.get(0), bound, refs);
+      Set<String> inner = new HashSet<>(bound);
+      inner.add(args.get(1).getText());
+      references(args.get(2), inner, refs);
+      return;
+    }
+    if (tree instanceof LogicalTypesParser.ColumnrefContext) {
+      LogicalTypesParser.ColumnrefContext ref = (LogicalTypesParser.ColumnrefContext) tree;
+      if (!bound.contains(unquote(ref.colid().getText()))) {
+        List<Token> steps = new ArrayList<>();
+        steps.add(ref.colid().getStart());
+        if (ref.indirection() != null) {
+          for (LogicalTypesParser.Indirection_elContext el : ref.indirection().indirection_el()) {
+            steps.add(el.colid() != null ? el.colid().getStart() : null);
+          }
+        }
+        refs.add(steps);
+      }
+    }
+    for (int i = 0; i < tree.getChildCount(); i++) {
+      references(tree.getChild(i), bound, refs);
+    }
+  }
+
   // Whether a name reads back as itself unquoted, which a reserved word such as dec does not.
   private static boolean bare(String name) {
     if (!name.matches("[A-Za-z_][A-Za-z0-9_]*")) {

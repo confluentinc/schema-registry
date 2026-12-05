@@ -23,6 +23,7 @@ import com.google.protobuf.Descriptors.Descriptor;
 import io.confluent.kafka.schemaregistry.client.rest.entities.ProvenanceField;
 import io.confluent.kafka.schemaregistry.client.rest.entities.ProvenanceVersion;
 import io.confluent.kafka.schemaregistry.protobuf.ProtobufSchema;
+import io.confluent.kafka.schemaregistry.type.logical.LogicalTypeToDdlConverter;
 import io.confluent.kafka.schemaregistry.type.logical.Schema;
 import io.confluent.kafka.schemaregistry.type.logical.SchemaType;
 import io.confluent.kafka.schemaregistry.type.logical.statements.AlterAction.AddAttribute;
@@ -245,7 +246,8 @@ class TypeAlterNestedPathTest {
     assertThatThrownBy(() -> registry.alter("nr",
         new AddAttribute(List.of("m", AlterAction.KEY), "c", "INT", null)))
         .isInstanceOf(TypeRefusedException.class)
-        .hasMessage("Attribute m.key of type nr is not a ROW, so it has no attributes");
+        .hasMessage("The keys of attribute m of type nr are not ROWs, so they have no "
+            + "attributes");
     // Another type's attributes are altered as that type's.
     assertThatThrownBy(() -> registry.alter("nr",
         new AddAttribute(List.of("ref"), "c", "INT", null)))
@@ -427,5 +429,256 @@ class TypeAlterNestedPathTest {
     registry.alter("nrf", new RenameAttribute(R, "a", "z"), new RenameAttribute("r", "r2"),
         new RenameAttribute(List.of("r2"), "b", "y"));
     assertThat(names("nrf", "r2")).containsExactly("z", "y");
+  }
+
+  private String ddl(String subject) {
+    return LogicalTypeToDdlConverter.toDdl(
+        registry.logicalType(subject, registry.latest(subject)), true);
+  }
+
+  // A Protobuf text without the metadata options, one space between its words.
+  private String text(String subject) {
+    String t = registry.schema(subject).canonicalString();
+    return !t.startsWith("syntax") ? t
+        : t.replaceAll("(?s) \\[\\(confluent\\.field_meta\\) = \\{\\s*params: \\[.*?\\]\\s*\\}\\]", "")
+          .replaceAll("\\s+", " ");
+  }
+
+  private static final String TWO = "(id INT NOT NULL, r ROW(a INT, b INT), "
+      + "d ROW(s ROW(v INT, w INT), t INT), t INT)";
+  private static final List<String> D = List.of("d");
+  private static final List<String> DS = List.of("d", "s");
+
+  // A name renamed away and dropped is not given to another attribute in the statement, by the
+  // name it is stored under either: as for the type's own attributes.
+  @ParameterizedTest
+  @EnumSource(value = SchemaType.class, names = {"AVRO", "PROTOBUF"})
+  void aNameRenamedAwayAndDroppedIsNotGivenAgainInTheStatement(SchemaType format) {
+    create("ndg", format, TWO);
+    assertThatThrownBy(() -> registry.alter("ndg", new RenameAttribute("t", "u"),
+        new DropAttribute("u", false), new AddAttribute("t", "BIGINT")))
+        .hasMessageContaining("is dropped by this statement");
+    assertThatThrownBy(() -> registry.alter("ndg", new RenameAttribute(R, "a", "z"),
+        new DropAttribute(R, "z", false), new AddAttribute(R, "a", "BIGINT", null)))
+        .isInstanceOf(TypeRefusedException.class)
+        .hasMessage("Attribute r.a is dropped by this statement, so its name cannot be given to "
+            + "another attribute in it; use two statements");
+    assertThatThrownBy(() -> registry.alter("ndg", new RenameAttribute(R, "a", "y"),
+        new AddAttribute(R, "a", "INT", null), new DropAttribute(R, "y", false)))
+        .isInstanceOf(TypeRefusedException.class)
+        .hasMessage("Attribute r.a is dropped by this statement, so its name cannot be given to "
+            + "another attribute in it; use two statements");
+    assertThat(version("ndg")).isEqualTo(1);
+  }
+
+  // A ROW given a type in the statement that dropped or renamed an attribute within it does
+  // not give the name again, nor say the renamed one anew; nor does an attribute added within
+  // give one a type the statement gave the ROW left out.
+  @ParameterizedTest
+  @EnumSource(SchemaType.class)
+  void aRowGivenATypeDoesNotGiveANameDroppedWithinItAgain(SchemaType format) {
+    create("ngt", format, TWO);
+    assertThatThrownBy(() -> registry.alter("ngt", new DropAttribute(DS, "v", false),
+        new AlterAttributeType(D, "s", "ROW(v BIGINT, w INT)")))
+        .isInstanceOf(TypeRefusedException.class)
+        .hasMessage("Attribute d.s.v is dropped by this statement, so its name cannot be given "
+            + "to another attribute in it; use two statements");
+    assertThatThrownBy(() -> registry.alter("ngt",
+        new AlterAttributeType("r", "ROW(a INT)"), new AddAttribute(R, "b", "INT", null)))
+        .isInstanceOf(TypeRefusedException.class)
+        .hasMessage("Attribute r.b is dropped by this statement, so its name cannot be given "
+            + "to another attribute in it; use two statements");
+    if (format != SchemaType.JSON) {
+      assertThatThrownBy(() -> registry.alter("ngt", new RenameAttribute(DS, "v", "v2"),
+          new AlterAttributeType(D, "s", "ROW(v2 INT, w INT)")))
+          .isInstanceOf(TypeRefusedException.class)
+          .hasMessage("Attribute d.s.v2 is renamed by this statement, so d.s cannot be given a "
+              + "type in it: the type would say the attribute anew; use two statements");
+    }
+    assertThat(version("ngt")).isEqualTo(1);
+  }
+
+  // A Protobuf number is not said for an attribute added within another: it takes the next
+  // number its message has free, as a member new to a type given anew does.
+  @Test
+  void aNumberIsNotSaidForAnAttributeAddedWithin() {
+    create("nnum", SchemaType.PROTOBUF, TWO);
+    for (String number : List.of("7", "2")) {
+      assertThatThrownBy(() -> registry.alter("nnum", new AddAttribute(R, "c",
+          "INT WITH ('protobuf.field.number' = '" + number + "')", null)))
+          .isInstanceOf(TypeRefusedException.class)
+          .hasMessage("Attribute r.c cannot be given a Protobuf field number: an attribute "
+              + "added within another takes the next number its message has free; give it "
+              + "none");
+    }
+    assertThatThrownBy(() -> registry.alter("nnum",
+        new AddAttribute(R, "c", "ROW(x INT WITH ('protobuf.field.number' = '9'))", null)))
+        .isInstanceOf(TypeRefusedException.class)
+        .hasMessageContaining("cannot be given the Protobuf field number 9");
+    assertThat(version("nnum")).isEqualTo(1);
+    // Numbers said in an attribute added at the top stay through an action within it.
+    registry.alter("nnum",
+        new AddAttribute("n", "ROW(x INT WITH ('protobuf.field.number' = '5'), y INT)"),
+        new AddAttribute(List.of("n"), "z", "INT", null));
+    assertThat(text("nnum")).contains("int32 x = 5;");
+    assertThat(names("nnum", "n")).containsExactly("x", "y", "z");
+  }
+
+  // RENAME a TO z, ADD a: z is the attribute a was and a is new, as in the type itself.
+  @ParameterizedTest
+  @EnumSource(value = SchemaType.class, names = {"AVRO", "PROTOBUF"})
+  void aRenameThenAnAddOfTheOldNameWithin(SchemaType format) throws Exception {
+    create("nra", format, BODY);
+    int a = pid("nra", "r", "a");
+    int x = pid("nra", "l", AlterAction.ELEMENT, "x");
+    registry.alter("nra", new RenameAttribute(R, "a", "z"), new AddAttribute(R, "a", "INT", null),
+        new RenameAttribute(L, "x", "x2"), new AddAttribute(L, "x", "STRING", null));
+    assertThat(names("nra", "r")).containsExactly("z", "b", "a");
+    assertThat(pid("nra", "r", "z")).isEqualTo(a);
+    assertThat(pid("nra", "r", "a")).isNotEqualTo(a);
+    assertThat(pid("nra", "l", AlterAction.ELEMENT, "x2")).isEqualTo(x);
+    if (format == SchemaType.PROTOBUF) {
+      assertThat(numbers("nra", "RRow")).isEqualTo("z=1 b=2 a=3");
+    } else {
+      assertThat(at("nra", "r").getField("a").getAliases()).isEmpty();
+      assertThat(at("nra", "r").getField("z").getAliases()).containsExactly("a");
+    }
+  }
+
+  // An attribute added under a name a dropped or renamed one had is new: an enum is its own.
+  @Test
+  void anEnumAddedUnderANameOneHadIsItsOwn() {
+    create("nen", SchemaType.PROTOBUF,
+        "(id INT NOT NULL, d ROW(e ENUM('A', 'B'), f ENUM('A', 'B'), t INT))");
+    registry.alter("nen", new DropAttribute(D, "e", false));
+    registry.alter("nen", new AddAttribute(D, "e", "ENUM('X', 'Y')", null));
+    registry.alter("nen", new RenameAttribute(D, "f", "g"));
+    registry.alter("nen", new AddAttribute(D, "f", "ENUM('X', 'Y')", null));
+    assertThat(version("nen")).isEqualTo(5);
+  }
+
+  // Several actions within one Protobuf ROW in a statement take numbers that do not clash: a
+  // UNION added, then another attribute or branch; a retype that adds a member, then an action
+  // within the column.
+  @Test
+  void actionsWithinOneProtobufRowTakeNumbersThatDoNotClash() {
+    String body = "(id INT NOT NULL, r ROW(a INT, u UNION(x INT, y STRING)), t INT)";
+    create("nun", SchemaType.PROTOBUF, body);
+    registry.alter("nun", new AddAttribute(R, "w", "UNION(m INT, n STRING)", null),
+        new AddAttribute(R, "c", "INT", null));
+    create("nub", SchemaType.PROTOBUF, body);
+    registry.alter("nub", new AddAttribute(R, "w", "UNION(m INT, n STRING)", null),
+        new AlterAttributeType(R, "u", "UNION(x INT, y STRING, z BIGINT)"));
+    create("nrt", SchemaType.PROTOBUF, TWO);
+    registry.alter("nrt", new AlterAttributeType("r", "ROW(a INT, b INT, k INT)"),
+        new AddAttribute(R, "z", "INT", null));
+    assertThat(numbers("nrt", "RRow")).isEqualTo("a=1 b=2 k=3 z=4");
+    registry.alter("nrt", new AlterAttributeType(D, "s", "ROW(v INT, w INT, k INT)"),
+        new AddAttribute(DS, "c", "INT", null), new MoveAttribute(DS, "c", Position.first()));
+    assertThat(names("nrt", "d", "s")).containsExactly("c", "v", "w", "k");
+    assertThat(numbers("nrt", "SRow")).isEqualTo("v=1 w=2 k=3 c=4");
+  }
+
+  // A UNION, or a ROW holding one, renamed twice in a statement, and two that swap names.
+  @Test
+  void aUnionWithinARowIsRenamedTwiceOrSwapped() throws Exception {
+    create("nur", SchemaType.PROTOBUF, "(id INT NOT NULL, r ROW(k INT, "
+        + "s ROW(j INT, u UNION(x INT, y STRING)), u UNION(x INT, y STRING), "
+        + "v UNION(x BIGINT, y BYTES)))");
+    int u = pid("nur", "r", "u");
+    int v = pid("nur", "r", "v");
+    registry.alter("nur", new RenameAttribute(R, "u", "u2"), new RenameAttribute(R, "u2", "u3"),
+        new RenameAttribute(R, "s", "s2"), new RenameAttribute(R, "s2", "s3"));
+    assertThat(pid("nur", "r", "u3")).isEqualTo(u);
+    registry.alter("nur", new RenameAttribute(R, "u3", "t"), new RenameAttribute(R, "v", "u3"),
+        new RenameAttribute(R, "t", "v"));
+    assertThat(pid("nur", "r", "v")).isEqualTo(u);
+    assertThat(pid("nur", "r", "u3")).isEqualTo(v);
+  }
+
+  // An attribute within a ROW given a UNION type where the ROW's numbers are recorded; and an
+  // Avro attribute within one given a type its default is read as.
+  @Test
+  void anAttributeWithinIsGivenAnotherKindOfType() {
+    create("nk", SchemaType.PROTOBUF, "(id INT NOT NULL, r ROW(a INT, b INT, c INT))");
+    // Leaves numbers 1 and 3, no longer sequential, so the reader records them.
+    registry.alter("nk", new DropAttribute(R, "b", false));
+    registry.alter("nk", new AlterAttributeType(R, "a", "UNION(p INT, q STRING)"));
+    assertThat(at("nk", "r", "a").getType()).isEqualTo(Schema.Type.UNION);
+    create("nkd", SchemaType.AVRO,
+        "(id INT NOT NULL, r ROW(i DOUBLE DEFAULT 5.0, n INT DEFAULT 5, b INT), "
+            + "i DOUBLE DEFAULT 5.0)");
+    assertThatThrownBy(() -> registry.alter("nkd", new AlterAttributeType("i", "STRING")))
+        .hasMessage("The default 5.0 of attribute i cannot be read as VARCHAR, as Avro reads a "
+            + "DOUBLE written before the change");
+    assertThatThrownBy(() -> registry.alter("nkd", new AlterAttributeType(R, "i", "STRING")))
+        .isInstanceOf(TypeRefusedException.class)
+        .hasMessage("The default 5.0 of attribute r.i cannot be read as VARCHAR, as Avro reads a "
+            + "DOUBLE written before the change");
+    registry.alter("nkd", new AlterAttributeType(R, "n", "BIGINT"));
+    assertThat(ddl("nkd")).contains("n BIGINT DEFAULT 5");
+  }
+
+  // A CHECK of the type or of an attribute that uses one within another by its path follows
+  // its rename, and blocks its drop saying so.
+  @ParameterizedTest
+  @EnumSource(SchemaType.class)
+  void aCheckUsingAnAttributeWithinFollowsItsRenameAndBlocksItsDrop(SchemaType format) {
+    create("nck", format, "(id INT NOT NULL, r ROW(a INT, b INT) CHECK (r.a < r.b), "
+        + "d ROW(s ROW(v INT, w INT), t INT), CONSTRAINT c1 CHECK (d.s.v > 0))");
+    assertThatThrownBy(() -> registry.alter("nck", new DropAttribute(DS, "v", false)))
+        .isInstanceOf(TypeRefusedException.class)
+        .hasMessage("Attribute d.s.v is used by constraint c1; drop the constraint first");
+    assertThatThrownBy(() -> registry.alter("nck", new DropAttribute(R, "a", false)))
+        .isInstanceOf(TypeRefusedException.class)
+        .hasMessageContaining("Attribute r.a is used by constraint");
+    if (format == SchemaType.JSON) {
+      return;
+    }
+    registry.alter("nck", new RenameAttribute(DS, "v", "v2"));
+    assertThat(ddl("nck")).contains("CHECK (d.s.v2 > 0)");
+    // A swap: the CHECK still compares what it compared.
+    registry.alter("nck", new RenameAttribute(R, "a", "t"), new RenameAttribute(R, "b", "a"),
+        new RenameAttribute(R, "t", "b"));
+    assertThat(ddl("nck")).contains("CHECK (r.b < r.a)");
+  }
+
+  // Refusals within another say why.
+  @ParameterizedTest
+  @EnumSource(SchemaType.class)
+  void refusalsWithinSayWhy(SchemaType format) {
+    create("nwy", format, BODY.replace("m MAP<STRING", "m MAP<INT"));
+    assertThatThrownBy(() -> registry.alter("nwy", new DropAttribute(R, "a", false),
+        new DropAttribute(R, "b", false)))
+        .isInstanceOf(TypeRefusedException.class)
+        .hasMessage("Attribute r of type nwy would have no attributes; drop it, or give it "
+            + "another type");
+    assertThatThrownBy(() -> registry.alter("nwy",
+        new AlterAttributeType(List.of("l"), AlterAction.ELEMENT, "ROW(x INT)")))
+        .isInstanceOf(TypeRefusedException.class)
+        .hasMessage("The elements of attribute l of type nwy are no attribute: give l its "
+            + "type again");
+    assertThatThrownBy(() -> registry.alter("nwy",
+        new DropAttribute(List.of("m"), AlterAction.VALUE, false)))
+        .isInstanceOf(TypeRefusedException.class)
+        .hasMessage("The values of attribute m of type nwy are no attribute: give m its type "
+            + "again");
+    assertThatThrownBy(() -> registry.alter("nwy",
+        new AddAttribute(List.of("m", AlterAction.KEY), "c", "INT", null)))
+        .isInstanceOf(TypeRefusedException.class)
+        .hasMessage("The keys of attribute m of type nwy are not ROWs, so they have no "
+            + "attributes");
+    assertThat(version("nwy")).isEqualTo(1);
+  }
+
+  // No alias, nor pinned type name, of a name the type was never stored with.
+  @Test
+  void noAliasNorTypeNameOfANameNeverStored() {
+    create("nns", SchemaType.AVRO, TWO);
+    registry.alter("nns", new AddAttribute("n", "ROW(x INT, y INT, q ROW(z INT))"),
+        new RenameAttribute(List.of("n"), "x", "x2"),
+        new RenameAttribute(List.of("n"), "q", "q2"),
+        new AddAttribute(R, "c", "ROW(z INT)", null), new RenameAttribute(R, "c", "c2"));
+    assertThat(ddl("nns")).doesNotContain("avro.aliases").doesNotContain("avro.name");
   }
 }
