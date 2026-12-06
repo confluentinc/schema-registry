@@ -16,6 +16,7 @@
 package io.confluent.kafka.schemaregistry.storage;
 
 import io.confluent.kafka.schemaregistry.CompatibilityLevel;
+import io.confluent.kafka.schemaregistry.CompatibilityPolicy;
 import io.confluent.kafka.schemaregistry.ParsedSchema;
 import io.confluent.kafka.schemaregistry.ParsedSchemaHolder;
 import io.confluent.kafka.schemaregistry.avro.AvroSchema;
@@ -48,25 +49,41 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Runs the {@link LogicalTypeChecker} validity and compatibility checks that
- * {@code CompatibilityPolicy.LOGICAL} adds on top of a schema's native compatibility check.
+ * Runs the {@link LogicalTypeChecker} validity and compatibility checks that the logical
+ * compatibility policies ({@code LOGICAL}, {@code LOGICAL_V3}) add on top of a schema's native
+ * compatibility check.
  *
  * <p>These checks are <b>additive</b>: the native Avro/JSON/Protobuf compatibility check still
- * runs, as {@code LENIENT}, and any findings here are appended to the same error list, so
- * {@code LOGICAL} can only ever make a registration stricter than {@code LENIENT}, never more
+ * runs, as {@code LENIENT}, and any findings here are appended to the same error list, so a
+ * logical policy can only ever make a registration stricter than {@code LENIENT}, never more
  * permissive.
  *
- * <p>The checks run in {@link Mode#FLINK} and {@link Mode#ICEBERG_V2} -- the union of downstream
- * consumers currently gated, excluding {@code ICEBERG_V3}, which has no way yet to know a subject's
- * target Iceberg format version.
+ * <p>The policy picks the modes, per {@link #modesFor}: {@code LOGICAL} runs {@link Mode#FLINK}
+ * and {@link Mode#ICEBERG_V2}, {@code LOGICAL_V3} runs {@link Mode#FLINK} and
+ * {@link Mode#ICEBERG_V3}.
  */
 public final class LogicalPolicyChecker {
 
   private static final Logger log = LoggerFactory.getLogger(LogicalPolicyChecker.class);
 
-  private static final Mode[] MODES = {Mode.FLINK, Mode.ICEBERG_V2};
+  private static final List<Mode> LOGICAL_MODES = List.of(Mode.FLINK, Mode.ICEBERG_V2);
+  private static final List<Mode> LOGICAL_V3_MODES = List.of(Mode.FLINK, Mode.ICEBERG_V3);
 
   private LogicalPolicyChecker() {
+  }
+
+  /**
+   * The modes {@code policy} checks, in the order findings name them.
+   *
+   * @throws IllegalArgumentException if {@code policy} is not a logical policy
+   */
+  static List<Mode> modesFor(CompatibilityPolicy policy) {
+    if (policy == CompatibilityPolicy.LOGICAL) {
+      return LOGICAL_MODES;
+    } else if (policy == CompatibilityPolicy.LOGICAL_V3) {
+      return LOGICAL_V3_MODES;
+    }
+    throw new IllegalArgumentException("Not a logical compatibilityPolicy: " + policy);
   }
 
   /**
@@ -175,18 +192,32 @@ public final class LogicalPolicyChecker {
       List<ParsedSchemaHolder> previousSchemas,
       CompatibilityLevel level,
       Set<Rule> enabledRules) {
+    return check(newSchema, previousSchemas, level, enabledRules, CompatibilityPolicy.LOGICAL);
+  }
+
+  /**
+   * As {@link #check(ParsedSchema, List, CompatibilityLevel, Set)}, in the modes
+   * {@code policy} picks, per {@link #modesFor}.
+   */
+  static List<String> check(
+      ParsedSchema newSchema,
+      List<ParsedSchemaHolder> previousSchemas,
+      CompatibilityLevel level,
+      Set<Rule> enabledRules,
+      CompatibilityPolicy policy) {
+    List<Mode> modes = modesFor(policy);
     List<String> errors = new ArrayList<>();
 
     LogicalType newLogical;
     try {
       newLogical = toPolicyLogicalType(newSchema);
     } catch (RuntimeException e) {
-      errors.add(describeUnconvertible(e));
+      errors.add(describeUnconvertible(e, modes));
       return errors;
     }
 
     // Validity: a property of the new schema itself, independent of any previous version.
-    errors.addAll(describeValidity(newLogical));
+    errors.addAll(describeValidity(newLogical, modes));
 
     List<ParsedSchemaHolder> toCompare = selectForComparison(previousSchemas, level);
     boolean checksBackward = checksBackward(level);
@@ -206,19 +237,19 @@ public final class LogicalPolicyChecker {
           ? SchemaType.of(newSchema.schemaType()) : null;
       if (checksBackward) {
         // BACKWARD: the new schema must read data written with the previous schema.
-        addCompareErrors(errors, previousLogical, newLogical, enabledRules, schemaType);
+        addCompareErrors(errors, previousLogical, newLogical, enabledRules, schemaType, modes);
       }
       if (checksForward) {
         // FORWARD: the previous schema must read data written with the new schema.
-        addCompareErrors(errors, newLogical, previousLogical, enabledRules, schemaType);
+        addCompareErrors(errors, newLogical, previousLogical, enabledRules, schemaType, modes);
       }
     }
     return errors;
   }
 
-  private static List<String> describeValidity(LogicalType newLogical) {
+  private static List<String> describeValidity(LogicalType newLogical, List<Mode> modes) {
     Map<FindingKey, Map<Mode, String>> byFinding = new LinkedHashMap<>();
-    for (Mode mode : MODES) {
+    for (Mode mode : modes) {
       for (Invalidity invalidity
           : LogicalTypeChecker.validate(mode, newLogical).getInvalidities()) {
         byFinding
@@ -236,9 +267,9 @@ public final class LogicalPolicyChecker {
   }
 
   private static void addCompareErrors(List<String> errors, LogicalType original,
-      LogicalType update, Set<Rule> enabledRules, SchemaType schemaType) {
+      LogicalType update, Set<Rule> enabledRules, SchemaType schemaType, List<Mode> modes) {
     Map<FindingKey, Map<Mode, String>> byFinding = new LinkedHashMap<>();
-    for (Mode mode : MODES) {
+    for (Mode mode : modes) {
       for (Incompatibility incompatibility
           : LogicalTypeChecker.compare(mode, original, update, enabledRules, schemaType)
               .getIncompatibilities()) {
@@ -262,9 +293,9 @@ public final class LogicalPolicyChecker {
    *
    * <p>{@code errorType} is {@link Invalidity.Rule#UNREPRESENTABLE_TYPE}: the same "consumer's type
    * system cannot represent this at all" judgment {@link ValidityChecker} makes once a schema
-   * converts, just reached here because it never got that far. {@code category} lists every mode,
-   * since a schema that cannot become a {@link LogicalType} blocks all of them alike, not one in
-   * particular.
+   * converts, just reached here because it never got that far. {@code category} lists every mode
+   * the policy checks, since a schema that cannot become a {@link LogicalType} blocks all of them
+   * alike, not one in particular.
    *
    * <p>{@link TypeTooDeepException} gets its own customer-facing wording per the error-message
    * spec, naming the actual limit rather than the internal exception; every other conversion
@@ -272,15 +303,15 @@ public final class LogicalPolicyChecker {
    * text, which was never written to be customer-facing and is the one message in this package
    * not fully conformed to that spec.
    */
-  private static String describeUnconvertible(RuntimeException e) {
+  private static String describeUnconvertible(RuntimeException e, List<Mode> modes) {
     String description = e instanceof TypeTooDeepException
         ? "The schema nesting exceeds '" + ToLogicalContext.MAX_TYPE_DEPTH + "' levels. Flatten "
             + "it to '" + ToLogicalContext.MAX_TYPE_DEPTH + "' levels or fewer."
         : "This schema can't be converted to a table. " + e.getMessage();
-    String modes = Arrays.stream(MODES)
+    String category = modes.stream()
         .map(mode -> "\"" + mode + "\"")
         .collect(Collectors.joining(", "));
-    return "{errorType:\"" + Invalidity.Rule.UNREPRESENTABLE_TYPE + "\", category:[" + modes
+    return "{errorType:\"" + Invalidity.Rule.UNREPRESENTABLE_TYPE + "\", category:[" + category
         + "], description:\"" + description + "\", additionalInfo:\"\"}";
   }
 
@@ -292,10 +323,10 @@ public final class LogicalPolicyChecker {
    * to carry which mode(s) flagged it.
    *
    * <p>{@code category} lists every mode that flagged this {@code (rule, path)} -- {@link
-   * Mode#FLINK} and {@link Mode#ICEBERG_V2} frequently flag the same underlying violation at the
-   * same path, since their checkers are independent implementations. Only one message is ever
-   * shown: when modes disagree on the wording, {@link #MODES}' order (FLINK before ICEBERG_V2)
-   * picks a single representative rather than repeating the same finding once per mode.
+   * Mode#FLINK} and an Iceberg mode frequently flag the same underlying violation at the same
+   * path, since their checkers are independent implementations. Only one message is ever shown:
+   * when modes disagree on the wording, {@link #modesFor}' order (FLINK first) picks a single
+   * representative rather than repeating the same finding once per mode.
    */
   private static String describeFinding(FindingKey key, Map<Mode, String> messagesByMode) {
     String modes = messagesByMode.keySet().stream()
@@ -370,19 +401,22 @@ public final class LogicalPolicyChecker {
   }
 
   /**
-   * Returns whether {@code LOGICAL} can be combined with {@code level}: only the backward and full
-   * levels, since Iceberg supports only backward-compatible evolution. NONE and null are rejected.
+   * Returns whether a logical policy can be combined with {@code level}: only the backward and
+   * full levels, since Iceberg supports only backward-compatible evolution. NONE and null are
+   * rejected.
    */
   public static boolean supportsLevel(CompatibilityLevel level) {
     return checksBackward(level);
   }
 
   /**
-   * The error reported for a {@code level} that {@link #supportsLevel} rejects.
+   * The error reported for a {@code level} that {@link #supportsLevel} rejects under the logical
+   * {@code policy}.
    */
-  public static String unsupportedLevelMessage(CompatibilityLevel level) {
-    return "compatibilityLevel='" + level + "' doesn't work with compatibilityPolicy='LOGICAL'. "
-        + "Use BACKWARD or FULL.";
+  public static String unsupportedLevelMessage(CompatibilityLevel level,
+      CompatibilityPolicy policy) {
+    return "compatibilityLevel='" + level + "' doesn't work with compatibilityPolicy='" + policy
+        + "'. Use BACKWARD or FULL.";
   }
 
   private static List<ParsedSchemaHolder> selectForComparison(

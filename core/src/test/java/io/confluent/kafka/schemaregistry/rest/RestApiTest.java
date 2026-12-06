@@ -84,6 +84,8 @@ import org.apache.avro.Schema.Parser;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * Interface for REST API integration tests.
@@ -2334,15 +2336,17 @@ public abstract class RestApiTest {
     assertTrue(v1Deleted.getDeleted());
   }
 
-  @Test
-  public void testUnderLogicalReRegisteringASoftDeletedVersionStampsTheVersion() throws Exception {
-    // Under LOGICAL, re-registering the content of a soft-deleted version stamps confluent:version
-    // into the metadata, so the new version gets a new ID and the soft-deleted version stays:
-    // provenance needs it.
+  @ParameterizedTest
+  @ValueSource(strings = {"LOGICAL", "LOGICAL_V3"})
+  public void testUnderLogicalReRegisteringASoftDeletedVersionStampsTheVersion(String policy)
+      throws Exception {
+    // Under a logical policy, re-registering the content of a soft-deleted version stamps
+    // confluent:version into the metadata, so the new version gets a new ID and the soft-deleted
+    // version stays: provenance needs it.
     String subject = "logical";
     restApp.restClient.updateCompatibility(BACKWARD.name, subject);
     ConfigUpdateRequest logical = new ConfigUpdateRequest();
-    logical.setCompatibilityPolicy("LOGICAL");
+    logical.setCompatibilityPolicy(policy);
     restApp.restClient.updateConfig(logical, subject);
 
     String v1 = "{\"type\":\"record\",\"name\":\"R\",\"namespace\":\"ns\","
@@ -3792,6 +3796,37 @@ public abstract class RestApiTest {
     RestClientException e = assertThrows(RestClientException.class,
         () -> restApp.restClient.registerSchema(retyped, subject));
     assertEquals(Errors.INCOMPATIBLE_SCHEMA_ERROR_CODE, e.getErrorCode());
+  }
+
+  @Test
+  public void testLogicalV3ChecksSoftDeletedVersionsBlocksHardDeletesAndAllowsDefaults()
+      throws Exception {
+    String subject = "logical_v3";
+    ConfigUpdateRequest logicalV3 = new ConfigUpdateRequest();
+    logicalV3.setCompatibilityLevel(BACKWARD.name);
+    logicalV3.setCompatibilityPolicy("LOGICAL_V3");
+    restApp.restClient.updateConfig(logicalV3, subject);
+    restApp.restClient.registerSchema(idOnly(), subject);
+    restApp.restClient.registerSchema(nullableB("\"string\""), subject);
+    restApp.restClient.deleteSchemaVersion(RestService.DEFAULT_REQUEST_PROPERTIES, subject, "2");
+
+    // The soft-deleted version 2 is still checked against.
+    String retyped = nullableB("\"int\"");
+    assertFalse(restApp.restClient.testCompatibility(retyped, subject, "latest").isEmpty());
+    RestClientException e = assertThrows(RestClientException.class,
+        () -> restApp.restClient.registerSchema(retyped, subject));
+    assertEquals(Errors.INCOMPATIBLE_SCHEMA_ERROR_CODE, e.getErrorCode());
+
+    e = assertThrows(RestClientException.class, () -> restApp.restClient.deleteSchemaVersion(
+        RestService.DEFAULT_REQUEST_PROPERTIES, subject, "2", true));
+    assertEquals(Errors.OPERATION_NOT_PERMITTED_ERROR_CODE, e.getErrorCode());
+    assertTrue(e.getMessage().contains("compatibilityPolicy=LOGICAL_V3"), e.getMessage());
+
+    // Iceberg v3 stores column defaults, so a required field with a default may be added.
+    String withDefaulted = "{\"type\":\"record\",\"name\":\"R\",\"namespace\":\"ns\",\"fields\":["
+        + "{\"name\":\"id\",\"type\":\"int\"},{\"name\":\"b\",\"type\":[\"null\",\"string\"],"
+        + "\"default\":null},{\"name\":\"c\",\"type\":\"int\",\"default\":0}]}";
+    restApp.restClient.registerSchema(withDefaulted, subject);
   }
 
   @Test

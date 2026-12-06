@@ -52,6 +52,7 @@ import static org.apache.avro.SchemaCompatibility.SchemaIncompatibilityType.READ
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
@@ -485,6 +486,17 @@ public abstract class RestApiCompatibilityTest {
           "Should get an invalid compatibility level error"
       );
     }
+  }
+
+  @Test
+  public void testLogicalV3PolicyRejectsForwardCompatibilityInTheSameRequest() throws Exception {
+    ConfigUpdateRequest config = new ConfigUpdateRequest();
+    config.setCompatibilityLevel(CompatibilityLevel.FORWARD.name);
+    config.setCompatibilityPolicy("LOGICAL_V3");
+    RestClientException e = assertThrows(RestClientException.class,
+        () -> restApp.restClient.updateConfig(config, null));
+    assertEquals(RestInvalidCompatibilityException.ERROR_CODE, e.getErrorCode());
+    assertTrue(e.getMessage().contains("compatibilityPolicy='LOGICAL_V3'"), e.getMessage());
   }
 
   @Test
