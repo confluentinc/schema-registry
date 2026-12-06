@@ -2952,7 +2952,7 @@ public final class TypeAlter {
               .map(o -> "changes attribute " + told(o.getKey()) + " from type "
                 + typeToAlter(o.getValue()))
               .findFirst().orElse(droppedWithin.stream()
-                .filter(p -> p.size() > at.size() && startsWith(p, at))
+                .filter(p -> p.size() > at.size() && startsWith(p, at) && !madeWithin(p))
                 .map(p -> "drops attribute " + told(p)).findFirst().orElse(null));
           if (why != null) {
             throw new TypeRefusedException("Attribute " + told(at) + " cannot be given type "
@@ -3004,9 +3004,9 @@ public final class TypeAlter {
   }
 
   // The places within the type's own attributes an action gave a type in place of another
-  // subject's: not within a column the statement added, which is new throughout.
+  // subject's: not within an attribute the statement added, which is new throughout.
   private Stream<Map.Entry<List<String>, String>> opaque() {
-    return opaqueWithin.entrySet().stream().filter(o -> !added.contains(o.getKey().get(0)));
+    return opaqueWithin.entrySet().stream().filter(o -> !madeWithin(o.getKey()));
   }
 
   // A name given within an attribute an earlier action gave a type in place of another

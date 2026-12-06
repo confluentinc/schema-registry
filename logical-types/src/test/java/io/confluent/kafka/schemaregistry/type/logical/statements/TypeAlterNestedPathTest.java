@@ -1920,4 +1920,29 @@ class TypeAlterNestedPathTest {
       assertThat(version(s)).isEqualTo(v + 1);
     }
   }
+
+  // An attribute the statement added is new throughout: a referred type given it, or a name
+  // given within it after one, is no name given back, at the top as within a ROW.
+  @Test
+  void anAttributeAddedTakesAReferredTypeAndNamesWithin() {
+    create("naat", SchemaType.JSON, "(a INT)");
+    List<List<AlterAction>> statements = List.of(
+        List.of(new AddAttribute("d", "ROW(a INT, b STRING)"), new DropAttribute(List.of("d"),
+            "b", false), new AlterAttributeType("d", "naat")),
+        List.of(new AddAttribute("d", "ROW(a INT, b STRING)"),
+            new AlterAttributeType("d", "ROW(a INT)"), new AlterAttributeType("d", "naat")),
+        List.of(new AddAttribute(List.of("q"), "n", "ROW(a INT, b STRING)", null),
+            new DropAttribute(List.of("q", "n"), "b", false),
+            new AlterAttributeType(List.of("q"), "n", "naat")),
+        List.of(new AddAttribute(List.of("q"), "n", "naat", null),
+            new AlterAttributeType(List.of("q"), "n", "ROW(a INT, b STRING)"),
+            new AddAttribute(List.of("q", "n"), "z", "INT", null)));
+    for (List<AlterAction> actions : statements) {
+      String s = "naa" + statements.indexOf(actions);
+      create(s, SchemaType.JSON, "(id INT NOT NULL, c INT, q ROW(k INT))");
+      int v = version(s);
+      registry.alter(s, actions.toArray(new AlterAction[0]));
+      assertThat(version(s)).isEqualTo(v + 1);
+    }
+  }
 }
