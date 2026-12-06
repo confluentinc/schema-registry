@@ -85,6 +85,7 @@ public final class TypeCreate {
     // union and a name in it.
     // A property of the package's own is no statement's to set, nor an alias with spaces.
     TypeAlter.refuseInternalParams(lt.getRootSchema());
+    lt.getNamedTypes().values().forEach(TypeAlter::refuseInternalParams);
     boolean named = format == SchemaType.JSON && (Formats.namesInAUnion(lt.getRootSchema())
         || lt.getNamedTypes().values().stream().anyMatch(Formats::namesInAUnion));
     Formats.refuseUnwritable(format, lt, !named ? KnownTypes.none()

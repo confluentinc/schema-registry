@@ -1588,7 +1588,8 @@ class TypeAlterNestedPathTest {
         new AlterAttributeType("r", "UNION(a INT, b STRING)"),
         new AlterAttributeType("r", "ROW(a INT, b INT)")))
         .isInstanceOf(TypeRefusedException.class)
-        .hasMessageContaining("is dropped by this statement");
+        .hasMessageContaining("cannot be given in this statement, which changes attribute r "
+            + "from type njl");
   }
   // Another subject's type is not read for its attributes: within one an earlier action gave a
   // type in its place no name is given, by any route, nor is such a type given where a name
@@ -1753,5 +1754,117 @@ class TypeAlterNestedPathTest {
     registry.alter("non", new AlterAction.SetAttributeWith("c",
         Map.of("avro.aliases", "q,p,c")));
     assertThat(version("non")).isEqualTo(v);
+  }
+
+  // A member an earlier action of the statement made keeps the number it gave it: one said
+  // anew is that one or refused, at the top as within a ROW.
+  @Test
+  void aMemberMadeKeepsItsNumber() {
+    String fields = "(id INT NOT NULL, r ROW(a INT, b INT), u UNION(x INT, y STRING))";
+    create("nkn", SchemaType.PROTOBUF, fields);
+    assertThatThrownBy(() -> registry.alter("nkn", new AddAttribute(R, "z", "INT", null),
+        new DropAttribute(R, "b", false),
+        new AlterAttributeType("r", "ROW(a INT, z INT WITH ('protobuf.field.number' = '2'))")))
+        .isInstanceOf(TypeRefusedException.class)
+        .hasMessage("Attribute r.z cannot be given the Protobuf field number 2: this statement "
+            + "numbered it 3; give it none");
+    assertThatThrownBy(() -> registry.alter("nkn",
+        new AlterAttributeType("u", "UNION(x INT, z BOOLEAN)"),
+        new AlterAttributeType("u", "UNION(x INT, z BOOLEAN WITH "
+          + "('protobuf.field.number' = '4'))")))
+        .isInstanceOf(TypeRefusedException.class)
+        .hasMessageStartingWith("Branch z of attribute u cannot be given the Protobuf field "
+            + "number 4: this statement numbered it");
+    // A number said within an added ROW stays when the ROW is given a type again.
+    registry.alter("nkn", new AddAttribute(R, "n",
+        "ROW(n1 INT WITH ('protobuf.field.number' = '9'), n2 INT)", null),
+        new AlterAttributeType("r", "ROW(a INT, b INT, n ROW(n1 BIGINT, n2 INT))"));
+    assertThat(((ProtobufSchema) registry.schema("nkn")).toDescriptor().findFieldByName("r")
+        .getMessageType().findFieldByName("n").getMessageType().findFieldByName("n1")
+        .getNumber()).isEqualTo(9);
+  }
+
+  // A top-level UNION given a type twice around another action is numbered as in separate
+  // statements, and one the statement added too.
+  @Test
+  void aTopLevelUnionRetypedAroundAnAddKeepsItsNumbers() {
+    String type = "(id INT NOT NULL, n INT, u UNION(x INT, y STRING))";
+    create("nua", SchemaType.PROTOBUF, type);
+    registry.alter("nua", new AlterAttributeType("u", "UNION(x INT, y STRING, z BOOLEAN)"),
+        new AddAttribute("c2", "INT"),
+        new AlterAttributeType("u", "UNION(x INT, y STRING, z BOOLEAN, q DOUBLE)"),
+        new AddAttribute("u2", "UNION(i INT, j INT)"),
+        new AlterAttributeType("u2", "UNION(i INT, j INT, k INT)"));
+    create("nua2", SchemaType.PROTOBUF, type);
+    registry.alter("nua2", new AlterAttributeType("u", "UNION(x INT, y STRING, z BOOLEAN)"));
+    registry.alter("nua2", new AddAttribute("c2", "INT"));
+    registry.alter("nua2",
+        new AlterAttributeType("u", "UNION(x INT, y STRING, z BOOLEAN, q DOUBLE)"));
+    registry.alter("nua2", new AddAttribute("u2", "UNION(i INT, j INT)"));
+    registry.alter("nua2", new AlterAttributeType("u2", "UNION(i INT, j INT, k INT)"));
+    assertThat(((ProtobufSchema) registry.schema("nua")).toDescriptor().getFields().stream()
+        .map(f -> f.getName() + "=" + f.getNumber()).collect(Collectors.toList()))
+        .isEqualTo(((ProtobufSchema) registry.schema("nua2")).toDescriptor().getFields()
+          .stream().map(f -> f.getName() + "=" + f.getNumber()).collect(Collectors.toList()));
+  }
+
+  // What an action gave a type in place of another subject's is followed through a rename:
+  // the attribute renamed keeps it, and one added under the old name is new.
+  @Test
+  void aReferredTypeReplacedIsFollowedThroughARename() {
+    create("nrt", SchemaType.AVRO, "(a INT, b STRING)");
+    create("nrp", SchemaType.AVRO, "(id INT NOT NULL, r nrt, c INT)");
+    assertThatThrownBy(() -> registry.alter("nrp",
+        new AlterAttributeType("r", "UNION(a INT, b STRING)"), new RenameAttribute("r", "r2"),
+        new AlterAttributeType("r2", "nrt")))
+        .isInstanceOf(TypeRefusedException.class)
+        .hasMessageContaining("which changes attribute r2 from type nrt");
+    int v = version("nrp");
+    registry.alter("nrp", new AlterAttributeType("r", "INT"), new RenameAttribute("r", "r2"),
+        new AddAttribute("r", "ROW(x INT)"), new AddAttribute(R, "y", "INT", null));
+    assertThat(version("nrp")).isEqualTo(v + 1);
+  }
+
+  // A referred type given below what an action changed from another is refused, and a referred
+  // union is no ROW: a type given back as a union is refused as a ROW would be.
+  @Test
+  void aReferredTypeGivenBelowOrAsAUnionIsRefused() {
+    create("nbt1", SchemaType.JSON, "(a INT, b STRING)");
+    create("nbt2", SchemaType.JSON, "(s nbt1, k INT)");
+    create("nbp", SchemaType.JSON, "(id INT NOT NULL, q nbt2, c INT)");
+    for (String first : List.of("ROW(s ROW(b STRING), k INT)",
+        "ROW(s UNION(a INT, b STRING), k INT)")) {
+      assertThatThrownBy(() -> registry.alter("nbp", new AlterAttributeType("q", first),
+          new AlterAttributeType("q", "ROW(s nbt1, k INT)")))
+          .isInstanceOf(TypeRefusedException.class)
+          .hasMessage("Attribute q.s cannot be given type nbt1 in this statement, which changes "
+              + "attribute q from type nbt2: that type is not read for the names it has; use "
+              + "two statements");
+    }
+    registry.create("nbu", SchemaType.JSON, BodyKind.OTHER, "UNION(a INT, b STRING)");
+    create("nbv", SchemaType.JSON, "(id INT NOT NULL, v nbu)");
+    assertThatThrownBy(() -> registry.alter("nbv",
+        new AlterAttributeType("v", "ROW(a INT, b STRING)"),
+        new AlterAttributeType("v", "UNION(a INT, b STRING)")))
+        .isInstanceOf(TypeRefusedException.class)
+        .hasMessageContaining("which changes attribute v from type nbu");
+    // A collection is of another kind than any referred type: every name below it is new.
+    int v = version("nbp");
+    registry.alter("nbp", new AlterAttributeType("q", "ARRAY<ROW(a INT)>"),
+        new AddAttribute(List.of("q", AlterAction.ELEMENT), "z", "INT", null));
+    assertThat(version("nbp")).isEqualTo(v + 1);
+  }
+
+  // No property of the package's own is created on an enum's value or in a named type.
+  @Test
+  void aPropertyOfThePackagesOwnIsRefusedOnValuesAndNamedTypes() {
+    assertThatThrownBy(() -> registry.create("nie", SchemaType.AVRO, BodyKind.STRUCT,
+        "(id INT NOT NULL, e ENUM('A' WITH ('\u0001made.before' = 'true')))"))
+        .isInstanceOf(TypeRefusedException.class)
+        .hasMessageStartingWith("Property \\u0001made.before cannot be set");
+    assertThatThrownBy(() -> registry.create("Nie", SchemaType.AVRO, BodyKind.STRUCT,
+        "(a INT WITH ('\u0001made.before' = 'true'), next Nie)"))
+        .isInstanceOf(TypeRefusedException.class)
+        .hasMessageStartingWith("Property \\u0001made.before cannot be set");
   }
 }

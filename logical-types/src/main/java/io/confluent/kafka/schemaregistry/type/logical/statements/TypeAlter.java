@@ -72,6 +72,7 @@ import java.util.function.Function;
 import java.util.function.IntFunction;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 /**
  * Applies the actions of an ALTER TYPE to the most recent version of a type, soft-deleted or not,
@@ -1615,17 +1616,9 @@ public final class TypeAlter {
       Messages column = within && numberedAs == null ? Messages.none()
           : numberIn(f.getParams()) > 0 ? root.field(numberIn(f.getParams()))
           : root.field(previousName(f.getName()));
-      if (type.getType() == Schema.Type.UNION) {
-        // Its branches numbered anew, as the version edited has them: not above the numbers
-        // an earlier action gave them.
-        List<Field> others = new ArrayList<>(fields);
-        others.remove(i);
-        Counter next = counter(others);
-        reserveKept(next, type, numberedAs);
-        type = renumbered(type, numberedAs, root, next, Formats.segment(f.getName()));
-      } else {
-        type = renumbered(type, numberedAs, column, null, Formats.segment(f.getName()));
-      }
+      type = type.getType() == Schema.Type.UNION
+          ? renumbered(type, numberedAs, root, counter(fields), Formats.segment(f.getName()))
+          : renumbered(type, numberedAs, column, null, Formats.segment(f.getName()));
       // A union has no number of its own, only its branches; what replaces it gets a
       // new one, rather than the lowest free one, a branch's; one the statement made a union
       // takes back the number the version edited has for it.
@@ -1879,6 +1872,10 @@ public final class TypeAlter {
           if (was == null) {
             params.put(prior != null || withinAdded(path) ? MADE_BEFORE : MADE_NOW,
                 Boolean.TRUE.toString());
+            if (prior != null && f.getSchema().getType() != Schema.Type.UNION
+                && prior.getSchema().getType() != Schema.Type.UNION) {
+              keptNumber("Attribute " + told(path), params, prior.getParams());
+            }
           } else if (!storedName.equals(f.getName())) {
             // Numbered as the field it is stored as, whose name it no longer has.
             params.put(STORED_NAME, storedName);
@@ -1901,6 +1898,10 @@ public final class TypeAlter {
           if (was == null) {
             params.put(prior != null || withinAdded(pathOf(at, b.getName())) ? MADE_BEFORE
                 : MADE_NOW, Boolean.TRUE.toString());
+            if (prior != null) {
+              keptNumber("Branch " + Formats.segment(b.getName()) + " of " + holding(told(at)),
+                  params, prior.getParams());
+            }
           }
           branches.add(new UnionBranch(b.getName(), marked(b.getSchema(),
               prior == null ? null : prior.getSchema(), was == null ? null : was.getSchema(),
@@ -1932,6 +1933,21 @@ public final class TypeAlter {
         return now;
     }
     return copyMetadata(now, made).setParams(now.getParams());
+  }
+
+  // A member an earlier action of the statement made keeps the number it gave it: one said
+  // anew is that one, or refused.
+  private static void keptNumber(String member, Map<String, Object> params,
+      Map<String, Object> prior) {
+    int had = numberIn(prior);
+    if (had <= 0) {
+      return;
+    }
+    if (params.containsKey(Schema.PROTOBUF_FIELD_NUMBER) && numberIn(params) != had) {
+      throw new TypeRefusedException(member + " cannot be given the Protobuf field number "
+          + numberIn(params) + ": this statement numbered it " + had + "; give it none");
+    }
+    params.put(Schema.PROTOBUF_FIELD_NUMBER, String.valueOf(had));
   }
 
   // Whether a path is below the attribute the action adds.
@@ -2604,7 +2620,7 @@ public final class TypeAlter {
         }
       }
     }
-    for (Map<List<String>, String> names : List.of(previousWithin, addedAs)) {
+    for (Map<List<String>, String> names : List.of(previousWithin, addedAs, opaqueWithin)) {
       for (List<String> path : new ArrayList<>(names.keySet())) {
         if (startsWith(path, was)) {
           names.put(under(now, path, was.size()), names.remove(path));
@@ -2929,7 +2945,8 @@ public final class TypeAlter {
       Schema is = resolvedNow(after);
       if (is.getType() == Schema.Type.NAMED_TYPE_REF) {
         if ((was == null || !is.equals(was)) && !kindChanged(pathOf(at, ""), now)) {
-          String why = opaqueWithin.entrySet().stream().filter(o -> startsWith(o.getKey(), at))
+          String why = opaque()
+              .filter(o -> startsWith(o.getKey(), at) || startsWith(at, o.getKey()))
               .map(o -> "changes attribute " + told(o.getKey()) + " from type "
                 + typeToAlter(o.getValue()))
               .findFirst().orElse(droppedWithin.stream()
@@ -2984,10 +3001,16 @@ public final class TypeAlter {
     }
   }
 
+  // The places within the type's own attributes an action gave a type in place of another
+  // subject's: not within a column the statement added, which is new throughout.
+  private Stream<Map.Entry<List<String>, String>> opaque() {
+    return opaqueWithin.entrySet().stream().filter(o -> !added.contains(o.getKey().get(0)));
+  }
+
   // A name given within an attribute an earlier action gave a type in place of another
   // subject's, where nothing holding it changed kind.
   private void refuseWithinOpaque(List<String> path, Function<List<String>, Schema> now) {
-    for (Map.Entry<List<String>, String> o : opaqueWithin.entrySet()) {
+    for (Map.Entry<List<String>, String> o : opaque().collect(Collectors.toList())) {
       if (o.getKey().size() < path.size() && startsWith(path, o.getKey())
           && !kindChanged(path, now)) {
         throw new TypeRefusedException("Attribute " + told(path) + " cannot be given in this "
@@ -3024,17 +3047,24 @@ public final class TypeAlter {
       Schema stored = storedAt(parent.subList(0, k));
       Schema given = now.apply(parent.subList(0, k));
       // A holder the statement made has no stored kind to change from.
-      if (given == null || stored != null && kindOf(stored) != kindOf(given)) {
+      if (given == null || stored != null && otherKind(stored, given)) {
         return true;
       }
     }
     return false;
   }
 
-  // A type's kind; one another type declares, and none of the statement's could be read, holds
-  // attributes, as a ROW.
-  private static Schema.Type kindOf(Schema type) {
-    return type.getType() == Schema.Type.NAMED_TYPE_REF ? Schema.Type.STRUCT : type.getType();
+  // Whether two types are of other kinds. Another subject's type, which is not read, is a ROW,
+  // an enum or a union: of another kind only than a type that is none of those.
+  private static boolean otherKind(Schema stored, Schema given) {
+    boolean storedRef = stored.getType() == Schema.Type.NAMED_TYPE_REF;
+    boolean givenRef = given.getType() == Schema.Type.NAMED_TYPE_REF;
+    if (storedRef || givenRef) {
+      Schema.Type known = storedRef ? given.getType() : stored.getType();
+      return known != Schema.Type.NAMED_TYPE_REF && known != Schema.Type.STRUCT
+          && known != Schema.Type.UNION && known != Schema.Type.ENUM;
+    }
+    return stored.getType() != given.getType();
   }
 
   // A name the statement dropped from the ROW at a path, given back to it: refused where the
@@ -5690,6 +5720,10 @@ public final class TypeAlter {
       case MAP:
         refuseInternalParams(type.getKeyType(), partOf(path, AlterAction.KEY));
         refuseInternalParams(type.getValueType(), partOf(path, AlterAction.VALUE));
+        break;
+      case ENUM:
+        type.getEnumValues().forEach(v -> v.getParams().keySet()
+            .forEach(TypeAlter::refuseInternal));
         break;
       default:
         break;
