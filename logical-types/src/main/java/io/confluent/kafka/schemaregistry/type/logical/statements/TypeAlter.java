@@ -1438,7 +1438,7 @@ public final class TypeAlter {
       // as the change it makes, whatever its steps.
       Schema stored = format == SchemaType.PROTOBUF && !added.contains(f.getName())
           ? storedAttribute(previousName(f.getName())) : null;
-      if (stored != null) {
+      if (format == SchemaType.PROTOBUF) {
         type = marked(type, f.getSchema(), stored, List.of(f.getName()), null, null);
       }
       return retype(fields, i, type, true, stored != null ? stored : f.getSchema(), false);
@@ -1869,11 +1869,13 @@ public final class TypeAlter {
           Field prior = before == null || before.getType() != Schema.Type.STRUCT ? null
               : before.getField(path.equals(renamedTo) ? renamedFrom : f.getName());
           Map<String, Object> params = new LinkedHashMap<>(f.getParams());
+          // A field that was a union before the action has no number of its own to keep.
+          boolean fromUnion = prior != null && f.getSchema().getType() != Schema.Type.UNION
+              && prior.getSchema().getType() == Schema.Type.UNION;
           if (was == null) {
-            params.put(prior != null || withinAdded(path) ? MADE_BEFORE : MADE_NOW,
-                Boolean.TRUE.toString());
-            if (prior != null && f.getSchema().getType() != Schema.Type.UNION
-                && prior.getSchema().getType() != Schema.Type.UNION) {
+            params.put(!fromUnion && (prior != null || withinAdded(path)) ? MADE_BEFORE
+                : MADE_NOW, Boolean.TRUE.toString());
+            if (prior != null && !fromUnion && f.getSchema().getType() != Schema.Type.UNION) {
               keptNumber("Attribute " + told(path), params, prior.getParams());
             }
           } else if (!storedName.equals(f.getName())) {
@@ -3054,15 +3056,16 @@ public final class TypeAlter {
     return false;
   }
 
-  // Whether two types are of other kinds. Another subject's type, which is not read, is a ROW,
-  // an enum or a union: of another kind only than a type that is none of those.
-  private static boolean otherKind(Schema stored, Schema given) {
+  // Whether two types are of other kinds. Another subject's type, which is not read, is a ROW
+  // or an enum, or in JSON a union: of another kind only than a type that is none of those.
+  private boolean otherKind(Schema stored, Schema given) {
     boolean storedRef = stored.getType() == Schema.Type.NAMED_TYPE_REF;
     boolean givenRef = given.getType() == Schema.Type.NAMED_TYPE_REF;
     if (storedRef || givenRef) {
       Schema.Type known = storedRef ? given.getType() : stored.getType();
       return known != Schema.Type.NAMED_TYPE_REF && known != Schema.Type.STRUCT
-          && known != Schema.Type.UNION && known != Schema.Type.ENUM;
+          && known != Schema.Type.ENUM
+          && (known != Schema.Type.UNION || format != SchemaType.JSON);
     }
     return stored.getType() != given.getType();
   }

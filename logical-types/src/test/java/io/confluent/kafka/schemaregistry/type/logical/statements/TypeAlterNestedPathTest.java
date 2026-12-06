@@ -1867,4 +1867,57 @@ class TypeAlterNestedPathTest {
         .isInstanceOf(TypeRefusedException.class)
         .hasMessageStartingWith("Property \\u0001made.before cannot be set");
   }
+
+  // A field that was a union before the action, made in the statement or stored, is new to
+  // the message: a number said for it is refused, at the top as within a ROW.
+  @Test
+  void aFieldThatWasAUnionTakesNoNumberSaid() {
+    create("nfu", SchemaType.PROTOBUF,
+        "(id INT NOT NULL, r ROW(a INT, b INT), w ROW(u UNION(x INT, y STRING), k INT))");
+    assertThatThrownBy(() -> registry.alter("nfu",
+        new AddAttribute(R, "z", "UNION(i INT, j STRING)", null),
+        new DropAttribute(R, "b", false),
+        new AlterAttributeType("r", "ROW(a INT, z INT WITH ('protobuf.field.number' = '2'))")))
+        .isInstanceOf(TypeRefusedException.class)
+        .hasMessageStartingWith("Attribute r.z cannot be given the Protobuf field number 2");
+    assertThatThrownBy(() -> registry.alter("nfu", new AlterAttributeType("w",
+        "ROW(u INT WITH ('protobuf.field.number' = '1'), k INT)")))
+        .isInstanceOf(TypeRefusedException.class)
+        .hasMessageStartingWith("Attribute w.u cannot be given the Protobuf field number 1");
+  }
+
+  // A column the statement added keeps the numbers said within it when given a type again.
+  @Test
+  void aColumnAddedKeepsItsNumbersWhenGivenATypeAgain() {
+    create("nca", SchemaType.PROTOBUF, "(id INT NOT NULL, c INT)");
+    registry.alter("nca", new AddAttribute("d", "ROW(p INT WITH ('protobuf.field.number' = '5'))"),
+        new AlterAttributeType("d", "ROW(p INT WITH ('protobuf.field.number' = '5'), s INT)"));
+    assertThat(((ProtobufSchema) registry.schema("nca")).toDescriptor().findFieldByName("d")
+        .getMessageType().findFieldByName("p").getNumber()).isEqualTo(5);
+    create("nca2", SchemaType.PROTOBUF, "(id INT NOT NULL, c INT)");
+    registry.alter("nca2", new AddAttribute("d", "ROW(p INT WITH ('protobuf.field.number' = '5'))"),
+        new AlterAttributeType("d", "ROW(p INT, s INT)"));
+    assertThat(((ProtobufSchema) registry.schema("nca2")).toDescriptor().findFieldByName("d")
+        .getMessageType().findFieldByName("p").getNumber()).isEqualTo(5);
+  }
+
+  // Only JSON names a union: in Avro and Protobuf a referred type made a union is of another
+  // kind, and a union branch given then is new.
+  @ParameterizedTest
+  @EnumSource(value = SchemaType.class, names = {"AVRO", "PROTOBUF", "JSON"})
+  void aReferredTypeMadeAUnionIsAnotherKindWhereNoUnionIsNamed(SchemaType format) {
+    String s = "nru" + format.name().toLowerCase();
+    create(s + "t", format, "(a INT, b STRING)");
+    create(s, format, "(id INT NOT NULL, r " + s + "t, c INT)");
+    Runnable alter = () -> registry.alter(s, new AlterAttributeType("r", "UNION(a INT, b STRING)"),
+        new AlterAttributeType("r", "UNION(a INT, b STRING, z BOOLEAN)"));
+    if (format == SchemaType.JSON) {
+      assertThatThrownBy(alter::run).isInstanceOf(TypeRefusedException.class)
+          .hasMessageContaining("use two statements");
+    } else {
+      int v = version(s);
+      alter.run();
+      assertThat(version(s)).isEqualTo(v + 1);
+    }
+  }
 }
