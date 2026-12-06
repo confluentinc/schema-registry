@@ -24,6 +24,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import io.confluent.kafka.schemaregistry.CompatibilityLevel;
+import io.confluent.kafka.schemaregistry.CompatibilityPolicy;
 import io.confluent.kafka.schemaregistry.ParsedSchema;
 import io.confluent.kafka.schemaregistry.ParsedSchemaHolder;
 import io.confluent.kafka.schemaregistry.SimpleParsedSchemaHolder;
@@ -35,6 +36,7 @@ import io.confluent.kafka.schemaregistry.type.logical.LogicalType;
 import io.confluent.kafka.schemaregistry.type.logical.Schema.Field;
 import io.confluent.kafka.schemaregistry.type.logical.Schema.Type;
 import io.confluent.kafka.schemaregistry.type.logical.policy.Incompatibility.Rule;
+import io.confluent.kafka.schemaregistry.type.logical.policy.LogicalTypeChecker.Mode;
 import java.time.Duration;
 import java.util.EnumSet;
 import java.util.List;
@@ -355,7 +357,7 @@ class LogicalPolicyCheckerTest {
     //
     // REQUIRED_FIELD_ADDED fires in both FLINK and ICEBERG_V2 at the same path, and
     // describeFinding keeps only one representative message -- FLINK's, since it precedes
-    // ICEBERG_V2 in MODES -- so this pins FLINK's wording ("This schema adds..."), not ICEBERG's.
+    // ICEBERG_V2 in modesFor -- so this pins FLINK's wording ("This schema adds..."), not ICEBERG's.
     // FIELD_DELETED has no FlinkComparison counterpart, so that one is unambiguous.
     List<String> backwardErrors = LogicalPolicyChecker.check(
         new AvroSchema(RECORD_A_B), List.of(holder(RECORD_A)), CompatibilityLevel.BACKWARD);
@@ -381,7 +383,7 @@ class LogicalPolicyCheckerTest {
     // hazard (data written as BIGINT, read as INT) via both directions, BACKWARD takes it with
     // new=NARROW/previous=LONG, and FORWARD takes it with the pair swapped, new=LONG/previous=
     // NARROW -- both then resolve to writer=LONG, reader=NARROW, and both must report the same
-    // message. FLINK's wording wins the merge (it precedes ICEBERG_V2 in MODES): BIGINT->INT
+    // message. FLINK's wording wins the merge (it precedes ICEBERG_V2 in modesFor): BIGINT->INT
     // isn't a supported Flink implicit cast at all, so Part A's generic reason fires, not
     // Iceberg's more specific "can't hold all values of" one.
     List<String> backwardErrors = LogicalPolicyChecker.check(
@@ -514,6 +516,66 @@ class LogicalPolicyCheckerTest {
         singleModeLine);
     assertFalse(singleModeLine.contains("backward") || singleModeLine.contains("forward"),
         singleModeLine);
+  }
+
+  // -- LOGICAL_V3: Flink and Iceberg format-version 3 -----------------------------------------
+
+  @Test
+  void aRequiredFieldAddedWithADefaultIsRejectedUnderLogicalButNotLogicalV3() {
+    String withDefaulted = "{\"type\":\"record\",\"name\":\"R\",\"fields\":["
+        + "{\"name\":\"a\",\"type\":\"int\"},"
+        + "{\"name\":\"b\",\"type\":\"int\",\"default\":0}]}";
+    List<String> v2Errors = LogicalPolicyChecker.check(new AvroSchema(withDefaulted),
+        List.of(holder(RECORD_A)), CompatibilityLevel.BACKWARD, Rule.defaults(),
+        CompatibilityPolicy.LOGICAL);
+    assertTrue(v2Errors.stream().anyMatch(e -> e.contains("REQUIRED_FIELD_ADDED")),
+        v2Errors.toString());
+
+    List<String> v3Errors = LogicalPolicyChecker.check(new AvroSchema(withDefaulted),
+        List.of(holder(RECORD_A)), CompatibilityLevel.BACKWARD, Rule.defaults(),
+        CompatibilityPolicy.LOGICAL_V3);
+    assertTrue(v3Errors.isEmpty(), v3Errors.toString());
+  }
+
+  @Test
+  void aNanosecondTimestampIsRejectedUnderLogicalButNotLogicalV3() {
+    String nanos = "{\"type\":\"record\",\"name\":\"R\",\"fields\":[{\"name\":\"t\",\"type\":"
+        + "{\"type\":\"long\",\"logicalType\":\"timestamp-nanos\"}}]}";
+    List<String> v2Errors = LogicalPolicyChecker.check(new AvroSchema(nanos), List.of(),
+        CompatibilityLevel.BACKWARD, Rule.defaults(), CompatibilityPolicy.LOGICAL);
+    assertTrue(v2Errors.stream().anyMatch(e -> e.contains("UNREPRESENTABLE_TYPE")
+        && e.contains("category:[\"ICEBERG_V2\"]")), v2Errors.toString());
+
+    List<String> v3Errors = LogicalPolicyChecker.check(new AvroSchema(nanos), List.of(),
+        CompatibilityLevel.BACKWARD, Rule.defaults(), CompatibilityPolicy.LOGICAL_V3);
+    assertTrue(v3Errors.isEmpty(), v3Errors.toString());
+  }
+
+  @Test
+  void logicalV3FindingsNameIcebergV3() {
+    List<String> errors = LogicalPolicyChecker.check(new AvroSchema(RECORD_A),
+        List.of(holder(RECORD_A_B)), CompatibilityLevel.BACKWARD, Rule.defaults(),
+        CompatibilityPolicy.LOGICAL_V3);
+    assertTrue(errors.stream().anyMatch(e -> e.startsWith(
+        "{errorType:\"FIELD_DELETED\", category:[\"ICEBERG_V3\"]")), errors.toString());
+    assertFalse(errors.stream().anyMatch(e -> e.contains("ICEBERG_V2")), errors.toString());
+
+    ParsedSchema unconvertible = mock(ParsedSchema.class);
+    when(unconvertible.schemaType()).thenReturn("XML");
+    errors = LogicalPolicyChecker.check(unconvertible, List.of(), CompatibilityLevel.BACKWARD,
+        Rule.defaults(), CompatibilityPolicy.LOGICAL_V3);
+    assertEquals(1, errors.size());
+    assertTrue(errors.get(0).contains("category:[\"FLINK\", \"ICEBERG_V3\"]"), errors.toString());
+  }
+
+  @Test
+  void onlyTheLogicalPoliciesHaveModes() {
+    assertEquals(List.of(Mode.FLINK, Mode.ICEBERG_V2),
+        LogicalPolicyChecker.modesFor(CompatibilityPolicy.LOGICAL));
+    assertEquals(List.of(Mode.FLINK, Mode.ICEBERG_V3),
+        LogicalPolicyChecker.modesFor(CompatibilityPolicy.LOGICAL_V3));
+    assertThrows(IllegalArgumentException.class,
+        () -> LogicalPolicyChecker.modesFor(CompatibilityPolicy.LENIENT));
   }
 
   @Test

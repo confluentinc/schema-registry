@@ -3795,6 +3795,37 @@ public abstract class RestApiTest {
   }
 
   @Test
+  public void testLogicalV3ChecksSoftDeletedVersionsBlocksHardDeletesAndAllowsDefaults()
+      throws Exception {
+    String subject = "logical_v3";
+    ConfigUpdateRequest logicalV3 = new ConfigUpdateRequest();
+    logicalV3.setCompatibilityLevel(BACKWARD.name);
+    logicalV3.setCompatibilityPolicy("LOGICAL_V3");
+    restApp.restClient.updateConfig(logicalV3, subject);
+    restApp.restClient.registerSchema(idOnly(), subject);
+    restApp.restClient.registerSchema(nullableB("\"string\""), subject);
+    restApp.restClient.deleteSchemaVersion(RestService.DEFAULT_REQUEST_PROPERTIES, subject, "2");
+
+    // The soft-deleted version 2 is still checked against.
+    String retyped = nullableB("\"int\"");
+    assertFalse(restApp.restClient.testCompatibility(retyped, subject, "latest").isEmpty());
+    RestClientException e = assertThrows(RestClientException.class,
+        () -> restApp.restClient.registerSchema(retyped, subject));
+    assertEquals(Errors.INCOMPATIBLE_SCHEMA_ERROR_CODE, e.getErrorCode());
+
+    e = assertThrows(RestClientException.class, () -> restApp.restClient.deleteSchemaVersion(
+        RestService.DEFAULT_REQUEST_PROPERTIES, subject, "2", true));
+    assertEquals(Errors.OPERATION_NOT_PERMITTED_ERROR_CODE, e.getErrorCode());
+    assertTrue(e.getMessage().contains("compatibilityPolicy=LOGICAL_V3"), e.getMessage());
+
+    // Iceberg v3 stores column defaults, so a required field with a default may be added.
+    String withDefaulted = "{\"type\":\"record\",\"name\":\"R\",\"namespace\":\"ns\",\"fields\":["
+        + "{\"name\":\"id\",\"type\":\"int\"},{\"name\":\"b\",\"type\":[\"null\",\"string\"],"
+        + "\"default\":null},{\"name\":\"c\",\"type\":\"int\",\"default\":0}]}";
+    restApp.restClient.registerSchema(withDefaulted, subject);
+  }
+
+  @Test
   public void testWithoutLogicalASoftDeletedVersionIsNotCheckedAgainst() throws Exception {
     // Outside LOGICAL a soft-deleted version still leaves the compatibility checks.
     String subject = "plain_soft_deleted";
