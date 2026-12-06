@@ -233,10 +233,10 @@ public final class TypeAlter {
   // another attribute.
   private final Set<String> dropped = new HashSet<>();
   // The attributes within others the statement has dropped, each by its path.
-  private final Set<List<String>> droppedWithin = new HashSet<>();
+  private final Set<List<String>> droppedWithin = new LinkedHashSet<>();
   // The attributes within others an action gave a type in place of another subject's, whose
   // attributes it does not read, by path; the value names that type.
-  private final Map<List<String>, String> opaqueWithin = new HashMap<>();
+  private final Map<List<String>, String> opaqueWithin = new LinkedHashMap<>();
   // And those it has added, or a type given anew brought, by the name each was added under.
   private final Set<List<String>> addedWithin = new HashSet<>();
   private final Map<List<String>, String> addedAs = new HashMap<>();
@@ -1441,7 +1441,7 @@ public final class TypeAlter {
       if (format == SchemaType.PROTOBUF) {
         type = marked(type, f.getSchema(), stored, List.of(f.getName()), null, null);
       }
-      return retype(fields, i, type, true, stored != null ? stored : f.getSchema(), false);
+      return retype(fields, i, type, true, stored, false);
     } else if (action instanceof AlterAction.SetDataType) {
       AlterAction.SetDataType a = (AlterAction.SetDataType) action;
       Schema target = target();
@@ -2233,6 +2233,10 @@ public final class TypeAlter {
       addedAs.remove(gone);
       previousWithin.remove(gone);
       forgetWithin(gone);
+      if (made) {
+        // What an earlier action gave it in place of another subject's type goes with it.
+        opaqueWithin.keySet().removeIf(o -> startsWith(o, gone));
+      }
       droppedWithin.add(gone);
       if (!storedName.equals(a.name())) {
         droppedWithin.add(pathOf(at, storedName));
@@ -2952,7 +2956,8 @@ public final class TypeAlter {
               .map(o -> "changes attribute " + told(o.getKey()) + " from type "
                 + typeToAlter(o.getValue()))
               .findFirst().orElse(droppedWithin.stream()
-                .filter(p -> p.size() > at.size() && startsWith(p, at) && !madeWithin(p))
+                .filter(p -> p.size() > at.size() && startsWith(p, at) && !madeWithin(p)
+                  && storedAt(p) != null)
                 .map(p -> "drops attribute " + told(p)).findFirst().orElse(null));
           if (why != null) {
             throw new TypeRefusedException("Attribute " + told(at) + " cannot be given type "
@@ -5685,6 +5690,9 @@ public final class TypeAlter {
   }
 
   private static void refuseInternal(String key) {
+    if (key.isEmpty()) {
+      throw new TypeRefusedException("A property cannot have an empty key");
+    }
     if (isInternal(key)) {
       throw new TypeRefusedException("Property " + key.replace("\u0001", "\\u0001")
           + " cannot be set: it is no format's, and kept for the statement's own use");

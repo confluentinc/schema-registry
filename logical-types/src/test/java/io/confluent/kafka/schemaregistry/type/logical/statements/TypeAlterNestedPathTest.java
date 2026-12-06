@@ -1945,4 +1945,42 @@ class TypeAlterNestedPathTest {
       assertThat(version(s)).isEqualTo(v + 1);
     }
   }
+
+  // A column the statement added is numbered as one within a ROW is: none of the version edited
+  // is its own, so it may be given a referred message in place of its own and back.
+  @Test
+  void aColumnAddedTakesAReferredMessageAndItsOwn() {
+    create("npt", SchemaType.PROTOBUF, "(a INT, b STRING)");
+    create("npp", SchemaType.PROTOBUF, "(id INT NOT NULL, c INT)");
+    int v = version("npp");
+    registry.alter("npp", new AddAttribute("n", "npt"),
+        new AlterAttributeType("n", "ROW(a INT, b STRING)"));
+    registry.alter("npp", new AddAttribute("m", "ROW(a INT)"), new AlterAttributeType("m", "npt"));
+    assertThat(version("npp")).isEqualTo(v + 2);
+  }
+
+  // An attribute added and dropped in the statement leaves nothing a referred type given its
+  // holder could give back. (Protobuf refuses a stored message given another's anyway.)
+  @ParameterizedTest
+  @EnumSource(value = SchemaType.class, names = {"AVRO", "JSON"})
+  void anAttributeAddedAndDroppedLeavesNothingToGiveBack(SchemaType format) {
+    String s = "nad" + format.name().toLowerCase();
+    create(s + "t", format, "(a INT)");
+    create(s, format, "(id INT NOT NULL, q ROW(k INT))");
+    int v = version(s);
+    registry.alter(s, new AddAttribute(List.of("q"), "n", s + "t", null),
+        new AlterAttributeType(List.of("q"), "n", "ROW(a INT)"),
+        new DropAttribute(List.of("q"), "n", false), new AlterAttributeType("q", s + "t"));
+    assertThat(version(s)).isEqualTo(v + 1);
+  }
+
+  // A property has a key.
+  @Test
+  void aPropertyWithAnEmptyKeyIsRefused() {
+    create("nek", SchemaType.AVRO, "(id INT NOT NULL, c INT)");
+    assertThatThrownBy(() -> registry.alter("nek",
+        new AlterAction.SetAttributeWith("c", Map.of("", "x"))))
+        .isInstanceOf(TypeRefusedException.class)
+        .hasMessage("A property cannot have an empty key");
+  }
 }
