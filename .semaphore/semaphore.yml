@@ -47,8 +47,8 @@ blocks:
         always:
           commands:
             - . publish-test-results
-            - artifact push workflow target/test-results
-            - artifact push workflow target
+            - artifact push workflow target/test-results --force
+            - artifact push workflow target --force
 
   - name: Release
     dependencies: ["Test"]
