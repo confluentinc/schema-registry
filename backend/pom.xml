@@ -22,7 +22,7 @@
     <properties>
         <!-- As jersey-bean-validation brings them to kafka-schema-registry. -->
         <jakarta.validation-api.version>3.0.2</jakarta.validation-api.version>
-        <hibernate-validator.version>8.0.2.Final</hibernate-validator.version>
+        <hibernate-validator.version>9.2.0.Final</hibernate-validator.version>
     </properties>
 
     <dependencies>
