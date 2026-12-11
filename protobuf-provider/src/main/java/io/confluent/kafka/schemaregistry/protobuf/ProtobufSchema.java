@@ -200,7 +200,8 @@ public class ProtobufSchema implements ParsedSchema {
       CacheBuilder.newBuilder()
           .weakKeys()
           .weakValues()
-          .build(CacheLoader.from((FileDescriptor file) -> toProtoFile(file.toProto())));
+          .build(CacheLoader.from(
+              (FileDescriptor file) -> toProtoFile(file.toProto(), VisibleNames.of(file))));
   private static final LoadingCache<ProtoFileElement, String> CANONICAL_STRINGS =
       CacheBuilder.newBuilder()
           .weakKeys()
@@ -772,6 +773,11 @@ public class ProtobufSchema implements ParsedSchema {
   }
 
   private static ProtoFileElement toProtoFile(FileDescriptorProto file) {
+    return toProtoFile(file, VisibleNames.of(file));
+  }
+
+  private static ProtoFileElement toProtoFile(FileDescriptorProto file, VisibleNames names) {
+    VisibleNames.Scope scope = names.scope(file.getPackage());
     String packageName = file.getPackage();
     // Don't set empty package name
     if (packageName.isEmpty()) {
@@ -790,16 +796,16 @@ public class ProtobufSchema implements ParsedSchema {
     }
     ImmutableList.Builder<TypeElement> types = ImmutableList.builder();
     for (DescriptorProto md : file.getMessageTypeList()) {
-      MessageElement message = toMessage(file, md);
+      MessageElement message = toMessage(scope, file, md);
       types.add(message);
     }
     for (EnumDescriptorProto ed : file.getEnumTypeList()) {
-      EnumElement enumer = toEnum(ed);
+      EnumElement enumer = toEnum(scope, ed);
       types.add(enumer);
     }
     ImmutableList.Builder<ServiceElement> services = ImmutableList.builder();
     for (ServiceDescriptorProto sd : file.getServiceList()) {
-      ServiceElement service = toService(sd);
+      ServiceElement service = toService(scope, sd);
       services.add(service);
     }
     ImmutableList.Builder<String> imports = ImmutableList.builder();
@@ -902,14 +908,14 @@ public class ProtobufSchema implements ParsedSchema {
     }
     if (file.getOptions().hasExtension(MetaProto.fileMeta)) {
       Meta meta = file.getOptions().getExtension(MetaProto.fileMeta);
-      OptionElement option = toOption(CONFLUENT_FILE_META, meta);
+      OptionElement option = toOption(scope.qualify(CONFLUENT_FILE_META), meta);
       if (option != null) {
         options.add(option);
       }
     }
-    options.addAll(toCustomOptions(file.getOptions()));
+    options.addAll(toCustomOptions(scope, file.getOptions()));
     ImmutableList.Builder<ExtendElement> extendElements =
-        toExtendElements(file, file.getExtensionList());
+        toExtendElements(scope, file, file.getExtensionList());
     return new ProtoFileElement(DEFAULT_LOCATION,
         packageName,
         syntax,
@@ -924,13 +930,13 @@ public class ProtobufSchema implements ParsedSchema {
   }
 
   private static ImmutableList.Builder<ExtendElement> toExtendElements(
-      FileDescriptorProto file, List<FieldDescriptorProto> fields) {
+      VisibleNames.Scope scope, FileDescriptorProto file, List<FieldDescriptorProto> fields) {
     Map<String, ImmutableList.Builder<FieldElement>> extendFieldElements = new LinkedHashMap<>();
     for (FieldDescriptorProto fd : fields) {
       // Note that the extendee is a fully qualified name
       ImmutableList.Builder<FieldElement> extendFields = extendFieldElements.computeIfAbsent(
           fd.getExtendee(), k -> ImmutableList.builder());
-      extendFields.add(toField(file, fd, false));
+      extendFields.add(toField(scope, file, fd, false));
     }
     ImmutableList.Builder<ExtendElement> extendElements = ImmutableList.builder();
     for (Map.Entry<String, ImmutableList.Builder<FieldElement>> extendFieldElement :
@@ -941,13 +947,14 @@ public class ProtobufSchema implements ParsedSchema {
     return extendElements;
   }
 
-  private static List<OptionElement> toCustomOptions(ExtendableMessage<?> options) {
+  private static List<OptionElement> toCustomOptions(
+      VisibleNames.Scope scope, ExtendableMessage<?> options) {
     // Uncomment this in case the getExtensionFields method is deprecated
     //return options.getAllFields().entrySet().stream()
     return getExtensionFields(options).entrySet().stream()
         .filter(e -> e.getKey().isExtension()
             && !e.getKey().getFullName().startsWith(CONFLUENT_PREFIX))
-        .flatMap(e -> toOptionElements(e.getKey().getFullName(), e.getValue()))
+        .flatMap(e -> toOptionElements(scope.qualify(e.getKey().getFullName()), e.getValue()))
         .collect(Collectors.toList());
   }
 
@@ -1033,9 +1040,12 @@ public class ProtobufSchema implements ParsedSchema {
     return field.isExtension() ? "[" + field.getFullName() + "]" : field.getName();
   }
 
-  private static MessageElement toMessage(FileDescriptorProto file, DescriptorProto descriptor) {
+  private static MessageElement toMessage(
+      VisibleNames.Scope scope, FileDescriptorProto file, DescriptorProto descriptor) {
     String name = descriptor.getName();
     log.trace("*** msg name: {}", name);
+    // The message's own options are looked up from the scope it is in, the rest from its own
+    VisibleNames.Scope inner = scope.enter(name);
     ImmutableList.Builder<FieldElement> fields = ImmutableList.builder();
     ImmutableList.Builder<TypeElement> nested = ImmutableList.builder();
     ImmutableList.Builder<ReservedElement> reserved = ImmutableList.builder();
@@ -1050,19 +1060,19 @@ public class ProtobufSchema implements ParsedSchema {
         new ArrayList<>(oneofsMap.entrySet());
     for (FieldDescriptorProto fd : descriptor.getFieldList()) {
       if (fd.hasOneofIndex() && !fd.getProto3Optional()) {
-        FieldElement field = toField(file, fd, true);
+        FieldElement field = toField(inner, file, fd, true);
         oneofs.get(fd.getOneofIndex()).getValue().add(field);
       } else {
-        FieldElement field = toField(file, fd, false);
+        FieldElement field = toField(inner, file, fd, false);
         fields.add(field);
       }
     }
     for (DescriptorProto nestedDesc : descriptor.getNestedTypeList()) {
-      MessageElement nestedMessage = toMessage(file, nestedDesc);
+      MessageElement nestedMessage = toMessage(inner, file, nestedDesc);
       nested.add(nestedMessage);
     }
     for (EnumDescriptorProto nestedDesc : descriptor.getEnumTypeList()) {
-      EnumElement nestedEnum = toEnum(nestedDesc);
+      EnumElement nestedEnum = toEnum(inner, nestedDesc);
       nested.add(nestedEnum);
     }
     for (ReservedRange range : descriptor.getReservedRangeList()) {
@@ -1109,14 +1119,14 @@ public class ProtobufSchema implements ParsedSchema {
     }
     if (descriptor.getOptions().hasExtension(MetaProto.messageMeta)) {
       Meta meta = descriptor.getOptions().getExtension(MetaProto.messageMeta);
-      OptionElement option = toOption(CONFLUENT_MESSAGE_META, meta);
+      OptionElement option = toOption(scope.qualify(CONFLUENT_MESSAGE_META), meta);
       if (option != null) {
         options.add(option);
       }
     }
-    options.addAll(toCustomOptions(descriptor.getOptions()));
+    options.addAll(toCustomOptions(scope, descriptor.getOptions()));
     ImmutableList.Builder<ExtendElement> extendElements =
-        toExtendElements(file, descriptor.getExtensionList());
+        toExtendElements(inner, file, descriptor.getExtensionList());
     // NOTE: skip groups
     return new MessageElement(DEFAULT_LOCATION,
         name,
@@ -1126,7 +1136,7 @@ public class ProtobufSchema implements ParsedSchema {
         reserved.build(),
         fields.build(),
         oneofs.stream()
-            .map(e -> toOneof(e.getKey(), e.getValue(), oneofsOptions.get(e.getKey())))
+            .map(e -> toOneof(inner, e.getKey(), e.getValue(), oneofsOptions.get(e.getKey())))
             .filter(e -> !e.getFields().isEmpty())
             .collect(Collectors.toList()),
         extensions.build(),
@@ -1191,21 +1201,21 @@ public class ProtobufSchema implements ParsedSchema {
     return map.isEmpty() ? null : new OptionElement(name, Kind.MAP, map, true);
   }
 
-  private static OneOfElement toOneof(
-      String name, ImmutableList.Builder<FieldElement> fields, OneofOptions oneofOptions) {
+  private static OneOfElement toOneof(VisibleNames.Scope scope, String name,
+      ImmutableList.Builder<FieldElement> fields, OneofOptions oneofOptions) {
     log.trace("*** oneof name: {}", name);
     ImmutableList.Builder<OptionElement> options = ImmutableList.builder();
     if (oneofOptions.hasFeatures()) {
       FeatureSet featureSet = oneofOptions.getFeatures();
       options.add(toFeaturesOption(featureSet));
     }
-    options.addAll(toCustomOptions(oneofOptions));
+    options.addAll(toCustomOptions(scope, oneofOptions));
     // NOTE: skip groups
     return new OneOfElement(name, "", fields.build(),
         Collections.emptyList(), options.build(), DEFAULT_LOCATION);
   }
 
-  private static EnumElement toEnum(EnumDescriptorProto ed) {
+  private static EnumElement toEnum(VisibleNames.Scope scope, EnumDescriptorProto ed) {
     String name = ed.getName();
     log.trace("*** enum name: {}", name);
     ImmutableList.Builder<EnumConstantElement> constants = ImmutableList.builder();
@@ -1234,12 +1244,12 @@ public class ProtobufSchema implements ParsedSchema {
       }
       if (ev.getOptions().hasExtension(MetaProto.enumValueMeta)) {
         Meta meta = ev.getOptions().getExtension(MetaProto.enumValueMeta);
-        OptionElement option = toOption(CONFLUENT_ENUM_VALUE_META, meta);
+        OptionElement option = toOption(scope.qualify(CONFLUENT_ENUM_VALUE_META), meta);
         if (option != null) {
           options.add(option);
         }
       }
-      options.addAll(toCustomOptions(ev.getOptions()));
+      options.addAll(toCustomOptions(scope, ev.getOptions()));
       constants.add(new EnumConstantElement(
           DEFAULT_LOCATION,
           ev.getName(),
@@ -1282,12 +1292,12 @@ public class ProtobufSchema implements ParsedSchema {
     }
     if (ed.getOptions().hasExtension(MetaProto.enumMeta)) {
       Meta meta = ed.getOptions().getExtension(MetaProto.enumMeta);
-      OptionElement option = toOption(CONFLUENT_ENUM_META, meta);
+      OptionElement option = toOption(scope.qualify(CONFLUENT_ENUM_META), meta);
       if (option != null) {
         options.add(option);
       }
     }
-    options.addAll(toCustomOptions(ed.getOptions()));
+    options.addAll(toCustomOptions(scope, ed.getOptions()));
     return new EnumElement(DEFAULT_LOCATION, name, "",
         options.build(), constants.build(), reserved.build());
   }
@@ -1397,9 +1407,10 @@ public class ProtobufSchema implements ParsedSchema {
     return new OptionElement(FEATURE_SUPPORT, Kind.MAP, map, false);
   }
 
-  private static ServiceElement toService(ServiceDescriptorProto sd) {
+  private static ServiceElement toService(VisibleNames.Scope scope, ServiceDescriptorProto sd) {
     String name = sd.getName();
     log.trace("*** service name: {}", name);
+    VisibleNames.Scope inner = scope.enter(name);
     ImmutableList.Builder<RpcElement> methods = ImmutableList.builder();
     for (MethodDescriptorProto method : sd.getMethodList()) {
       ImmutableList.Builder<OptionElement> options = ImmutableList.builder();
@@ -1421,7 +1432,7 @@ public class ProtobufSchema implements ParsedSchema {
         FeatureSet featureSet = method.getOptions().getFeatures();
         options.add(toFeaturesOption(featureSet));
       }
-      options.addAll(toCustomOptions(method.getOptions()));
+      options.addAll(toCustomOptions(inner, method.getOptions()));
       methods.add(new RpcElement(
           DEFAULT_LOCATION,
           method.getName(),
@@ -1445,11 +1456,11 @@ public class ProtobufSchema implements ParsedSchema {
       FeatureSet featureSet = sd.getOptions().getFeatures();
       options.add(toFeaturesOption(featureSet));
     }
-    options.addAll(toCustomOptions(sd.getOptions()));
+    options.addAll(toCustomOptions(scope, sd.getOptions()));
     return new ServiceElement(DEFAULT_LOCATION, name, "", methods.build(), options.build());
   }
 
-  private static FieldElement toField(
+  private static FieldElement toField(VisibleNames.Scope scope,
       FileDescriptorProto file, FieldDescriptorProto fd, boolean inOneof) {
     String name = fd.getName();
     log.trace("*** field name: {}", name);
@@ -1514,12 +1525,12 @@ public class ProtobufSchema implements ParsedSchema {
     }
     if (fd.getOptions().hasExtension(MetaProto.fieldMeta)) {
       Meta meta = fd.getOptions().getExtension(MetaProto.fieldMeta);
-      OptionElement option = toOption(CONFLUENT_FIELD_META, meta);
+      OptionElement option = toOption(scope.qualify(CONFLUENT_FIELD_META), meta);
       if (option != null) {
         options.add(option);
       }
     }
-    options.addAll(toCustomOptions(fd.getOptions()));
+    options.addAll(toCustomOptions(scope, fd.getOptions()));
     String jsonName = fd.hasJsonName() ? fd.getJsonName() : null;
     String defaultValue = !PROTO3.equals(file.getSyntax()) && fd.hasDefaultValue()
                           ? fd.getDefaultValue()
@@ -2628,6 +2639,54 @@ public class ProtobufSchema implements ParsedSchema {
   public ProtoFileElement effectiveFile() {
     ProtoFileElement leaf = resolvePublicImportWrapper();
     return leaf != null ? leaf : schemaObj;
+  }
+
+  /**
+   * Also equivalent are schemas that differ only in a leading dot on a custom option name. A
+   * schema made from a descriptor has the dot where protoc needs it; earlier versions wrote none,
+   * and their schemas must still be found. Not if the name without the dot is another extension,
+   * one that an enclosing scope holds.
+   */
+  @Override
+  public boolean equivalent(ParsedSchema schema) {
+    if (ParsedSchema.super.equivalent(schema)) {
+      return true;
+    }
+    if (schema == null || getClass() != schema.getClass()) {
+      return false;
+    }
+    ProtobufSchema that = (ProtobufSchema) schema;
+    if (schemaObj == null || that.schemaObj == null) {
+      return false;
+    }
+    // Render the schemas again only if they can match: a lookup compares every version
+    return Objects.equals(metadata, that.metadata)
+        && Objects.equals(ruleSet, that.ruleSet)
+        && sameButForOptionDots(canonicalString(), that.canonicalString())
+        && ProtobufSchemaUtils.toLookupString(this)
+            .equals(ProtobufSchemaUtils.toLookupString(that));
+  }
+
+  // Whether the texts are the same but for a dot after an opening parenthesis, as texts that
+  // differ only in the leading dots of their custom option names are
+  private static boolean sameButForOptionDots(String text, String other) {
+    int i = 0;
+    int j = 0;
+    while (i < text.length() && j < other.length()) {
+      char c = text.charAt(i);
+      char d = other.charAt(j);
+      if (c == d) {
+        i++;
+        j++;
+      } else if (c == '.' && i > 0 && text.charAt(i - 1) == '(') {
+        i++;
+      } else if (d == '.' && j > 0 && other.charAt(j - 1) == '(') {
+        j++;
+      } else {
+        return false;
+      }
+    }
+    return i == text.length() && j == other.length();
   }
 
   /**
