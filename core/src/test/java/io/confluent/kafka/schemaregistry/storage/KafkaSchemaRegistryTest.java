@@ -682,6 +682,43 @@ public class KafkaSchemaRegistryTest extends ClusterTestHarness {
   }
 
   @Test
+  public void testUpdateConfigThatChangesNothingWritesNothing() throws Exception {
+    KafkaSchemaRegistry kafkaSchemaRegistry =
+        new KafkaSchemaRegistry(config, new SchemaRegistrySerializer());
+    kafkaSchemaRegistry.init();
+    KafkaStore<SchemaRegistryKey, SchemaRegistryValue> store = kafkaSchemaRegistry.getKafkaStore();
+    ConfigKey key = new ConfigKey("subject1");
+
+    // An empty update where there is no config returns it empty and creates no record
+    assertEquals(new Config(), kafkaSchemaRegistry.updateConfig("subject1", new ConfigUpdateRequest()));
+    assertNull(store.get(key));
+    assertNull(kafkaSchemaRegistry.getConfig("subject1"));
+
+    ConfigUpdateRequest normalizeOnly = new ConfigUpdateRequest();
+    normalizeOnly.setNormalize(false);
+    kafkaSchemaRegistry.updateConfig("subject1", normalizeOnly);
+    Long offset = store.get(key).getOffset();
+    assertNotNull(offset);
+
+    // An empty update returns only what is set, with no default level, and rewrites nothing
+    Config returned = kafkaSchemaRegistry.updateConfig("subject1", new ConfigUpdateRequest());
+    assertEquals(Boolean.FALSE, returned.isNormalize());
+    assertNull(returned.getCompatibilityLevel());
+    assertEquals(offset, store.get(key).getOffset());
+
+    // Nor does repeating the stored values
+    kafkaSchemaRegistry.updateConfig("subject1", normalizeOnly);
+    assertEquals(offset, store.get(key).getOffset());
+
+    // An update that changes something is still written
+    ConfigUpdateRequest normalizeOn = new ConfigUpdateRequest();
+    normalizeOn.setNormalize(true);
+    kafkaSchemaRegistry.updateConfig("subject1", normalizeOn);
+    assertNotEquals(offset, store.get(key).getOffset());
+    assertEquals(Boolean.TRUE, kafkaSchemaRegistry.getConfig("subject1").isNormalize());
+  }
+
+  @Test
   public void testLeaderRestServiceIsForwardIsTrue() throws Exception {
     KafkaSchemaRegistry kafkaSchemaRegistry = new KafkaSchemaRegistry(config, new SchemaRegistrySerializer());
     kafkaSchemaRegistry.init();
