@@ -39,6 +39,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.function.Function;
 import java.util.function.UnaryOperator;
 import java.util.stream.Collectors;
 
@@ -100,6 +101,77 @@ final class ColumnIds {
     /** The attribute at a path, its attribute and branch names joined by dots. */
     String name(List<Integer> path) {
       return nameFrom(steps(path), 0);
+    }
+
+    /**
+     * The attribute at a path by its names from the top-level attribute down, a collection's part
+     * by its marker, as a statement records it.
+     */
+    List<String> at(List<Integer> path) {
+      List<String> at = new ArrayList<>();
+      Schema s = type.getRootSchema();
+      for (int step : path) {
+        s = resolved(s, type);
+        if (s == null) {
+          break;
+        }
+        switch (s.getType()) {
+          case STRUCT:
+            at.add(s.getFields().get(step).getName());
+            s = s.getFields().get(step).getSchema();
+            break;
+          case UNION:
+            at.add(s.getBranches().get(step).getName());
+            s = s.getBranches().get(step).getSchema();
+            break;
+          case MAP:
+            at.add(step == 0 ? Constraints.KEYS : Constraints.VALUES);
+            s = step == 0 ? s.getKeyType() : s.getValueType();
+            break;
+          default:
+            at.add(Constraints.ELEMENTS);
+            s = s.getElementType();
+            break;
+        }
+      }
+      return at;
+    }
+
+    /** The attribute at a path as refusals tell it: a collection's part by its word. */
+    String told(List<Integer> path) {
+      StringBuilder told = new StringBuilder();
+      Schema s = type.getRootSchema();
+      for (int step : path) {
+        s = resolved(s, type);
+        if (s == null) {
+          break;
+        }
+        String part;
+        boolean member = true;
+        switch (s.getType()) {
+          case STRUCT:
+            part = s.getFields().get(step).getName();
+            s = s.getFields().get(step).getSchema();
+            break;
+          case UNION:
+            part = s.getBranches().get(step).getName();
+            s = s.getBranches().get(step).getSchema();
+            break;
+          case MAP:
+            part = step == 0 ? AlterAction.KEY : AlterAction.VALUE;
+            member = false;
+            s = step == 0 ? s.getKeyType() : s.getValueType();
+            break;
+          default:
+            part = AlterAction.ELEMENT;
+            member = false;
+            s = s.getElementType();
+            break;
+        }
+        told.append(told.length() == 0 ? Formats.segment(part)
+            : "." + (member ? Formats.member(part) : part));
+      }
+      return told.toString();
     }
 
     /**
@@ -534,9 +606,21 @@ final class ColumnIds {
    */
   static Map<List<Integer>, List<Integer>> continued(Ids ids, UnaryOperator<String> origin,
                              Map<List<Integer>, Move> uses) {
+    return continued(ids, origin, path -> path.get(path.size() - 1), uses);
+  }
+
+  /**
+   * As above, where an attribute within another may have been renamed: {@code within} gives
+   * the name the one at a path of the new version has in the version edited. A path is the
+   * names from the top-level attribute down, a collection's part by its marker
+   * ({@link Constraints#ELEMENTS}, {@link Constraints#KEYS}, {@link Constraints#VALUES}).
+   */
+  static Map<List<Integer>, List<Integer>> continued(Ids ids, UnaryOperator<String> origin,
+                             Function<List<String>, String> within,
+                             Map<List<Integer>, Move> uses) {
     Map<List<Integer>, List<Integer>> places = new HashMap<>();
-    new Walk(ids, origin, places, uses).continued(ids.next().type().getRootSchema(),
-        List.of(), ids.base().type().getRootSchema(), List.of());
+    new Walk(ids, origin, within, places, uses).continued(ids.next().type().getRootSchema(),
+        List.of(), ids.base().type().getRootSchema(), List.of(), List.of());
     return places;
   }
 
@@ -544,15 +628,18 @@ final class ColumnIds {
 
     private final Ids ids;
     private final UnaryOperator<String> origin;
+    private final Function<List<String>, String> within;
     private final Map<List<Integer>, List<Integer>> places;
     private final Map<List<Integer>, Move> uses;
 
     Walk(Ids ids,
         UnaryOperator<String> origin,
+        Function<List<String>, String> within,
         Map<List<Integer>, List<Integer>> places,
         Map<List<Integer>, Move> uses) {
       this.ids = ids;
       this.origin = origin;
+      this.within = within;
       this.places = places;
       this.uses = uses;
     }
@@ -581,17 +668,19 @@ final class ColumnIds {
       Walk other = (Walk) o;
       return Objects.equals(ids, other.ids)
           && Objects.equals(origin, other.origin)
+          && Objects.equals(within, other.within)
           && Objects.equals(places, other.places)
           && Objects.equals(uses, other.uses);
     }
 
     @Override
     public int hashCode() {
-      return Objects.hash(ids, origin, places, uses);
+      return Objects.hash(ids, origin, within, places, uses);
     }
 
 
-    void continued(Schema now, List<Integer> nowPath, Schema was, List<Integer> wasPath) {
+    void continued(Schema now, List<Integer> nowPath, Schema was, List<Integer> wasPath,
+        List<String> at) {
       LogicalType nowType = ids.next().type();
       Move move = was.getType() == Schema.Type.NAMED_TYPE_REF
           ? ids.changed().get(was.getQualifiedName()) : null;
@@ -610,12 +699,13 @@ final class ColumnIds {
         case STRUCT:
           for (int i = 0; i < now.getFields().size(); i++) {
             Field f = now.getFields().get(i);
+            List<String> path = named(at, f.getName());
             String name = nowPath.isEmpty() ? origin.apply(f.getName())
-                : f.getName();
+                : within.apply(path);
             for (int j = 0; name != null && j < was.getFields().size(); j++) {
               Field w = was.getFields().get(j);
               if (w.getName().equals(name)) {
-                step(f.getSchema(), nowPath, i, w.getSchema(), wasPath, j);
+                step(f.getSchema(), nowPath, i, w.getSchema(), wasPath, j, path);
               }
             }
           }
@@ -626,7 +716,8 @@ final class ColumnIds {
             for (int j = 0; j < was.getBranches().size(); j++) {
               UnionBranch w = was.getBranches().get(j);
               if (w.getName().equals(b.getName())) {
-                step(b.getSchema(), nowPath, i, w.getSchema(), wasPath, j);
+                step(b.getSchema(), nowPath, i, w.getSchema(), wasPath, j,
+                    named(at, b.getName()));
               }
             }
           }
@@ -634,13 +725,13 @@ final class ColumnIds {
         case ARRAY:
         case MULTISET:
           continued(now.getElementType(), append(nowPath, 0), was.getElementType(),
-              append(wasPath, 0));
+              append(wasPath, 0), named(at, Constraints.ELEMENTS));
           break;
         case MAP:
           continued(now.getKeyType(), append(nowPath, 0), was.getKeyType(),
-              append(wasPath, 0));
+              append(wasPath, 0), named(at, Constraints.KEYS));
           continued(now.getValueType(), append(nowPath, 1), was.getValueType(),
-              append(wasPath, 1));
+              append(wasPath, 1), named(at, Constraints.VALUES));
           break;
         default:
           break;
@@ -648,11 +739,17 @@ final class ColumnIds {
     }
 
     private void step(Schema now, List<Integer> nowPath, int i, Schema was,
-               List<Integer> wasPath, int j) {
+               List<Integer> wasPath, int j, List<String> at) {
       List<Integer> nowAt = append(nowPath, i);
       List<Integer> wasAt = append(wasPath, j);
       places.put(nowAt, wasAt);
-      continued(now, nowAt, was, wasAt);
+      continued(now, nowAt, was, wasAt, at);
+    }
+
+    private static List<String> named(List<String> at, String name) {
+      List<String> path = new ArrayList<>(at);
+      path.add(name);
+      return path;
     }
   }
 
