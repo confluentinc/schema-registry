@@ -1385,7 +1385,8 @@ public abstract class AbstractSchemaRegistry implements SchemaRegistry,
   }
 
   /**
-   * LOGICAL's findings with the members of two versions paired by their provenance check ids
+   * A logical policy's findings with the members of two versions paired by their provenance
+   * check ids
    * ({@link ProvenancePolicyChecker}). Provenance is computed over the subject's versions from the
    * oldest one the level compares to the last below {@code beforeVersion}, soft-deleted ones
    * included, the candidate after them: the caller's holders are reused and any other version in
@@ -1394,16 +1395,19 @@ public abstract class AbstractSchemaRegistry implements SchemaRegistry,
    * level is given the version just before it, so the range is that version alone.
    */
   private List<String> logicalFindings(ParsedSchema parsedSchema,
-      List<ParsedSchemaHolder> previousSchemas, CompatibilityLevel level, int beforeVersion) {
+      List<ParsedSchemaHolder> previousSchemas, CompatibilityLevel level, int beforeVersion,
+      CompatibilityPolicy policy) {
     if (previousSchemas.isEmpty() || level == null || level == CompatibilityLevel.NONE) {
-      return LogicalPolicyChecker.check(parsedSchema, previousSchemas, level, logicalChecks);
+      return LogicalPolicyChecker.check(parsedSchema, previousSchemas, level, logicalChecks,
+              policy);
     }
     try {
       String subject = null;
       Map<Integer, ParsedSchemaHolder> passed = new HashMap<>();
       for (ParsedSchemaHolder holder : previousSchemas) {
         if (!(holder instanceof SchemaValueHolder)) {
-          return LogicalPolicyChecker.check(parsedSchema, previousSchemas, level, logicalChecks);
+          return LogicalPolicyChecker.check(parsedSchema, previousSchemas, level, logicalChecks,
+              policy);
         }
         SchemaValue value = ((SchemaValueHolder) holder).schemaValue();
         subject = value.getSubject();
@@ -1430,7 +1434,8 @@ public abstract class AbstractSchemaRegistry implements SchemaRegistry,
       if (!numbers.containsAll(passed.keySet().stream()
           .filter(version -> version >= oldest).collect(Collectors.toList()))) {
         // The caller's versions are not the subject's, as they are for every caller today.
-        return LogicalPolicyChecker.check(parsedSchema, previousSchemas, level, logicalChecks);
+        return LogicalPolicyChecker.check(parsedSchema, previousSchemas, level, logicalChecks,
+              policy);
       }
       List<ParsedSchemaHolder> range = new ArrayList<>(numbers.size());
       List<Integer> compared = new ArrayList<>();
@@ -1448,7 +1453,8 @@ public abstract class AbstractSchemaRegistry implements SchemaRegistry,
       int candidateNumber = beforeVersion != AFTER_LATEST ? beforeVersion
           : numbers.get(numbers.size() - 1) + 1;
       return ProvenancePolicyChecker.check(subject, parsedSchema, range, numbers, compared,
-          level, PairBy.CHECK_ID, candidateNumber, beforeVersion == AFTER_LATEST, logicalChecks);
+          level, PairBy.CHECK_ID, candidateNumber, beforeVersion == AFTER_LATEST, logicalChecks,
+          policy);
     } catch (SchemaRegistryException e) {
       // As a lazy holder reports a version it cannot read.
       throw new IllegalStateException(e);
@@ -1507,11 +1513,12 @@ public abstract class AbstractSchemaRegistry implements SchemaRegistry,
     CompatibilityLevel compatibility = CompatibilityLevel.forName(config.getCompatibilityLevel());
     CompatibilityPolicy compatibilityPolicy =
             CompatibilityPolicy.forName(config.getCompatibilityPolicy());
-    if (compatibilityPolicy == CompatibilityPolicy.LOGICAL
+    if (CompatibilityPolicy.isLogical(compatibilityPolicy)
             && !LogicalPolicyChecker.supportsLevel(compatibility)) {
-      // LOGICAL requires a backward-compatible level (Iceberg supports only backward evolution),
-      // so any other level is rejected regardless of the schema being registered.
-      errorMessages.add(LogicalPolicyChecker.unsupportedLevelMessage(compatibility));
+      // A logical policy requires a backward-compatible level (Iceberg supports only backward
+      // evolution), so any other level is rejected regardless of the schema being registered.
+      errorMessages.add(
+          LogicalPolicyChecker.unsupportedLevelMessage(compatibility, compatibilityPolicy));
       return errorMessages;
     }
     String compatibilityGroup = config.getCompatibilityGroup();
@@ -1524,14 +1531,16 @@ public abstract class AbstractSchemaRegistry implements SchemaRegistry,
                       getCompatibilityGroupValue(s.schema(), compatibilityGroup)))
               .collect(Collectors.toList());
     }
-    if (compatibilityPolicy == CompatibilityPolicy.LOGICAL) {
-      // Additive: the native check below still runs, as LENIENT; LOGICAL layers the Flink/Iceberg
-      // logical-type checks on top, so it can only make registration stricter than LENIENT.
+    if (CompatibilityPolicy.isLogical(compatibilityPolicy)) {
+      // Additive: the native check below still runs, as LENIENT; a logical policy layers the
+      // Flink/Iceberg logical-type checks on top, so it can only make registration stricter than
+      // LENIENT.
       // A group selects the versions compared; provenance, as the endpoint's ids, ignores groups.
       errorMessages.addAll(pairBy == PairBy.CHECK_ID
-              ? logicalFindings(parsedSchema, previousSchemas, compatibility, beforeVersion)
+              ? logicalFindings(parsedSchema, previousSchemas, compatibility, beforeVersion,
+                  compatibilityPolicy)
               : LogicalPolicyChecker.check(parsedSchema, previousSchemas, compatibility,
-                  logicalChecks));
+                  logicalChecks, compatibilityPolicy));
     }
     errorMessages.addAll(
             parsedSchema.isCompatible(compatibility, compatibilityPolicy, previousSchemas));

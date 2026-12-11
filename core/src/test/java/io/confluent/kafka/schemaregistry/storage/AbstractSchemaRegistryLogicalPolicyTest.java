@@ -33,6 +33,7 @@ import java.util.List;
 import java.util.Set;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 /**
@@ -85,16 +86,17 @@ class AbstractSchemaRegistryLogicalPolicyTest {
     return registry.isCompatibleWithPrevious(config, newSchema, previous);
   }
 
-  @Test
-  void logicalPolicyRunsTheLogicalChecks() {
+  @ParameterizedTest
+  @ValueSource(strings = {"LOGICAL", "LOGICAL_V3"})
+  void logicalPolicyRunsTheLogicalChecks(String policy) {
     List<String> errors = check(
-        "LOGICAL",
+        policy,
         new AvroSchema(RECORD_A),
         List.of(new SimpleParsedSchemaHolder(new AvroSchema(RECORD_A_B))));
     // FIELD_DELETED is a logical-checker-only Rule (native Avro treats a dropped field as
-    // backward-compatible and never reports this), so its presence isolates the LOGICAL branch.
+    // backward-compatible and never reports this), so its presence isolates the logical branch.
     assertTrue(errors.stream().anyMatch(e -> e.contains("FIELD_DELETED")),
-        "expected a logical finding under LOGICAL policy: " + errors);
+        "expected a logical finding under " + policy + " policy: " + errors);
   }
 
   @Test
@@ -143,16 +145,17 @@ class AbstractSchemaRegistryLogicalPolicyTest {
   }
 
   @ParameterizedTest
-  @ValueSource(strings = {"NONE", "FORWARD", "FORWARD_TRANSITIVE"})
-  void logicalPolicyRejectsNonBackwardCompatibility(String level) {
-    // LOGICAL requires a backward-compatible level, so these are rejected before either check
-    // runs -- even for a pair with no other findings.
+  @CsvSource({"NONE,LOGICAL", "FORWARD,LOGICAL", "FORWARD_TRANSITIVE,LOGICAL",
+      "NONE,LOGICAL_V3", "FORWARD,LOGICAL_V3", "FORWARD_TRANSITIVE,LOGICAL_V3"})
+  void logicalPolicyRejectsNonBackwardCompatibility(String level, String policy) {
+    // A logical policy requires a backward-compatible level, so these are rejected before either
+    // check runs -- even for a pair with no other findings.
     List<String> errors = check(
-        level, "LOGICAL",
+        level, policy,
         new AvroSchema(RECORD_A_B),
         List.of(new SimpleParsedSchemaHolder(new AvroSchema(RECORD_A_B))));
     assertEquals(1, errors.size(), errors.toString());
-    assertTrue(errors.get(0).contains("compatibilityPolicy='LOGICAL'"), errors.toString());
+    assertTrue(errors.get(0).contains("compatibilityPolicy='" + policy + "'"), errors.toString());
     assertTrue(errors.get(0).contains("compatibilityLevel='" + level + "'"), errors.toString());
   }
 
@@ -187,12 +190,27 @@ class AbstractSchemaRegistryLogicalPolicyTest {
         errors.toString());
   }
 
-  @Test
-  void logicalPolicyRunsTheNativeCheckAsLenient() {
+  @ParameterizedTest
+  @ValueSource(strings = {"LOGICAL", "LOGICAL_V3"})
+  void logicalPolicyRunsTheNativeCheckAsLenient(String policy) {
     List<String> errors = check(
-        "LOGICAL",
+        policy,
         new JsonSchema(OPEN_OBJECT_A_B),
         List.of(new SimpleParsedSchemaHolder(new JsonSchema(OPEN_OBJECT_A))));
+    assertTrue(errors.isEmpty(), errors.toString());
+  }
+
+  @Test
+  void logicalV3AcceptsARequiredFieldAddedWithADefault() {
+    // Iceberg v3 stores column defaults, so only LOGICAL (v2) rejects this; native Avro accepts it.
+    AvroSchema withDefaulted = new AvroSchema("{\"type\":\"record\",\"name\":\"R\",\"fields\":["
+        + "{\"name\":\"a\",\"type\":\"int\"},{\"name\":\"b\",\"type\":\"int\",\"default\":0}]}");
+    List<ParsedSchemaHolder> previous =
+        List.of(new SimpleParsedSchemaHolder(new AvroSchema(RECORD_A)));
+    List<String> errors = check("LOGICAL", withDefaulted, previous);
+    assertTrue(errors.stream().anyMatch(e -> e.contains("REQUIRED_FIELD_ADDED")),
+        errors.toString());
+    errors = check("LOGICAL_V3", withDefaulted, previous);
     assertTrue(errors.isEmpty(), errors.toString());
   }
 
