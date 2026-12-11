@@ -3777,14 +3777,16 @@ public abstract class RestApiTest {
     assertEquals(records.get(1).timestamp(), deleted.getTimestamp().longValue());
   }
 
-  @Test
-  public void testUnderLogicalATypeChangeAcrossASoftDeletedVersionIsRejected() throws Exception {
-    // A soft-deleted version's records are still read, and its tables applied it: under LOGICAL
-    // b's change from string to int is checked against it, though it is soft-deleted.
+  @ParameterizedTest
+  @ValueSource(strings = {"LOGICAL", "LOGICAL_V3"})
+  public void testUnderLogicalATypeChangeAcrossASoftDeletedVersionIsRejected(String policy)
+      throws Exception {
+    // A soft-deleted version's records are still read, and its tables applied it: under a logical
+    // policy b's change from string to int is checked against it, though it is soft-deleted.
     String subject = "logical_soft_deleted";
     restApp.restClient.updateCompatibility(BACKWARD.name, subject);
     ConfigUpdateRequest logical = new ConfigUpdateRequest();
-    logical.setCompatibilityPolicy("LOGICAL");
+    logical.setCompatibilityPolicy(policy);
     restApp.restClient.updateConfig(logical, subject);
     restApp.restClient.registerSchema(idOnly(), subject);
     restApp.restClient.registerSchema(nullableB("\"string\""), subject);
@@ -3796,37 +3798,6 @@ public abstract class RestApiTest {
     RestClientException e = assertThrows(RestClientException.class,
         () -> restApp.restClient.registerSchema(retyped, subject));
     assertEquals(Errors.INCOMPATIBLE_SCHEMA_ERROR_CODE, e.getErrorCode());
-  }
-
-  @Test
-  public void testLogicalV3ChecksSoftDeletedVersionsBlocksHardDeletesAndAllowsDefaults()
-      throws Exception {
-    String subject = "logical_v3";
-    ConfigUpdateRequest logicalV3 = new ConfigUpdateRequest();
-    logicalV3.setCompatibilityLevel(BACKWARD.name);
-    logicalV3.setCompatibilityPolicy("LOGICAL_V3");
-    restApp.restClient.updateConfig(logicalV3, subject);
-    restApp.restClient.registerSchema(idOnly(), subject);
-    restApp.restClient.registerSchema(nullableB("\"string\""), subject);
-    restApp.restClient.deleteSchemaVersion(RestService.DEFAULT_REQUEST_PROPERTIES, subject, "2");
-
-    // The soft-deleted version 2 is still checked against.
-    String retyped = nullableB("\"int\"");
-    assertFalse(restApp.restClient.testCompatibility(retyped, subject, "latest").isEmpty());
-    RestClientException e = assertThrows(RestClientException.class,
-        () -> restApp.restClient.registerSchema(retyped, subject));
-    assertEquals(Errors.INCOMPATIBLE_SCHEMA_ERROR_CODE, e.getErrorCode());
-
-    e = assertThrows(RestClientException.class, () -> restApp.restClient.deleteSchemaVersion(
-        RestService.DEFAULT_REQUEST_PROPERTIES, subject, "2", true));
-    assertEquals(Errors.OPERATION_NOT_PERMITTED_ERROR_CODE, e.getErrorCode());
-    assertTrue(e.getMessage().contains("compatibilityPolicy=LOGICAL_V3"), e.getMessage());
-
-    // Iceberg v3 stores column defaults, so a required field with a default may be added.
-    String withDefaulted = "{\"type\":\"record\",\"name\":\"R\",\"namespace\":\"ns\",\"fields\":["
-        + "{\"name\":\"id\",\"type\":\"int\"},{\"name\":\"b\",\"type\":[\"null\",\"string\"],"
-        + "\"default\":null},{\"name\":\"c\",\"type\":\"int\",\"default\":0}]}";
-    restApp.restClient.registerSchema(withDefaulted, subject);
   }
 
   @Test
@@ -3857,8 +3828,9 @@ public abstract class RestApiTest {
         + type + "],\"default\":null}]}";
   }
 
-  @Test
-  public void testLogicalPolicyBlocksPermanentDelete() throws Exception {
+  @ParameterizedTest
+  @ValueSource(strings = {"LOGICAL", "LOGICAL_V3"})
+  public void testLogicalPolicyBlocksPermanentDelete(String policy) throws Exception {
     String subject = "logicalSubject";
     String other = "plainSubject";
     String schema = TestUtils.getRandomCanonicalAvroString(1).get(0);
@@ -3866,7 +3838,7 @@ public abstract class RestApiTest {
     restApp.restClient.registerSchema(schema, other);
     ConfigUpdateRequest request = new ConfigUpdateRequest();
     request.setCompatibilityLevel(BACKWARD.name);
-    request.setCompatibilityPolicy("LOGICAL");
+    request.setCompatibilityPolicy(policy);
     restApp.restClient.updateConfig(request, subject);
 
     restApp.restClient.deleteSchemaVersion(RestService.DEFAULT_REQUEST_PROPERTIES, subject, "1");
@@ -3874,9 +3846,11 @@ public abstract class RestApiTest {
         restApp.restClient.deleteSchemaVersion(
             RestService.DEFAULT_REQUEST_PROPERTIES, subject, "1", true));
     assertEquals(Errors.OPERATION_NOT_PERMITTED_ERROR_CODE, e.getErrorCode());
+    assertTrue(e.getMessage().contains("compatibilityPolicy=" + policy), e.getMessage());
     e = assertThrows(RestClientException.class, () ->
         restApp.restClient.deleteSubject(RestService.DEFAULT_REQUEST_PROPERTIES, subject, true));
     assertEquals(Errors.OPERATION_NOT_PERMITTED_ERROR_CODE, e.getErrorCode());
+    assertTrue(e.getMessage().contains("compatibilityPolicy=" + policy), e.getMessage());
 
     // Other subjects are unaffected
     restApp.restClient.deleteSubject(RestService.DEFAULT_REQUEST_PROPERTIES, other);

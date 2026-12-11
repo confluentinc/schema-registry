@@ -1367,7 +1367,8 @@ public abstract class AbstractSchemaRegistry implements SchemaRegistry,
     }
     if (CompatibilityPolicy.isLogical(compatibilityPolicy)) {
       // Additive: the native check below still runs, as LENIENT; a logical policy layers the
-      // Flink/Iceberg logical-type checks on top, so it can only make registration stricter.
+      // Flink/Iceberg logical-type checks on top, so it can only make registration stricter than
+      // LENIENT.
       errorMessages.addAll(
               LogicalPolicyChecker.check(parsedSchema, previousSchemas, compatibility,
                   logicalChecks, compatibilityPolicy));

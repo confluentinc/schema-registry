@@ -94,9 +94,9 @@ class AbstractSchemaRegistryLogicalPolicyTest {
         new AvroSchema(RECORD_A),
         List.of(new SimpleParsedSchemaHolder(new AvroSchema(RECORD_A_B))));
     // FIELD_DELETED is a logical-checker-only Rule (native Avro treats a dropped field as
-    // backward-compatible and never reports this), so its presence isolates the LOGICAL branch.
+    // backward-compatible and never reports this), so its presence isolates the logical branch.
     assertTrue(errors.stream().anyMatch(e -> e.contains("FIELD_DELETED")),
-        "expected a logical finding under LOGICAL policy: " + errors);
+        "expected a logical finding under " + policy + " policy: " + errors);
   }
 
   @Test

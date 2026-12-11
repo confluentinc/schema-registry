@@ -149,7 +149,8 @@ public final class LogicalPolicyChecker {
 
   /**
    * Runs the logical validity and compatibility checks for {@code newSchema} and returns any
-   * findings as human-readable error strings (empty if all pass).
+   * findings as human-readable error strings (empty if all pass). Checks in the {@code LOGICAL}
+   * modes (Flink and Iceberg format-version 2); pass a policy to the 5-arg overload for others.
    *
    * <p>Validity runs on {@code newSchema} regardless of compatibility level, since it is a property
    * of the schema itself, not of a change. Compatibility runs against previous versions selected by
@@ -185,7 +186,8 @@ public final class LogicalPolicyChecker {
 
   /**
    * As {@link #check(ParsedSchema, List, CompatibilityLevel)}, comparing with only
-   * {@code enabledRules}, as {@link #parseChecks} resolves them.
+   * {@code enabledRules}, as {@link #parseChecks} resolves them. Also in the {@code LOGICAL}
+   * modes.
    */
   static List<String> check(
       ParsedSchema newSchema,
