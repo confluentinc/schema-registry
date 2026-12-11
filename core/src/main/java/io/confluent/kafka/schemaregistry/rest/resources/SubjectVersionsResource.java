@@ -501,7 +501,8 @@ public class SubjectVersionsResource {
           subjectName, request, normalize, force, headerProperties));
       // `format` renders the response: `logical` emits the stored native schema as logical-types
       // DDL, any other value applies the native formatter.
-      if (result.getSchema() != null && format != null && !format.trim().isEmpty()) {
+      // Without a body there is nothing to render, and a rendered body would hash to a wrong guid
+      if (hasBody(result) && format != null && !format.trim().isEmpty()) {
         // Schema.setSchema(...) nulls the guid, and getGuid() then recomputes it as an MD5 of the
         // new schema string -- so capture the real (native) guid up front and restore it after
         // rendering, whether the body is logical DDL or a native-formatter output.
@@ -768,14 +769,21 @@ public class SubjectVersionsResource {
    * A result without a body, such as one forwarded from an older leader, cannot vouch for its
    * guid, so read the stored version instead; if that has no body either, it is returned as is.
    */
-  private Schema withStoredBody(String subject, Schema result) throws SchemaRegistryException {
+  private Schema withStoredBody(String subject, Schema result) {
     if (result == null || hasBody(result)) {
       return result;
     }
     Integer version = result.getVersion();
-    Schema stored = version != null && version > 0
-        ? schemaRegistry.get(subject, version, true)
-        : null;
+    Schema stored = null;
+    if (version != null && version > 0) {
+      try {
+        stored = schemaRegistry.get(subject, version, true);
+      } catch (SchemaRegistryException e) {
+        // The write is already committed; a failed read must not fail the request
+        log.warn("Could not read stored version {} of subject {} for a register result "
+            + "without a schema body", version, subject, e);
+      }
+    }
     if (stored != null && hasBody(stored) && Objects.equals(stored.getId(), result.getId())) {
       log.warn("Register result for subject {} (id {}, version {}) had no schema body; "
           + "returning the stored version", subject, result.getId(), version);

@@ -30,6 +30,8 @@ import static org.mockito.Mockito.when;
 import io.confluent.kafka.schemaregistry.client.rest.entities.Schema;
 import io.confluent.kafka.schemaregistry.client.rest.entities.requests.RegisterSchemaRequest;
 import io.confluent.kafka.schemaregistry.client.rest.entities.requests.RegisterSchemaResponse;
+import io.confluent.kafka.schemaregistry.client.rest.entities.requests.TagSchemaRequest;
+import io.confluent.kafka.schemaregistry.exceptions.SchemaRegistryStoreException;
 import io.confluent.kafka.schemaregistry.rest.SchemaRegistryConfig;
 import io.confluent.kafka.schemaregistry.rest.handlers.UpdateRequestHandler;
 import io.confluent.kafka.schemaregistry.storage.SchemaRegistry;
@@ -125,12 +127,68 @@ class SubjectVersionsResourceGuidTest {
     verify(schemaRegistry, never()).get(anyString(), anyInt(), anyBoolean());
   }
 
+  @Test
+  void failedStoredVersionReadStillReturnsResult() throws Exception {
+    when(schemaRegistry.registerOrForward(eq(SUBJECT), any(), anyBoolean(), anyBoolean(), any()))
+        .thenReturn(new Schema(SUBJECT, 1, 7));
+    when(schemaRegistry.get(SUBJECT, 1, true))
+        .thenThrow(new SchemaRegistryStoreException("store timeout"));
+
+    RegisterSchemaResponse response = register();
+
+    assertEquals(7, response.getId());
+    assertNull(response.getGuid());
+  }
+
+  @Test
+  void failedStoredVersionReadStillReturnsModifyTagsResult() throws Exception {
+    Schema current = new Schema(SUBJECT, 1, 7, null, "AVRO", Collections.emptyList(), null, null,
+        AVRO_SCHEMA_STRING);
+    when(schemaRegistry.getUsingContexts(SUBJECT, 1, false)).thenReturn(current);
+    when(schemaRegistry.modifySchemaTagsOrForward(eq(SUBJECT), eq(current), any(), any()))
+        .thenReturn(new Schema(SUBJECT, 2, 8));
+    when(schemaRegistry.get(SUBJECT, 2, true))
+        .thenThrow(new SchemaRegistryStoreException("store timeout"));
+
+    AsyncResponse asyncResponse = mock(AsyncResponse.class);
+    resource.modifyTags(
+        asyncResponse, mock(HttpHeaders.class), SUBJECT, "1", new TagSchemaRequest());
+    RegisterSchemaResponse response = captureResponse(asyncResponse);
+
+    assertEquals(8, response.getId());
+    assertNull(response.getGuid());
+  }
+
+  @Test
+  void emptyBodyIsNotFormatted() throws Exception {
+    // A forwarded empty body with the MD5("") guid must not be rendered and keep that guid
+    Schema forwarded = new Schema(SUBJECT, 1, 7, EMPTY_MD5_GUID, "AVRO",
+        Collections.emptyList(), null, null, "");
+    when(schemaRegistry.registerOrForward(eq(SUBJECT), any(), anyBoolean(), anyBoolean(), any()))
+        .thenReturn(forwarded);
+
+    RegisterSchemaResponse response = register("resolved");
+
+    assertEquals(7, response.getId());
+    assertNull(response.getGuid());
+    verify(schemaRegistry, never()).parseSchema(any(), anyBoolean(), anyBoolean());
+  }
+
   private RegisterSchemaResponse register() {
+    return register("");
+  }
+
+  private RegisterSchemaResponse register(String format) {
     AsyncResponse asyncResponse = mock(AsyncResponse.class);
     RegisterSchemaRequest request = new RegisterSchemaRequest();
     request.setSchema(AVRO_SCHEMA_STRING);
     // normalize=true skips the config lookup the mock does not answer
-    resource.register(asyncResponse, mock(HttpHeaders.class), SUBJECT, true, "", false, request);
+    resource.register(
+        asyncResponse, mock(HttpHeaders.class), SUBJECT, true, format, false, request);
+    return captureResponse(asyncResponse);
+  }
+
+  private static RegisterSchemaResponse captureResponse(AsyncResponse asyncResponse) {
     ArgumentCaptor<RegisterSchemaResponse> captor =
         ArgumentCaptor.forClass(RegisterSchemaResponse.class);
     verify(asyncResponse).resume(captor.capture());
