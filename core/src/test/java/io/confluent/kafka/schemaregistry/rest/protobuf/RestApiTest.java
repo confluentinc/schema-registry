@@ -52,6 +52,7 @@ import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -215,6 +216,45 @@ public abstract class RestApiTest {
         new ProtobufSchema(latestSchema2.getSchema()).canonicalString(),
         "Registered schema should be found"
     );
+  }
+
+  @Test
+  public void testLookupSchemaWithoutLeadingDotOnOptionNames() throws Exception {
+    Map<String, String> schemas = getProtobufSchemaWithDependencies();
+    String subject = "confluent/meta.proto";
+    restApp.restClient.registerSchema(
+        schemas.get("confluent/meta.proto"), ProtobufSchema.TYPE, Collections.emptyList(), subject);
+    restApp.restClient.registerSchema(
+        schemas.get("ref.proto"), ProtobufSchema.TYPE, Collections.emptyList(), "reference");
+    SchemaReference ref = new SchemaReference("ref.proto", "reference", 1);
+    SchemaReference meta = new SchemaReference("confluent/meta.proto", "confluent/meta.proto", 1);
+    List<SchemaReference> refs = Arrays.asList(ref, meta);
+
+    // The text an earlier version made from the generated class, with no leading dot
+    String oldText = schemas.get("root.proto").replace("(.confluent.", "(confluent.");
+    int oldId = restApp.restClient.registerSchema(
+        oldText, ProtobufSchema.TYPE, refs, "referrer").getId();
+
+    ProtobufSchema schema = ProtobufSchemaUtils.getSchema(
+        Root.ReferrerMessage.newBuilder().build()).copy(refs);
+    assertNotEquals(oldText, schema.canonicalString());
+    Schema found = restApp.restClient.lookUpSubjectVersion(schema.canonicalString(),
+        ProtobufSchema.TYPE, schema.references(), "referrer", false);
+    assertEquals(oldId, found.getId().intValue(), "The earlier text should be found");
+    assertEquals(oldText, found.getSchema());
+
+    // Registering it is not a new version
+    int newId = restApp.restClient.registerSchema(
+        schema.canonicalString(), ProtobufSchema.TYPE, refs, "referrer").getId();
+    assertEquals(oldId, newId);
+    assertEquals(Collections.singletonList(1), restApp.restClient.getAllVersions("referrer"));
+
+    // The reverse: the earlier text finds a version registered with the dot
+    int qualifiedId = restApp.restClient.registerSchema(
+        schema.canonicalString(), ProtobufSchema.TYPE, refs, "referrer2").getId();
+    found = restApp.restClient.lookUpSubjectVersion(
+        oldText, ProtobufSchema.TYPE, refs, "referrer2", false);
+    assertEquals(qualifiedId, found.getId().intValue());
   }
 
   @Test
@@ -1185,12 +1225,12 @@ public abstract class RestApiTest {
         + "import \"confluent/meta.proto\";\n"
         + "\n"
         + "message ReferrerMessage {\n"
-        + "  option (confluent.message_meta) = {\n"
+        + "  option (.confluent.message_meta) = {\n"
         + "    doc: \"ReferrerMessage\"\n"
         + "  };\n"
         + "\n"
         + "  string root_id = 1;\n"
-        + "  .io.confluent.kafka.serializers.protobuf.test.ReferencedMessage ref = 2 [(confluent.field_meta) = {\n"
+        + "  .io.confluent.kafka.serializers.protobuf.test.ReferencedMessage ref = 2 [(.confluent.field_meta) = {\n"
         + "    doc: \"ReferencedMessage\"\n"
         + "  }];\n"
         + "}\n";
