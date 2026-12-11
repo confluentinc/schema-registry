@@ -2,7 +2,7 @@ syntax = "proto3";
 package io.confluent.protobuf.generated;
 
 message Row {
-  arrayNullableRepeatedWrapper arrayNullable = 1 [(confluent.field_meta) = {
+  arrayNullableRepeatedWrapper arrayNullable = 1 [(.confluent.field_meta) = {
     doc: "arrayNullable comment",
     params: [
       {
@@ -15,7 +15,7 @@ message Row {
       }
     ]
   }];
-  repeated elementNullableElementWrapper elementNullable = 2 [(confluent.field_meta) = {
+  repeated elementNullableElementWrapper elementNullable = 2 [(.confluent.field_meta) = {
     doc: "elementNullable comment",
     params: [
       {
@@ -28,7 +28,7 @@ message Row {
       }
     ]
   }];
-  arrayAndElementNullableRepeatedWrapper arrayAndElementNullable = 3 [(confluent.field_meta) = {
+  arrayAndElementNullableRepeatedWrapper arrayAndElementNullable = 3 [(.confluent.field_meta) = {
     doc: "arrayAndElementNullable comment",
     params: [
       {
@@ -49,7 +49,7 @@ message Row {
     optional int64 value = 1;
   }
   message arrayAndElementNullableRepeatedWrapper {
-    repeated valueElementWrapper value = 1 [(confluent.field_meta) = {
+    repeated valueElementWrapper value = 1 [(.confluent.field_meta) = {
       params: [
         {
           key: "flink.version",

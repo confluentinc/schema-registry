@@ -292,7 +292,18 @@ public class ProtobufSchemaUtils {
   protected static String toFormattedString(FormatContext ctx, ProtobufSchema schema) {
     if (ctx.normalize()) {
       ctx.collectTypeInfo(schema, true);
+      ctx.names = VisibleNames.of(schema.rawSchema(), schema.dependenciesWithLogicalTypes());
     }
+    return toString(ctx, schema.rawSchema());
+  }
+
+  // The text to compare schemas by, whatever version wrote them: a custom option name has no
+  // leading dot, and one that without the dot is another extension is marked
+  protected static String toLookupString(ProtobufSchema schema) {
+    FormatContext ctx = new FormatContext(false, false);
+    ctx.setPackageName(schema.rawSchema().getPackageName(), true);
+    ctx.names = VisibleNames.of(schema.rawSchema(), schema.dependenciesWithLogicalTypes());
+    ctx.lookupOptionNames = true;
     return toString(ctx, schema.rawSchema());
   }
 
@@ -410,8 +421,10 @@ public class ProtobufSchemaUtils {
       sb.append('\n');
       // Don't sort rpc elements to be consistent with the fact that
       // we don't sort message/enum elements
-      for (RpcElement rpc : service.getRpcs()) {
-        appendIndented(sb, toString(ctx, rpc));
+      try (Context.NamedScope nameScope = ctx.enterName(service.getName())) {
+        for (RpcElement rpc : service.getRpcs()) {
+          appendIndented(sb, toString(ctx, rpc));
+        }
       }
     }
     sb.append("}\n");
@@ -498,7 +511,7 @@ public class ProtobufSchemaUtils {
       sb.append('\n');
     }
 
-    List<OptionElement> options = ctx.filterOptions(type.getOptions());
+    List<OptionElement> options = ctx.filterOptions(type.getOptions(), 1);
     if (!options.isEmpty()) {
       for (OptionElement option : options) {
         appendIndented(sb, toOptionString(ctx, option));
@@ -526,7 +539,7 @@ public class ProtobufSchemaUtils {
     sb.append(" = ");
     sb.append(type.getTag());
 
-    List<OptionElement> options = ctx.filterOptions(type.getOptions());
+    List<OptionElement> options = ctx.filterOptions(type.getOptions(), 1);
     if (!options.isEmpty()) {
       sb.append(" ");
       appendOptions(ctx, sb, options);
@@ -570,7 +583,7 @@ public class ProtobufSchemaUtils {
         appendIndented(sb, toString(ctx, reserved));
       }
     }
-    List<OptionElement> options = ctx.filterOptions(type.getOptions());
+    List<OptionElement> options = ctx.filterOptions(type.getOptions(), 1);
     if (!options.isEmpty()) {
       sb.append('\n');
       for (OptionElement option : options) {
@@ -763,7 +776,7 @@ public class ProtobufSchemaUtils {
       }
     }
 
-    List<OptionElement> options = ctx.filterOptions(type.getOptions());
+    List<OptionElement> options = ctx.filterOptions(type.getOptions(), 1);
     if (!options.isEmpty()) {
       sb.append(" ");
       appendOptions(ctx, sb, options);
@@ -827,8 +840,11 @@ public class ProtobufSchemaUtils {
         fields = new ArrayList<>(fields);
         fields.sort(Comparator.comparing(FieldElement::getTag));
       }
-      for (FieldElement field : fields) {
-        appendIndented(sb, toString(ctx, field));
+      // The group is the scope of its fields
+      try (Context.NamedScope nameScope = ctx.enterName(group.getName())) {
+        for (FieldElement field : fields) {
+          appendIndented(sb, toString(ctx, field));
+        }
       }
     }
     sb.append("}\n");
@@ -1204,6 +1220,8 @@ public class ProtobufSchemaUtils {
     private boolean ignoreExtensions;
     private boolean normalize;
     private NumberFormat numberFormat;
+    private VisibleNames names;
+    private boolean lookupOptionNames;
 
     public FormatContext(boolean ignoreExtensions, boolean normalize) {
       super();
@@ -1236,13 +1254,30 @@ public class ProtobufSchemaUtils {
     }
 
     public List<OptionElement> filterOptions(List<OptionElement> options) {
+      return filterOptions(options, 0);
+    }
+
+    /**
+     * Filters and, if normalizing, qualifies the options of an element.
+     *
+     * @param outer how many of the innermost names entered lie inside the scope the options are
+     *     looked up from: 1 for a message, an enum or its values, whose own name was entered
+     */
+    public List<OptionElement> filterOptions(List<OptionElement> options, int outer) {
       if (options.isEmpty()) {
         return options;
+      }
+      if (lookupOptionNames) {
+        options = options.stream()
+            .map(o -> o.isParenthesized()
+                ? new OptionElement(lookupName(o.getName(), outer), o.getKind(), o.getValue(), true)
+                : o)
+            .collect(Collectors.toList());
       }
       if (ignoreExtensions) {
         // Remove custom options
         options = options.stream()
-            .filter(o -> !o.isParenthesized() || o.getName().startsWith(CONFLUENT_PREFIX))
+            .filter(o -> !o.isParenthesized() || unqualified(o).startsWith(CONFLUENT_PREFIX))
             .collect(Collectors.toList());
       }
       if (normalize) {
@@ -1252,6 +1287,10 @@ public class ProtobufSchemaUtils {
               if (o.isParenthesized()) {
                 String resolved = resolve(this::getExtendFieldForFullName, o.getName(), true);
                 if (resolved != null) {
+                  if (names != null) {
+                    // Keep a full name protoc would otherwise look up from an inner scope
+                    resolved = names.qualify(scopeName(true, outer), resolved);
+                  }
                   return transform(new OptionElement(
                       resolved,
                       o.getKind(),
@@ -1262,7 +1301,7 @@ public class ProtobufSchemaUtils {
               }
               return o;
             })
-            .sorted(Comparator.comparing(OptionElement::getName))
+            .sorted(Comparator.comparing(FormatContext::unqualified))
             .collect(Collectors.groupingBy(OptionElement::getName,
                 LinkedHashMap::new,  // deterministic order
                 Collectors.toList()))
@@ -1284,6 +1323,20 @@ public class ProtobufSchemaUtils {
             .collect(Collectors.toList());
       }
       return options;
+    }
+
+    // Written with no leading dot, a name an enclosing scope holds as an extension is that
+    // extension, not the one of its full name: "!" keeps it apart from the name with a dot
+    private String lookupName(String name, int outer) {
+      if (name.startsWith(".")) {
+        return name.substring(1);
+      }
+      return names.isOtherExtension(scopeName(true, outer), name) ? "!" + name : name;
+    }
+
+    private static String unqualified(OptionElement option) {
+      String name = option.getName();
+      return name.startsWith(".") ? name.substring(1) : name;
     }
 
     @SuppressWarnings("unchecked")
