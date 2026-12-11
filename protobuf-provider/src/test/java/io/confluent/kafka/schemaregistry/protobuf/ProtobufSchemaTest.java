@@ -4587,6 +4587,86 @@ public class ProtobufSchemaTest {
     assertFalse(unqualified.canLookup(other, fetcher));
   }
 
+  @Test
+  public void testLookupKeepsOptionNameThatIsAnotherExtension() {
+    Map<String, String> resolved = new HashMap<>();
+    resolved.put("opts.proto", fieldOptionText("opts", "marker", 50001));
+    resolved.put("app_opts.proto", fieldOptionText("app.opts", "marker", 50002));
+    List<SchemaReference> refs = Arrays.asList(
+        new SchemaReference("opts.proto", "opts", 1),
+        new SchemaReference("app_opts.proto", "app_opts", 1));
+    String event = "syntax = \"proto2\";\n"
+        + "package %s;\n"
+        + "\n"
+        + "import \"opts.proto\";\n"
+        + "import \"app_opts.proto\";\n"
+        + "\n"
+        + "message Event {\n"
+        + "  optional string value = 1 [(%s) = true];\n"
+        + "}\n";
+    MockSchemaRegistryClient fetcher = new MockSchemaRegistryClient();
+
+    // In package app, (opts.marker) is app.opts.marker: not the same schema as with the dot
+    ProtobufSchema unqualified = new ProtobufSchema(
+        String.format(event, "app", "opts.marker"), refs, resolved, null, null);
+    ProtobufSchema qualified = new ProtobufSchema(
+        String.format(event, "app", ".opts.marker"), refs, resolved, null, null);
+    assertFalse(qualified.canLookup(unqualified, fetcher));
+    assertFalse(unqualified.canLookup(qualified, fetcher));
+
+    // In package com.opts, protoc finds no com.opts.marker, so only opts.marker can be meant
+    unqualified = new ProtobufSchema(
+        String.format(event, "com.opts", "opts.marker"), refs, resolved, null, null);
+    qualified = new ProtobufSchema(
+        String.format(event, "com.opts", ".opts.marker"), refs, resolved, null, null);
+    assertTrue(qualified.canLookup(unqualified, fetcher));
+    assertTrue(unqualified.canLookup(qualified, fetcher));
+  }
+
+  @Test
+  public void testNormalizedCustomOptionNameCapturedByGroup() {
+    Map<String, String> resolved = new HashMap<>();
+    resolved.put("bare.proto", fieldOptionText("", "grp", 50001));
+    resolved.put("zcap.proto", fieldOptionText("Zeta", "marker", 50002));
+    List<SchemaReference> refs = Arrays.asList(
+        new SchemaReference("bare.proto", "bare", 1),
+        new SchemaReference("zcap.proto", "zcap", 1));
+    String event = "syntax = \"proto2\";\n"
+        + "package acme;\n"
+        + "\n"
+        + "import \"bare.proto\";\n"
+        + "import \"zcap.proto\";\n"
+        + "\n"
+        + "message Event {\n"
+        + "  optional group Grp = 1 {\n"
+        + "    optional int32 x = 1;\n"
+        + "  }\n"
+        + "  optional string a = 2 [(.grp) = true];\n"
+        + "  optional string b = 3 [(.Zeta.marker) = true];\n"
+        + "  oneof choice {\n"
+        + "    group Zeta = 4 {\n"
+        + "      optional int32 y = 1;\n"
+        + "    }\n"
+        + "    int32 c = 5;\n"
+        + "  }\n"
+        + "}\n";
+
+    // A group declares a field grp and a message Zeta in Event, which protoc finds first
+    String text = new ProtobufSchema(event, refs, resolved, null, null)
+        .normalize().canonicalString();
+    assertTrue(text, text.contains("optional string a = 2 [(.grp) = true];"));
+    assertTrue(text, text.contains("optional string b = 3 [(.Zeta.marker) = true];"));
+  }
+
+  private static String fieldOptionText(String packageName, String name, int number) {
+    return "syntax = \"proto2\";\n"
+        + (packageName.isEmpty() ? "" : "package " + packageName + ";\n")
+        + "import \"google/protobuf/descriptor.proto\";\n"
+        + "extend google.protobuf.FieldOptions {\n"
+        + "  optional bool " + name + " = " + number + ";\n"
+        + "}\n";
+  }
+
   private static FieldDescriptorProto extension(String name, String extendee) {
     return FieldDescriptorProto.newBuilder()
         .setName(name)

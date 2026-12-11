@@ -297,12 +297,14 @@ public class ProtobufSchemaUtils {
     return toString(ctx, schema.rawSchema());
   }
 
-  // The text with no custom option name starting with a dot, to compare schemas whatever
-  // version wrote them
-  protected static String toUnqualifiedOptionsString(ProtoFileElement protoFile) {
+  // The text to compare schemas by, whatever version wrote them: a custom option name has no
+  // leading dot, and one that without the dot is another extension is marked
+  protected static String toLookupString(ProtobufSchema schema) {
     FormatContext ctx = new FormatContext(false, false);
-    ctx.unqualifiedOptionNames = true;
-    return toString(ctx, protoFile);
+    ctx.setPackageName(schema.rawSchema().getPackageName(), true);
+    ctx.names = VisibleNames.of(schema.rawSchema(), schema.dependenciesWithLogicalTypes());
+    ctx.lookupOptionNames = true;
+    return toString(ctx, schema.rawSchema());
   }
 
   protected static String toString(ProtoFileElement protoFile) {
@@ -934,9 +936,6 @@ public class ProtobufSchemaUtils {
     StringBuilder sb = new StringBuilder();
     String name = option.getName();
     if (option.isParenthesized()) {
-      if (ctx.unqualifiedOptionNames) {
-        name = FormatContext.unqualified(option);
-      }
       sb.append("(").append(name).append(")");
     } else {
       sb.append(name);
@@ -1219,7 +1218,7 @@ public class ProtobufSchemaUtils {
     private boolean normalize;
     private NumberFormat numberFormat;
     private VisibleNames names;
-    private boolean unqualifiedOptionNames;
+    private boolean lookupOptionNames;
 
     public FormatContext(boolean ignoreExtensions, boolean normalize) {
       super();
@@ -1264,6 +1263,13 @@ public class ProtobufSchemaUtils {
     public List<OptionElement> filterOptions(List<OptionElement> options, int outer) {
       if (options.isEmpty()) {
         return options;
+      }
+      if (lookupOptionNames) {
+        options = options.stream()
+            .map(o -> o.isParenthesized()
+                ? new OptionElement(lookupName(o.getName(), outer), o.getKind(), o.getValue(), true)
+                : o)
+            .collect(Collectors.toList());
       }
       if (ignoreExtensions) {
         // Remove custom options
@@ -1314,6 +1320,15 @@ public class ProtobufSchemaUtils {
             .collect(Collectors.toList());
       }
       return options;
+    }
+
+    // Written with no leading dot, a name an enclosing scope holds as an extension is that
+    // extension, not the one of its full name: "!" keeps it apart from the name with a dot
+    private String lookupName(String name, int outer) {
+      if (name.startsWith(".")) {
+        return name.substring(1);
+      }
+      return names.isOtherExtension(scopeName(true, outer), name) ? "!" + name : name;
     }
 
     private static String unqualified(OptionElement option) {

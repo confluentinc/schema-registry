@@ -2644,7 +2644,8 @@ public class ProtobufSchema implements ParsedSchema {
   /**
    * Also equivalent are schemas that differ only in a leading dot on a custom option name. A
    * schema made from a descriptor has the dot where protoc needs it; earlier versions wrote none,
-   * and their schemas must still be found.
+   * and their schemas must still be found. Not if the name without the dot is another extension,
+   * one that an enclosing scope holds.
    */
   @Override
   public boolean equivalent(ParsedSchema schema) {
@@ -2661,8 +2662,8 @@ public class ProtobufSchema implements ParsedSchema {
     }
     return Objects.equals(metadata, that.metadata)
         && Objects.equals(ruleSet, that.ruleSet)
-        && ProtobufSchemaUtils.toUnqualifiedOptionsString(schemaObj)
-            .equals(ProtobufSchemaUtils.toUnqualifiedOptionsString(that.schemaObj));
+        && ProtobufSchemaUtils.toLookupString(this)
+            .equals(ProtobufSchemaUtils.toLookupString(that));
   }
 
   // A cheap test that may also be true of a schema with no such name

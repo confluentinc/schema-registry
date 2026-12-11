@@ -41,10 +41,12 @@ import com.squareup.wire.schema.internal.parser.ServiceElement;
 import com.squareup.wire.schema.internal.parser.TypeElement;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.EnumMap;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.Supplier;
@@ -59,25 +61,31 @@ final class VisibleNames {
 
   // Keyed by identity and weakly, so a file many others import is listed once. The values are
   // strings only, so they pin neither a descriptor nor its class loader.
-  private static final LoadingCache<FileDescriptor, Set<String>> SCOPES =
-      CacheBuilder.newBuilder()
-          .weakKeys()
-          .build(CacheLoader.from((FileDescriptor file) -> names(file.toProto(), false)));
-  private static final LoadingCache<FileDescriptor, Set<String>> ALL =
-      CacheBuilder.newBuilder()
-          .weakKeys()
-          .build(CacheLoader.from((FileDescriptor file) -> names(file.toProto(), true)));
+  private static final LoadingCache<FileDescriptor, Set<String>> SCOPES = cache(Kind.SCOPES);
+  private static final LoadingCache<FileDescriptor, Set<String>> ALL = cache(Kind.ALL);
+  private static final LoadingCache<FileDescriptor, Set<String>> EXTENSIONS =
+      cache(Kind.EXTENSIONS);
 
-  // The names of one file: those that are scopes (package, message, enum, service), and all.
+  // The names of a file to list: its scopes (package, message, enum, service), all of its
+  // names, or its extensions.
+  private enum Kind {
+    SCOPES, ALL, EXTENSIONS
+  }
+
   private interface FileNames {
-    Set<String> scopes();
+    Set<String> names(Kind kind);
+  }
 
-    Set<String> all();
+  private static LoadingCache<FileDescriptor, Set<String>> cache(Kind kind) {
+    return CacheBuilder.newBuilder()
+        .weakKeys()
+        .build(CacheLoader.from((FileDescriptor file) -> names(file.toProto(), kind)));
   }
 
   private final Supplier<List<FileNames>> loader;
   private List<FileNames> files;
-  private final Map<String, Boolean> decisions = new HashMap<>();
+  // By scope and first part of a name, the enclosing scope that captures it, or "" if none
+  private final Map<String, String> capturing = new HashMap<>();
 
   private VisibleNames(Supplier<List<FileNames>> loader) {
     this.loader = loader;
@@ -92,15 +100,14 @@ final class VisibleNames {
       }
       List<FileNames> files = new ArrayList<>(visible.size());
       for (FileDescriptor fd : visible) {
-        files.add(new FileNames() {
-          @Override
-          public Set<String> scopes() {
-            return SCOPES.getUnchecked(fd);
-          }
-
-          @Override
-          public Set<String> all() {
-            return ALL.getUnchecked(fd);
+        files.add(kind -> {
+          switch (kind) {
+            case SCOPES:
+              return SCOPES.getUnchecked(fd);
+            case ALL:
+              return ALL.getUnchecked(fd);
+            default:
+              return EXTENSIONS.getUnchecked(fd);
           }
         });
       }
@@ -112,8 +119,7 @@ final class VisibleNames {
    * For a file whose imports are not known: only its own names are seen.
    */
   static VisibleNames of(FileDescriptorProto file) {
-    return new VisibleNames(() -> Collections.singletonList(
-        lazy(() -> names(file, false), () -> names(file, true))));
+    return new VisibleNames(() -> Collections.singletonList(lazy(kind -> names(file, kind))));
   }
 
   static VisibleNames of(ProtoFileElement file, Map<String, ProtoFileElement> dependencies) {
@@ -129,7 +135,7 @@ final class VisibleNames {
       }
       List<FileNames> files = new ArrayList<>(visible.size());
       for (ProtoFileElement element : visible) {
-        files.add(lazy(() -> elementNames(element, false), () -> elementNames(element, true)));
+        files.add(lazy(kind -> elementNames(element, kind)));
       }
       return files;
     });
@@ -154,27 +160,10 @@ final class VisibleNames {
     }
   }
 
-  private static FileNames lazy(Supplier<Set<String>> scopes, Supplier<Set<String>> all) {
-    return new FileNames() {
-      private Set<String> scopeNames;
-      private Set<String> allNames;
-
-      @Override
-      public Set<String> scopes() {
-        if (scopeNames == null) {
-          scopeNames = scopes.get();
-        }
-        return scopeNames;
-      }
-
-      @Override
-      public Set<String> all() {
-        if (allNames == null) {
-          allNames = all.get();
-        }
-        return allNames;
-      }
-    };
+  // Lists the names of a kind when they are first asked for
+  private static FileNames lazy(FileNames names) {
+    Map<Kind, Set<String>> listed = new EnumMap<>(Kind.class);
+    return kind -> listed.computeIfAbsent(kind, names::names);
   }
 
   /**
@@ -190,38 +179,49 @@ final class VisibleNames {
    * the given scope: with a leading dot if protoc would otherwise look it up somewhere else.
    */
   String qualify(String scope, String fullName) {
-    return needsLeadingDot(scope, fullName) ? "." + fullName : fullName;
+    return capturingScope(scope, fullName).isEmpty() ? fullName : "." + fullName;
   }
 
-  private boolean needsLeadingDot(String scope, String fullName) {
-    if (scope.isEmpty() || fullName.startsWith(".")) {
-      return false;
+  /**
+   * Returns whether a name written without a leading dot, for an element declared in the given
+   * scope, is another extension than the one of that full name: one of an enclosing scope.
+   */
+  boolean isOtherExtension(String scope, String name) {
+    String enclosing = capturingScope(scope, name);
+    return !enclosing.isEmpty() && isVisible(enclosing + "." + name, Kind.EXTENSIONS);
+  }
+
+  // The innermost enclosing scope in which protoc finds the first part of the name and so
+  // stops looking, or "" if it reaches the outermost scope
+  private String capturingScope(String scope, String name) {
+    if (scope.isEmpty() || name.startsWith(".")) {
+      return "";
     }
-    int dot = fullName.indexOf('.');
+    int dot = name.indexOf('.');
     // Past its first part, a name is only looked up in a scope; alone, it is any name found
     boolean compound = dot >= 0;
-    String first = compound ? fullName.substring(0, dot) : fullName;
-    return decisions.computeIfAbsent(scope + (compound ? "\n" : "\t") + first, k -> {
+    String first = compound ? name.substring(0, dot) : name;
+    return capturing.computeIfAbsent(scope + (compound ? "\n" : "\t") + first, k -> {
       String enclosing = scope;
       while (true) {
-        if (isVisible(enclosing + "." + first, compound)) {
-          return true;
+        if (isVisible(enclosing + "." + first, compound ? Kind.SCOPES : Kind.ALL)) {
+          return enclosing;
         }
         int last = enclosing.lastIndexOf('.');
         if (last < 0) {
-          return false;
+          return "";
         }
         enclosing = enclosing.substring(0, last);
       }
     });
   }
 
-  private boolean isVisible(String name, boolean scopesOnly) {
+  private boolean isVisible(String name, Kind kind) {
     if (files == null) {
       files = loader.get();
     }
     for (FileNames file : files) {
-      if ((scopesOnly ? file.scopes() : file.all()).contains(name)) {
+      if (file.names(kind).contains(name)) {
         return true;
       }
     }
@@ -260,26 +260,30 @@ final class VisibleNames {
     }
   }
 
-  private static Set<String> names(FileDescriptorProto file, boolean all) {
+  private static Set<String> names(FileDescriptorProto file, Kind kind) {
     Set<String> names = new HashSet<>();
     String packageName = file.getPackage();
-    addPackage(names, packageName);
+    if (kind != Kind.EXTENSIONS) {
+      addPackage(names, packageName);
+    }
     for (DescriptorProto message : file.getMessageTypeList()) {
-      addMessage(names, packageName, message, all);
+      addMessage(names, packageName, message, kind);
     }
     for (EnumDescriptorProto enumType : file.getEnumTypeList()) {
-      addEnum(names, packageName, enumType, all);
+      addEnum(names, packageName, enumType, kind);
     }
     for (ServiceDescriptorProto service : file.getServiceList()) {
       String name = join(packageName, service.getName());
-      names.add(name);
-      if (all) {
+      if (kind != Kind.EXTENSIONS) {
+        names.add(name);
+      }
+      if (kind == Kind.ALL) {
         for (MethodDescriptorProto method : service.getMethodList()) {
           names.add(join(name, method.getName()));
         }
       }
     }
-    if (all) {
+    if (kind != Kind.SCOPES) {
       for (FieldDescriptorProto extension : file.getExtensionList()) {
         names.add(join(packageName, extension.getName()));
       }
@@ -288,22 +292,26 @@ final class VisibleNames {
   }
 
   private static void addMessage(
-      Set<String> names, String scope, DescriptorProto message, boolean all) {
+      Set<String> names, String scope, DescriptorProto message, Kind kind) {
     String name = join(scope, message.getName());
-    names.add(name);
+    if (kind != Kind.EXTENSIONS) {
+      names.add(name);
+    }
     for (DescriptorProto nested : message.getNestedTypeList()) {
-      addMessage(names, name, nested, all);
+      addMessage(names, name, nested, kind);
     }
     for (EnumDescriptorProto nested : message.getEnumTypeList()) {
-      addEnum(names, name, nested, all);
+      addEnum(names, name, nested, kind);
     }
-    if (all) {
+    if (kind == Kind.ALL) {
       for (FieldDescriptorProto field : message.getFieldList()) {
         names.add(join(name, field.getName()));
       }
       for (OneofDescriptorProto oneof : message.getOneofDeclList()) {
         names.add(join(name, oneof.getName()));
       }
+    }
+    if (kind != Kind.SCOPES) {
       for (FieldDescriptorProto extension : message.getExtensionList()) {
         names.add(join(name, extension.getName()));
       }
@@ -311,9 +319,11 @@ final class VisibleNames {
   }
 
   private static void addEnum(
-      Set<String> names, String scope, EnumDescriptorProto enumType, boolean all) {
-    names.add(join(scope, enumType.getName()));
-    if (all) {
+      Set<String> names, String scope, EnumDescriptorProto enumType, Kind kind) {
+    if (kind != Kind.EXTENSIONS) {
+      names.add(join(scope, enumType.getName()));
+    }
+    if (kind == Kind.ALL) {
       // An enum's values are names of the scope the enum is in
       for (EnumValueDescriptorProto value : enumType.getValueList()) {
         names.add(join(scope, value.getName()));
@@ -321,39 +331,45 @@ final class VisibleNames {
     }
   }
 
-  private static Set<String> elementNames(ProtoFileElement file, boolean all) {
+  private static Set<String> elementNames(ProtoFileElement file, Kind kind) {
     Set<String> names = new HashSet<>();
     String packageName = file.getPackageName() == null ? "" : file.getPackageName();
-    addPackage(names, packageName);
-    addTypes(names, packageName, file.getTypes(), all);
+    if (kind != Kind.EXTENSIONS) {
+      addPackage(names, packageName);
+    }
+    addTypes(names, packageName, file.getTypes(), kind);
     for (ServiceElement service : file.getServices()) {
       String name = join(packageName, service.getName());
-      names.add(name);
-      if (all) {
+      if (kind != Kind.EXTENSIONS) {
+        names.add(name);
+      }
+      if (kind == Kind.ALL) {
         for (RpcElement rpc : service.getRpcs()) {
           names.add(join(name, rpc.getName()));
         }
       }
     }
-    if (all) {
+    if (kind != Kind.SCOPES) {
       addExtensions(names, packageName, file.getExtendDeclarations());
     }
     return names;
   }
 
   private static void addTypes(
-      Set<String> names, String scope, List<TypeElement> types, boolean all) {
+      Set<String> names, String scope, List<TypeElement> types, Kind kind) {
     for (TypeElement type : types) {
       String name = join(scope, type.getName());
-      names.add(name);
+      if (kind != Kind.EXTENSIONS) {
+        names.add(name);
+      }
       if (type instanceof MessageElement) {
         MessageElement message = (MessageElement) type;
-        addTypes(names, name, message.getNestedTypes(), all);
-        // A group declares a message of its name as well as a field
-        for (GroupElement group : message.getGroups()) {
-          names.add(join(name, group.getName()));
+        addTypes(names, name, message.getNestedTypes(), kind);
+        addGroups(names, name, message.getGroups(), kind);
+        for (OneOfElement oneof : message.getOneOfs()) {
+          addGroups(names, name, oneof.getGroups(), kind);
         }
-        if (all) {
+        if (kind == Kind.ALL) {
           for (FieldElement field : message.getFields()) {
             names.add(join(name, field.getName()));
           }
@@ -363,13 +379,29 @@ final class VisibleNames {
               names.add(join(name, field.getName()));
             }
           }
+        }
+        if (kind != Kind.SCOPES) {
           addExtensions(names, name, message.getExtendDeclarations());
         }
-      } else if (all && type instanceof EnumElement) {
+      } else if (kind == Kind.ALL && type instanceof EnumElement) {
         // An enum's values are names of the scope the enum is in
         for (EnumConstantElement constant : ((EnumElement) type).getConstants()) {
           names.add(join(scope, constant.getName()));
         }
+      }
+    }
+  }
+
+  // A group, also one in a oneof, declares in its message both a message of its name and a
+  // field of that name in lower case
+  private static void addGroups(
+      Set<String> names, String scope, List<GroupElement> groups, Kind kind) {
+    for (GroupElement group : groups) {
+      if (kind != Kind.EXTENSIONS) {
+        names.add(join(scope, group.getName()));
+      }
+      if (kind == Kind.ALL) {
+        names.add(join(scope, group.getName().toLowerCase(Locale.ROOT)));
       }
     }
   }
