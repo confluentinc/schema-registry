@@ -1118,16 +1118,16 @@ public final class TypeAlter {
   /**
    * Refuses a new version referring to an older version of a type than {@code was}, those of the
    * version it follows, did: one only a soft-deleted version had. The way out names what to
-   * {@code drop}. Under LOGICAL, which the statement's {@code policy} or the subject's may set,
-   * the registry checks soft-deleted versions itself.
+   * {@code drop}. Under a logical policy, which the statement's {@code policy} or the subject's
+   * may set, the registry checks soft-deleted versions itself.
    */
   static void refuseOlderReferences(TypeLookup lookup, String subject,
       List<SchemaReference> was, List<SchemaReference> now, String policy, String refused,
       String drop) {
     List<ColumnIds.Move> back = ColumnIds.moves(was, now).stream()
         .filter(m -> m.to() < m.from()).collect(Collectors.toList());
-    if (back.isEmpty() || CompatibilityPolicy.forName(policy != null ? policy
-        : lookup.config(subject).getCompatibilityPolicy()) == CompatibilityPolicy.LOGICAL) {
+    if (back.isEmpty() || CompatibilityPolicy.isLogical(CompatibilityPolicy.forName(policy != null
+        ? policy : lookup.config(subject).getCompatibilityPolicy()))) {
       return;
     }
     throw new TypeRefusedException(refused + ": " + back.stream()
@@ -1141,8 +1141,8 @@ public final class TypeAlter {
   /**
    * Refuses a new version where the subject's level and policy would refuse it after a dropped
    * version, {@code md}, and at a transitive level after the dropped versions before it: the
-   * registry checks dropped versions only under LOGICAL. A refusal starts with {@code refused}
-   * and names a version as {@code which} does.
+   * registry checks dropped versions only under a logical policy. A refusal starts with
+   * {@code refused} and names a version as {@code which} does.
    */
   static void refuseIncompatible(TypeLookup lookup, String subject, SchemaType format,
       SchemaMetadata md, LogicalType lt, String policy, String refused,
@@ -1168,7 +1168,7 @@ public final class TypeAlter {
         || level == CompatibilityLevel.FORWARD_TRANSITIVE
         || level == CompatibilityLevel.FULL_TRANSITIVE;
     if (level == null || level == CompatibilityLevel.NONE
-        || applied == CompatibilityPolicy.LOGICAL || !dropped && !transitive) {
+        || CompatibilityPolicy.isLogical(applied) || !dropped && !transitive) {
       return;
     }
     // The most recent first, as the one the new version follows.

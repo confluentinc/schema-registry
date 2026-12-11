@@ -475,13 +475,13 @@ public class SchemaRegistryConfig extends RestConfig {
       + "reserved fields in metadata. It also checks for the presence of any field names "
       + "beginning with $$";
   protected static final String LOGICAL_CHECKS_DOC = "Which compatibility checks "
-      + "compatibilityPolicy=LOGICAL runs, as a comma-separated list of +CHECK to enable a check "
-      + "and -CHECK to disable it, e.g. -FIELD_DELETED. A check not listed keeps its default: "
-      + "every check is enabled.";
+      + "compatibilityPolicy=LOGICAL or LOGICAL_V3 runs, as a comma-separated list of +CHECK to "
+      + "enable a check and -CHECK to disable it, e.g. -FIELD_DELETED. A check not listed keeps "
+      + "its default: every check is enabled.";
   protected static final String PROVENANCE_FIELD_PAIRING_DOC = "How the provenance check of "
-      + "compatibilityPolicy=LOGICAL pairs the fields of a version with those of the versions it "
-      + "is checked against: NAME pairs them by name, as without provenance, and CHECK_ID by "
-      + "provenance check id.";
+      + "compatibilityPolicy=LOGICAL or LOGICAL_V3 pairs the fields of a version with those of the "
+      + "versions it is checked against: NAME pairs them by name, as without provenance, and "
+      + "CHECK_ID by provenance check id.";
   protected static final String VALIDATE_NEW_SCHEMAS_DOC = "Determines whether validation for new "
       + "schemas is enabled or not. If enabled, it validates both namespaces and defaults in Avro.";
   protected static final String REJECT_EMPTY_SUBJECT_DOC =
