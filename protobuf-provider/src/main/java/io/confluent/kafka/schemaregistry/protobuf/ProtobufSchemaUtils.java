@@ -292,8 +292,17 @@ public class ProtobufSchemaUtils {
   protected static String toFormattedString(FormatContext ctx, ProtobufSchema schema) {
     if (ctx.normalize()) {
       ctx.collectTypeInfo(schema, true);
+      ctx.names = VisibleNames.of(schema.rawSchema(), schema.dependenciesWithLogicalTypes());
     }
     return toString(ctx, schema.rawSchema());
+  }
+
+  // The text with no custom option name starting with a dot, to compare schemas whatever
+  // version wrote them
+  protected static String toUnqualifiedOptionsString(ProtoFileElement protoFile) {
+    FormatContext ctx = new FormatContext(false, false);
+    ctx.unqualifiedOptionNames = true;
+    return toString(ctx, protoFile);
   }
 
   protected static String toString(ProtoFileElement protoFile) {
@@ -410,8 +419,10 @@ public class ProtobufSchemaUtils {
       sb.append('\n');
       // Don't sort rpc elements to be consistent with the fact that
       // we don't sort message/enum elements
-      for (RpcElement rpc : service.getRpcs()) {
-        appendIndented(sb, toString(ctx, rpc));
+      try (Context.NamedScope nameScope = ctx.enterName(service.getName())) {
+        for (RpcElement rpc : service.getRpcs()) {
+          appendIndented(sb, toString(ctx, rpc));
+        }
       }
     }
     sb.append("}\n");
@@ -498,7 +509,7 @@ public class ProtobufSchemaUtils {
       sb.append('\n');
     }
 
-    List<OptionElement> options = ctx.filterOptions(type.getOptions());
+    List<OptionElement> options = ctx.filterOptions(type.getOptions(), 1);
     if (!options.isEmpty()) {
       for (OptionElement option : options) {
         appendIndented(sb, toOptionString(ctx, option));
@@ -526,7 +537,7 @@ public class ProtobufSchemaUtils {
     sb.append(" = ");
     sb.append(type.getTag());
 
-    List<OptionElement> options = ctx.filterOptions(type.getOptions());
+    List<OptionElement> options = ctx.filterOptions(type.getOptions(), 1);
     if (!options.isEmpty()) {
       sb.append(" ");
       appendOptions(ctx, sb, options);
@@ -570,7 +581,7 @@ public class ProtobufSchemaUtils {
         appendIndented(sb, toString(ctx, reserved));
       }
     }
-    List<OptionElement> options = ctx.filterOptions(type.getOptions());
+    List<OptionElement> options = ctx.filterOptions(type.getOptions(), 1);
     if (!options.isEmpty()) {
       sb.append('\n');
       for (OptionElement option : options) {
@@ -763,7 +774,7 @@ public class ProtobufSchemaUtils {
       }
     }
 
-    List<OptionElement> options = ctx.filterOptions(type.getOptions());
+    List<OptionElement> options = ctx.filterOptions(type.getOptions(), 1);
     if (!options.isEmpty()) {
       sb.append(" ");
       appendOptions(ctx, sb, options);
@@ -923,6 +934,9 @@ public class ProtobufSchemaUtils {
     StringBuilder sb = new StringBuilder();
     String name = option.getName();
     if (option.isParenthesized()) {
+      if (ctx.unqualifiedOptionNames) {
+        name = FormatContext.unqualified(option);
+      }
       sb.append("(").append(name).append(")");
     } else {
       sb.append(name);
@@ -1204,6 +1218,8 @@ public class ProtobufSchemaUtils {
     private boolean ignoreExtensions;
     private boolean normalize;
     private NumberFormat numberFormat;
+    private VisibleNames names;
+    private boolean unqualifiedOptionNames;
 
     public FormatContext(boolean ignoreExtensions, boolean normalize) {
       super();
@@ -1236,13 +1252,23 @@ public class ProtobufSchemaUtils {
     }
 
     public List<OptionElement> filterOptions(List<OptionElement> options) {
+      return filterOptions(options, 0);
+    }
+
+    /**
+     * Filters and, if normalizing, qualifies the options of an element.
+     *
+     * @param outer how many of the innermost names entered lie inside the scope the options are
+     *     looked up from: 1 for a message, an enum or its values, whose own name was entered
+     */
+    public List<OptionElement> filterOptions(List<OptionElement> options, int outer) {
       if (options.isEmpty()) {
         return options;
       }
       if (ignoreExtensions) {
         // Remove custom options
         options = options.stream()
-            .filter(o -> !o.isParenthesized() || o.getName().startsWith(CONFLUENT_PREFIX))
+            .filter(o -> !o.isParenthesized() || unqualified(o).startsWith(CONFLUENT_PREFIX))
             .collect(Collectors.toList());
       }
       if (normalize) {
@@ -1252,6 +1278,10 @@ public class ProtobufSchemaUtils {
               if (o.isParenthesized()) {
                 String resolved = resolve(this::getExtendFieldForFullName, o.getName(), true);
                 if (resolved != null) {
+                  if (names != null) {
+                    // Keep a full name protoc would otherwise look up from an inner scope
+                    resolved = names.qualify(scopeName(true, outer), resolved);
+                  }
                   return transform(new OptionElement(
                       resolved,
                       o.getKind(),
@@ -1262,7 +1292,7 @@ public class ProtobufSchemaUtils {
               }
               return o;
             })
-            .sorted(Comparator.comparing(OptionElement::getName))
+            .sorted(Comparator.comparing(FormatContext::unqualified))
             .collect(Collectors.groupingBy(OptionElement::getName,
                 LinkedHashMap::new,  // deterministic order
                 Collectors.toList()))
@@ -1284,6 +1314,11 @@ public class ProtobufSchemaUtils {
             .collect(Collectors.toList());
       }
       return options;
+    }
+
+    private static String unqualified(OptionElement option) {
+      String name = option.getName();
+      return name.startsWith(".") ? name.substring(1) : name;
     }
 
     @SuppressWarnings("unchecked")
