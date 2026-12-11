@@ -166,14 +166,18 @@ public interface SchemaRegistry extends SchemaVersionFetcher {
 
   /**
    * Rejects a user-requested permanent delete when the subject's effective compatibilityPolicy
-   * is LOGICAL. Cascading deletes of a STRONG association do not call this.
+   * is LOGICAL or LOGICAL_V3. Cascading deletes of a STRONG association do not call this.
    */
   default void checkPermanentDeleteAllowed(String subject, boolean permanentDelete)
       throws SchemaRegistryException {
-    if (permanentDelete && CompatibilityPolicy.forName(
-        getConfigInScope(subject).getCompatibilityPolicy()) == CompatibilityPolicy.LOGICAL) {
+    if (!permanentDelete) {
+      return;
+    }
+    CompatibilityPolicy policy =
+        CompatibilityPolicy.forName(getConfigInScope(subject).getCompatibilityPolicy());
+    if (CompatibilityPolicy.isLogical(policy)) {
       throw new OperationNotPermittedException("Permanent delete is not allowed for subject "
-          + subject + " because compatibilityPolicy=LOGICAL");
+          + subject + " because compatibilityPolicy=" + policy);
     }
   }
 
@@ -190,12 +194,12 @@ public interface SchemaRegistry extends SchemaVersionFetcher {
 
   /**
    * Whether compatibility for {@code subject} is checked against its soft-deleted versions too,
-   * as under an effective LOGICAL compatibilityPolicy: a soft-deleted version's records are still
-   * read, and the tables LOGICAL protects have applied it.
+   * as under an effective LOGICAL or LOGICAL_V3 compatibilityPolicy: a soft-deleted version's
+   * records are still read, and the tables those policies protect have applied it.
    */
   default boolean checksSoftDeletedVersions(String subject) throws SchemaRegistryException {
-    return CompatibilityPolicy.forName(getConfigInScope(subject).getCompatibilityPolicy())
-        == CompatibilityPolicy.LOGICAL;
+    return CompatibilityPolicy.isLogical(
+        CompatibilityPolicy.forName(getConfigInScope(subject).getCompatibilityPolicy()));
   }
 
   /**
