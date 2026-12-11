@@ -840,8 +840,11 @@ public class ProtobufSchemaUtils {
         fields = new ArrayList<>(fields);
         fields.sort(Comparator.comparing(FieldElement::getTag));
       }
-      for (FieldElement field : fields) {
-        appendIndented(sb, toString(ctx, field));
+      // The group is the scope of its fields
+      try (Context.NamedScope nameScope = ctx.enterName(group.getName())) {
+        for (FieldElement field : fields) {
+          appendIndented(sb, toString(ctx, field));
+        }
       }
     }
     sb.append("}\n");

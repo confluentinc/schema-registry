@@ -392,16 +392,20 @@ final class VisibleNames {
     }
   }
 
-  // A group, also one in a oneof, declares in its message both a message of its name and a
-  // field of that name in lower case
+  // A group, also one in a oneof, declares in its message both a message of its name, which
+  // holds the group's fields, and a field of that name in lower case
   private static void addGroups(
       Set<String> names, String scope, List<GroupElement> groups, Kind kind) {
     for (GroupElement group : groups) {
+      String name = join(scope, group.getName());
       if (kind != Kind.EXTENSIONS) {
-        names.add(join(scope, group.getName()));
+        names.add(name);
       }
       if (kind == Kind.ALL) {
         names.add(join(scope, group.getName().toLowerCase(Locale.ROOT)));
+        for (FieldElement field : group.getFields()) {
+          names.add(join(name, field.getName()));
+        }
       }
     }
   }

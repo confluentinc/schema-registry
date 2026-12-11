@@ -4658,6 +4658,40 @@ public class ProtobufSchemaTest {
     assertTrue(text, text.contains("optional string b = 3 [(.Zeta.marker) = true];"));
   }
 
+  @Test
+  public void testNormalizedCustomOptionNameCapturedInsideGroup() {
+    Map<String, String> resolved =
+        Collections.singletonMap("bare.proto", fieldOptionText("", "marker", 50001));
+    List<SchemaReference> refs =
+        Collections.singletonList(new SchemaReference("bare.proto", "bare", 1));
+    String event = "syntax = \"proto2\";\n"
+        + "package acme;\n"
+        + "\n"
+        + "import \"bare.proto\";\n"
+        + "\n"
+        + "message Event {\n"
+        + "  optional group Grp = 1 {\n"
+        + "    optional int32 marker = 1;\n"
+        + "    optional int32 x = 2 [(.marker) = true];\n"
+        + "  }\n"
+        + "  optional string a = 3 [(.marker) = true];\n"
+        + "  oneof choice {\n"
+        + "    group Other = 4 {\n"
+        + "      optional int32 marker = 1;\n"
+        + "      optional int32 y = 2 [(.marker) = true];\n"
+        + "    }\n"
+        + "    int32 c = 5;\n"
+        + "  }\n"
+        + "}\n";
+
+    // A group is the scope of its fields: protoc finds its field marker first, from inside it
+    String text = new ProtobufSchema(event, refs, resolved, null, null)
+        .normalize().canonicalString();
+    assertTrue(text, text.contains("optional int32 x = 2 [(.marker) = true];"));
+    assertTrue(text, text.contains("optional int32 y = 2 [(.marker) = true];"));
+    assertTrue(text, text.contains("optional string a = 3 [(marker) = true];"));
+  }
+
   private static String fieldOptionText(String packageName, String name, int number) {
     return "syntax = \"proto2\";\n"
         + (packageName.isEmpty() ? "" : "package " + packageName + ";\n")
