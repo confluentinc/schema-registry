@@ -40,12 +40,16 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * The types a type names: each is another subject, which the type refers to by a schema
  * reference to its latest version.
  */
 public final class TypeReferences {
+
+  private static final Logger log = LoggerFactory.getLogger(TypeReferences.class);
 
   /** Builds a script from the aliases it needs. */
   public interface ScriptBuilder {
@@ -357,6 +361,8 @@ public final class TypeReferences {
         file.getMessageTypes().forEach(m -> declared(m, names));
       } catch (RuntimeException e) {
         // Unread, it names none.
+        log.debug("Cannot read the types that version {} of subject {} declares",
+            md.getVersion(), md.getSubject(), e);
       }
     } else if (parsed instanceof AvroSchema) {
       declared(((AvroSchema) parsed).rawSchema(), names);
@@ -380,7 +386,10 @@ public final class TypeReferences {
   private static ParsedSchema written(TypeLookup lookup, SchemaMetadata md) {
     try {
       return md == null ? null : lookup.parse(md);
+    } catch (UncheckedIOException e) {
+      throw e;
     } catch (RuntimeException e) {
+      log.debug("Cannot parse version {} of subject {}", md.getVersion(), md.getSubject(), e);
       return null;
     }
   }
