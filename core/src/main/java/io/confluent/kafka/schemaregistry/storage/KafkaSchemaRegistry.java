@@ -1738,6 +1738,12 @@ public class KafkaSchemaRegistry extends AbstractSchemaRegistry implements
       kafkaStore.waitUntilKafkaReaderReachesLastOffset(subject, kafkaStoreTimeoutMs);
       ConfigValue oldConfig = (ConfigValue) kafkaStore.get(configKey);
       ConfigValue newConfig = ConfigValue.update(subject, oldConfig, config, ruleSetHandler);
+      // An update that changes nothing, such as an empty one, writes nothing: it neither
+      // creates a record where there was none nor rewrites the one there is
+      ConfigValue current = oldConfig != null ? oldConfig : new ConfigValue(subject, new Config());
+      if (newConfig.equals(current)) {
+        return newConfig.toConfigEntity();
+      }
       kafkaStore.put(configKey, newConfig);
       log.debug("Wrote new config: {} to the Kafka data store with key {}", config, configKey);
       return newConfig.toConfigEntity();
