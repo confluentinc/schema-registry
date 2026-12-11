@@ -193,4 +193,14 @@ public class SchemaTest {
     assertEquals(created, metadata.getCreateTimestamp());
     assertEquals(created, new Schema("subject1", metadata).getCreateTimestamp());
   }
+
+  @Test
+  public void testGetGuidWithEmptyBodyIsNull() {
+    // MD5("") (d41d8cd9-...) is a guid no registered schema has (#4859)
+    Schema schema = new Schema("subject1", 1, 100, null, "AVRO", Collections.emptyList(),
+        null, null, "");
+    assertNull(schema.getGuid());
+    assertNotNull(new Schema("subject1", 1, 100, null, "AVRO", Collections.emptyList(),
+        null, null, "\"string\"").getGuid());
+  }
 }
