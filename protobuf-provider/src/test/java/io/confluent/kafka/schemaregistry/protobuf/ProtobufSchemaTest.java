@@ -21,17 +21,22 @@ import com.fasterxml.jackson.databind.module.SimpleModule;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.google.common.collect.ImmutableSet;
 import com.google.protobuf.ByteString;
+import com.google.protobuf.DescriptorProtos;
 import com.google.protobuf.DescriptorProtos.DescriptorProto;
 import com.google.protobuf.DescriptorProtos.FieldDescriptorProto;
 import com.google.protobuf.DescriptorProtos.FileDescriptorProto;
+import com.google.protobuf.DescriptorProtos.OneofDescriptorProto;
+import com.google.protobuf.DescriptorProtos.OneofOptions;
 import com.google.protobuf.Descriptors.Descriptor;
 import com.google.protobuf.Descriptors.EnumDescriptor;
 import com.google.protobuf.Descriptors.FieldDescriptor;
 import com.google.protobuf.Descriptors.FileDescriptor;
 import com.google.protobuf.DynamicMessage;
+import com.google.protobuf.ExtensionRegistry;
 import com.google.protobuf.Int32Value;
 import com.google.protobuf.Int64Value;
 import com.google.protobuf.Message;
+import com.google.protobuf.UnknownFieldSet;
 import com.squareup.wire.schema.internal.parser.ProtoFileElement;
 import io.confluent.kafka.schemaregistry.ParsedSchema;
 import io.confluent.kafka.schemaregistry.client.rest.entities.SchemaEntity;
@@ -964,6 +969,61 @@ public class ProtobufSchemaTest {
     assertEquals(canonicalString, schema.canonicalString());
     ProtobufSchema normalizedSchema = schema.normalize();
     assertEquals(normalized, normalizedSchema.canonicalString());
+  }
+
+  @Test
+  public void testOneofCustomOptions() throws Exception {
+    FieldDescriptorProto required = FieldDescriptorProto.newBuilder()
+        .setName("required")
+        .setNumber(50000)
+        .setLabel(FieldDescriptorProto.Label.LABEL_OPTIONAL)
+        .setType(FieldDescriptorProto.Type.TYPE_BOOL)
+        .setExtendee(".google.protobuf.OneofOptions")
+        .build();
+    OneofOptions oneofOptions = OneofOptions.newBuilder()
+        .setUnknownFields(UnknownFieldSet.newBuilder()
+            .addField(50000, UnknownFieldSet.Field.newBuilder().addVarint(1).build())
+            .build())
+        .build();
+    DescriptorProto message = DescriptorProto.newBuilder()
+        .setName("Reply")
+        .addOneofDecl(OneofDescriptorProto.newBuilder()
+            .setName("outcome")
+            .setOptions(oneofOptions))
+        .addField(FieldDescriptorProto.newBuilder()
+            .setName("ok")
+            .setNumber(1)
+            .setLabel(FieldDescriptorProto.Label.LABEL_OPTIONAL)
+            .setType(FieldDescriptorProto.Type.TYPE_STRING)
+            .setOneofIndex(0))
+        .addField(FieldDescriptorProto.newBuilder()
+            .setName("error")
+            .setNumber(2)
+            .setLabel(FieldDescriptorProto.Label.LABEL_OPTIONAL)
+            .setType(FieldDescriptorProto.Type.TYPE_STRING)
+            .setOneofIndex(0))
+        .build();
+    FileDescriptorProto fileProto = FileDescriptorProto.newBuilder()
+        .setName("oneof_options.proto")
+        .setPackage("test")
+        .setSyntax("proto3")
+        .addDependency("google/protobuf/descriptor.proto")
+        .addExtension(required)
+        .addMessageType(message)
+        .build();
+    FileDescriptor[] dependencies = {DescriptorProtos.getDescriptor()};
+    // Options parse as unknown fields until reparsed with the extension registered,
+    // as generated code does
+    FileDescriptor withUnknownOptions = FileDescriptor.buildFrom(fileProto, dependencies);
+    ExtensionRegistry registry = ExtensionRegistry.newInstance();
+    registry.add(withUnknownOptions.findExtensionByName("required"));
+    FileDescriptor file = FileDescriptor.buildFrom(
+        FileDescriptorProto.parseFrom(fileProto.toByteString(), registry), dependencies);
+
+    ProtobufSchema schema = new ProtobufSchema(file.findMessageTypeByName("Reply"));
+
+    assertTrue(schema.canonicalString(),
+        schema.canonicalString().contains("option (test.required) = true;"));
   }
 
   @Test
