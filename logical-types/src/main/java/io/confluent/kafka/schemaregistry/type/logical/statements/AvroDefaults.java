@@ -62,7 +62,8 @@ public final class AvroDefaults {
     }
     throw new TypeRefusedException("The default "
         + (value instanceof CharSequence ? Formats.quoted(value) : String.valueOf(value))
-        + " of attribute " + name + " cannot be read as " + to.getType() + ", as Avro reads a "
+        + " of attribute " + name + " cannot be read as " + to.getType() + ", as Avro reads "
+        + ("AEIO".indexOf(from.getType().name().charAt(0)) >= 0 ? "an " : "a ")
         + from.getType() + " written before the change", cause);
   }
 
