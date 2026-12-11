@@ -2656,19 +2656,37 @@ public class ProtobufSchema implements ParsedSchema {
       return false;
     }
     ProtobufSchema that = (ProtobufSchema) schema;
-    if (schemaObj == null || that.schemaObj == null
-        || !(hasQualifiedOptionName(this) || hasQualifiedOptionName(that))) {
+    if (schemaObj == null || that.schemaObj == null) {
       return false;
     }
+    // Render the schemas again only if they can match: a lookup compares every version
     return Objects.equals(metadata, that.metadata)
         && Objects.equals(ruleSet, that.ruleSet)
+        && sameButForOptionDots(canonicalString(), that.canonicalString())
         && ProtobufSchemaUtils.toLookupString(this)
             .equals(ProtobufSchemaUtils.toLookupString(that));
   }
 
-  // A cheap test that may also be true of a schema with no such name
-  private static boolean hasQualifiedOptionName(ProtobufSchema schema) {
-    return schema.canonicalString().contains("(.");
+  // Whether the texts are the same but for a dot after an opening parenthesis, as texts that
+  // differ only in the leading dots of their custom option names are
+  private static boolean sameButForOptionDots(String text, String other) {
+    int i = 0;
+    int j = 0;
+    while (i < text.length() && j < other.length()) {
+      char c = text.charAt(i);
+      char d = other.charAt(j);
+      if (c == d) {
+        i++;
+        j++;
+      } else if (c == '.' && i > 0 && text.charAt(i - 1) == '(') {
+        i++;
+      } else if (d == '.' && j > 0 && other.charAt(j - 1) == '(') {
+        j++;
+      } else {
+        return false;
+      }
+    }
+    return i == text.length() && j == other.length();
   }
 
   /**
