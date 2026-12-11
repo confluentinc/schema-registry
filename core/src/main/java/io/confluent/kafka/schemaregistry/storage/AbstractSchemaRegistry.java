@@ -1347,11 +1347,12 @@ public abstract class AbstractSchemaRegistry implements SchemaRegistry,
     CompatibilityLevel compatibility = CompatibilityLevel.forName(config.getCompatibilityLevel());
     CompatibilityPolicy compatibilityPolicy =
             CompatibilityPolicy.forName(config.getCompatibilityPolicy());
-    if (compatibilityPolicy == CompatibilityPolicy.LOGICAL
+    if (CompatibilityPolicy.isLogical(compatibilityPolicy)
             && !LogicalPolicyChecker.supportsLevel(compatibility)) {
-      // LOGICAL requires a backward-compatible level (Iceberg supports only backward evolution),
-      // so any other level is rejected regardless of the schema being registered.
-      errorMessages.add(LogicalPolicyChecker.unsupportedLevelMessage(compatibility));
+      // A logical policy requires a backward-compatible level (Iceberg supports only backward
+      // evolution), so any other level is rejected regardless of the schema being registered.
+      errorMessages.add(
+          LogicalPolicyChecker.unsupportedLevelMessage(compatibility, compatibilityPolicy));
       return errorMessages;
     }
     String compatibilityGroup = config.getCompatibilityGroup();
@@ -1364,12 +1365,13 @@ public abstract class AbstractSchemaRegistry implements SchemaRegistry,
                       getCompatibilityGroupValue(s.schema(), compatibilityGroup)))
               .collect(Collectors.toList());
     }
-    if (compatibilityPolicy == CompatibilityPolicy.LOGICAL) {
-      // Additive: the native check below still runs, as LENIENT; LOGICAL layers the Flink/Iceberg
-      // logical-type checks on top, so it can only make registration stricter than LENIENT.
+    if (CompatibilityPolicy.isLogical(compatibilityPolicy)) {
+      // Additive: the native check below still runs, as LENIENT; a logical policy layers the
+      // Flink/Iceberg logical-type checks on top, so it can only make registration stricter than
+      // LENIENT.
       errorMessages.addAll(
               LogicalPolicyChecker.check(parsedSchema, previousSchemas, compatibility,
-                  logicalChecks));
+                  logicalChecks, compatibilityPolicy));
     }
     errorMessages.addAll(
             parsedSchema.isCompatible(compatibility, compatibilityPolicy, previousSchemas));
