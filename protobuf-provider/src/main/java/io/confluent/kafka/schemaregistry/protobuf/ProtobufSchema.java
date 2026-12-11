@@ -1199,6 +1199,7 @@ public class ProtobufSchema implements ParsedSchema {
       FeatureSet featureSet = oneofOptions.getFeatures();
       options.add(toFeaturesOption(featureSet));
     }
+    options.addAll(toCustomOptions(oneofOptions));
     // NOTE: skip groups
     return new OneOfElement(name, "", fields.build(),
         Collections.emptyList(), options.build(), DEFAULT_LOCATION);
