@@ -16,6 +16,7 @@
 package io.confluent.kafka.schemaregistry.storage;
 
 import io.confluent.kafka.schemaregistry.CompatibilityLevel;
+import io.confluent.kafka.schemaregistry.CompatibilityPolicy;
 import io.confluent.kafka.schemaregistry.ParsedSchema;
 import io.confluent.kafka.schemaregistry.ParsedSchemaHolder;
 import io.confluent.kafka.schemaregistry.SimpleParsedSchemaHolder;
@@ -25,10 +26,10 @@ import io.confluent.kafka.schemaregistry.type.logical.LogicalType;
 import io.confluent.kafka.schemaregistry.type.logical.SchemaType;
 import io.confluent.kafka.schemaregistry.type.logical.policy.FieldPairing;
 import io.confluent.kafka.schemaregistry.type.logical.policy.Incompatibility.Rule;
+import io.confluent.kafka.schemaregistry.type.logical.policy.LogicalTypeChecker.Mode;
 import io.confluent.kafka.schemaregistry.type.logical.provenance.ProvenanceHistory;
 import io.confluent.kafka.schemaregistry.type.logical.provenance.ProvenanceReport;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -115,15 +116,29 @@ public final class ProvenancePolicyChecker {
       List<? extends ParsedSchemaHolder> history, List<Integer> versionNumbers,
       List<Integer> previousVersions, CompatibilityLevel level, PairBy pairBy,
       int candidateNumber, boolean registering, Set<Rule> enabledRules) {
+    return check(subject, newSchema, history, versionNumbers, previousVersions, level, pairBy,
+        candidateNumber, registering, enabledRules, CompatibilityPolicy.LOGICAL);
+  }
+
+  /**
+   * As {@link #check(String, ParsedSchema, List, List, List, CompatibilityLevel, PairBy, int,
+   * boolean, Set)}, in the modes {@code policy} picks, per {@link LogicalPolicyChecker#modesFor}.
+   */
+  static List<String> check(String subject, ParsedSchema newSchema,
+      List<? extends ParsedSchemaHolder> history, List<Integer> versionNumbers,
+      List<Integer> previousVersions, CompatibilityLevel level, PairBy pairBy,
+      int candidateNumber, boolean registering, Set<Rule> enabledRules,
+      CompatibilityPolicy policy) {
+    List<Mode> modes = LogicalPolicyChecker.modesFor(policy);
     List<String> errors = new ArrayList<>();
     LogicalType newLogical;
     try {
       newLogical = LogicalPolicyChecker.toPolicyLogicalType(newSchema);
     } catch (RuntimeException e) {
-      errors.add(LogicalPolicyChecker.describeUnconvertible(e));
+      errors.add(LogicalPolicyChecker.describeUnconvertible(e, modes));
       return errors;
     }
-    errors.addAll(LogicalPolicyChecker.describeValidity(newLogical));
+    errors.addAll(LogicalPolicyChecker.describeValidity(newLogical, modes));
 
     List<Integer> selected = selectForComparison(previousVersions, level);
     if (selected.isEmpty()) {
@@ -153,17 +168,17 @@ public final class ProvenancePolicyChecker {
       if (reached[0] < candidate) {
         if (!registering) {
           // Registration must not be blocked by an old version; a verdict cannot skip one.
-          errors.add(describeBlocked("through an earlier version", e.getMessage()));
+          errors.add(describeBlocked("through an earlier version", e.getMessage(), modes));
           return errors;
         }
-        log.warn("An earlier version of subject {} blocks schema provenance ({}), so LOGICAL "
-            + "pairs it by name", subject, e.getMessage());
+        log.warn("An earlier version of subject {} blocks schema provenance ({}), so {} "
+            + "pairs it by name", subject, e.getMessage(), policy);
         return LogicalPolicyChecker.check(newSchema, holders(history, previousVersions), level,
-            enabledRules);
+            enabledRules, policy);
       }
       errors.add(describeBlocked(
           registering ? "with the schema being registered" : "with this version",
-          e.getMessage()));
+          e.getMessage(), modes));
       return errors;
     }
     for (int version : toCompare) {
@@ -174,11 +189,11 @@ public final class ProvenancePolicyChecker {
           : null;
       if (LogicalPolicyChecker.checksBackward(level)) {
         LogicalPolicyChecker.addCompareErrors(errors, previousLogical, newLogical,
-            provenance.pairing(pairBy, version, candidate), enabledRules, schemaType);
+            provenance.pairing(pairBy, version, candidate), enabledRules, schemaType, modes);
       }
       if (LogicalPolicyChecker.checksForward(level)) {
         LogicalPolicyChecker.addCompareErrors(errors, newLogical, previousLogical,
-            provenance.pairing(pairBy, candidate, version), enabledRules, schemaType);
+            provenance.pairing(pairBy, candidate, version), enabledRules, schemaType, modes);
       }
     }
     return errors;
@@ -218,11 +233,11 @@ public final class ProvenancePolicyChecker {
    * Provenance that cannot be computed, {@code where} as the description says, in the shape of the
    * other findings. Every mode is named, since no pairing is known for any.
    */
-  private static String describeBlocked(String where, String message) {
-    String modes = Arrays.stream(LogicalPolicyChecker.MODES)
+  private static String describeBlocked(String where, String message, List<Mode> modes) {
+    String category = modes.stream()
         .map(mode -> "\"" + mode + "\"")
         .collect(Collectors.joining(", "));
-    return "{errorType:\"PROVENANCE_UNAVAILABLE\", category:[" + modes
+    return "{errorType:\"PROVENANCE_UNAVAILABLE\", category:[" + category
         + "], description:\"Schema provenance cannot be computed " + where + ": " + message
         + "\", additionalInfo:\"\"}";
   }
