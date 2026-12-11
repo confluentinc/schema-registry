@@ -80,6 +80,7 @@ import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.stream.Collectors;
 
 @Path("/subjects/{subject}/versions")
@@ -496,8 +497,8 @@ public class SubjectVersionsResource {
       if (!normalize) {
         normalize = Boolean.TRUE.equals(schemaRegistry.getConfigInScope(subjectName).isNormalize());
       }
-      Schema result = schemaRegistry.registerOrForward(
-          subjectName, request, normalize, force, headerProperties);
+      Schema result = withStoredBody(subjectName, schemaRegistry.registerOrForward(
+          subjectName, request, normalize, force, headerProperties));
       // `format` renders the response: `logical` emits the stored native schema as logical-types
       // DDL, any other value applies the native formatter.
       if (result.getSchema() != null && format != null && !format.trim().isEmpty()) {
@@ -513,7 +514,7 @@ public class SubjectVersionsResource {
         }
         result.setGuid(originalGuid);
       }
-      registerSchemaResponse = new RegisterSchemaResponse(result);
+      registerSchemaResponse = toRegisterSchemaResponse(result);
     } catch (IdDoesNotMatchException e) {
       throw Errors.idDoesNotMatchException(e);
     } catch (InvalidSchemaException e) {
@@ -734,9 +735,9 @@ public class SubjectVersionsResource {
         }
       }
 
-      Schema result =
-          schemaRegistry.modifySchemaTagsOrForward(subject, schema, request, headerProperties);
-      registerSchemaResponse = new RegisterSchemaResponse(result);
+      Schema result = withStoredBody(subject,
+          schemaRegistry.modifySchemaTagsOrForward(subject, schema, request, headerProperties));
+      registerSchemaResponse = toRegisterSchemaResponse(result);
     } catch (InvalidSchemaException e) {
       throw Errors.invalidSchemaException(e);
     } catch (SchemaTooLargeException e) {
@@ -761,5 +762,35 @@ public class SubjectVersionsResource {
       throw Errors.schemaRegistryException("Error while registering schema", e);
     }
     asyncResponse.resume(registerSchemaResponse);
+  }
+
+  /**
+   * A result without a body, such as one forwarded from an older leader, cannot vouch for its
+   * guid, so read the stored version instead; if that has no body either, it is returned as is.
+   */
+  private Schema withStoredBody(String subject, Schema result) throws SchemaRegistryException {
+    if (result == null || hasBody(result)) {
+      return result;
+    }
+    Integer version = result.getVersion();
+    Schema stored = version != null && version > 0
+        ? schemaRegistry.get(subject, version, true)
+        : null;
+    return stored != null && hasBody(stored) && Objects.equals(stored.getId(), result.getId())
+        ? stored
+        : result;
+  }
+
+  // Without a body the guid cannot be checked against the stored schema, so it is left out
+  private static RegisterSchemaResponse toRegisterSchemaResponse(Schema result) {
+    RegisterSchemaResponse response = new RegisterSchemaResponse(result);
+    if (!hasBody(result)) {
+      response.setGuid(null);
+    }
+    return response;
+  }
+
+  private static boolean hasBody(Schema schema) {
+    return schema.getSchema() != null && !schema.getSchema().isEmpty();
   }
 }
