@@ -21,9 +21,12 @@ import com.fasterxml.jackson.databind.module.SimpleModule;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.google.common.collect.ImmutableSet;
 import com.google.protobuf.ByteString;
+import com.google.protobuf.DescriptorProtos;
 import com.google.protobuf.DescriptorProtos.DescriptorProto;
 import com.google.protobuf.DescriptorProtos.FieldDescriptorProto;
 import com.google.protobuf.DescriptorProtos.FileDescriptorProto;
+import com.google.protobuf.DescriptorProtos.OneofDescriptorProto;
+import com.google.protobuf.DescriptorProtos.OneofOptions;
 import com.google.protobuf.Descriptors.Descriptor;
 import com.google.protobuf.Descriptors.EnumDescriptor;
 import com.google.protobuf.Descriptors.FieldDescriptor;
@@ -964,6 +967,59 @@ public class ProtobufSchemaTest {
     assertEquals(canonicalString, schema.canonicalString());
     ProtobufSchema normalizedSchema = schema.normalize();
     assertEquals(normalized, normalizedSchema.canonicalString());
+  }
+
+  @Test
+  public void testOneofCustomOptionFromDescriptor() throws Exception {
+    FileDescriptor options = FileDescriptor.buildFrom(FileDescriptorProto.newBuilder()
+        .setName("options.proto")
+        .setPackage("acme.options")
+        .addDependency("google/protobuf/descriptor.proto")
+        .addExtension(FieldDescriptorProto.newBuilder()
+            .setName("required")
+            .setNumber(50001)
+            .setLabel(FieldDescriptorProto.Label.LABEL_OPTIONAL)
+            .setType(FieldDescriptorProto.Type.TYPE_BOOL)
+            .setExtendee(".google.protobuf.OneofOptions"))
+        .build(), new FileDescriptor[]{DescriptorProtos.getDescriptor()});
+    OneofOptions oneofOptions = OneofOptions.newBuilder()
+        .setField(options.findExtensionByName("required"), true)
+        .build();
+    FileDescriptor event = FileDescriptor.buildFrom(FileDescriptorProto.newBuilder()
+        .setName("event.proto")
+        .setSyntax("proto3")
+        .addDependency("options.proto")
+        .addMessageType(DescriptorProto.newBuilder()
+            .setName("Reply")
+            .addOneofDecl(OneofDescriptorProto.newBuilder()
+                .setName("outcome")
+                .setOptions(oneofOptions))
+            .addField(FieldDescriptorProto.newBuilder()
+                .setName("ok")
+                .setNumber(1)
+                .setType(FieldDescriptorProto.Type.TYPE_STRING)
+                .setOneofIndex(0))
+            .addField(FieldDescriptorProto.newBuilder()
+                .setName("error")
+                .setNumber(2)
+                .setType(FieldDescriptorProto.Type.TYPE_STRING)
+                .setOneofIndex(0)))
+        .build(), new FileDescriptor[]{options});
+
+    String expected = "syntax = \"proto3\";\n"
+        + "\n"
+        + "import \"options.proto\";\n"
+        + "\n"
+        + "message Reply {\n"
+        + "  oneof outcome {\n"
+        + "    option (acme.options.required) = true;\n"
+        + "  \n"
+        + "    string ok = 1;\n"
+        + "    string error = 2;\n"
+        + "  }\n"
+        + "}\n";
+    ProtobufSchema schema = new ProtobufSchema(event.findMessageTypeByName("Reply"));
+    assertEquals(expected, schema.canonicalString());
   }
 
   @Test
