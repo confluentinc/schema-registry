@@ -776,9 +776,15 @@ public class SubjectVersionsResource {
     Schema stored = version != null && version > 0
         ? schemaRegistry.get(subject, version, true)
         : null;
-    return stored != null && hasBody(stored) && Objects.equals(stored.getId(), result.getId())
-        ? stored
-        : result;
+    if (stored != null && hasBody(stored) && Objects.equals(stored.getId(), result.getId())) {
+      log.warn("Register result for subject {} (id {}, version {}) had no schema body; "
+          + "returning the stored version", subject, result.getId(), version);
+      return stored;
+    }
+    log.warn("Register result for subject {} (id {}, version {}) had no schema body, nor "
+        + "has a stored version with that id; returning it without a guid",
+        subject, result.getId(), version);
+    return result;
   }
 
   // Without a body the guid cannot be checked against the stored schema, so it is left out
