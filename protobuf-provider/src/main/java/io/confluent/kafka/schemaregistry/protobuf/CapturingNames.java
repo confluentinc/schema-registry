@@ -343,14 +343,17 @@ final class CapturingNames {
     return name.append(ProtobufSchema.MAP_ENTRY_SUFFIX).toString();
   }
 
-  // A group declares a message of its name, which holds its fields, and a field of that name
-  // in lower case
+  // A group declares a message of its name, which holds its fields and the entry messages of
+  // its map fields, and a field of that name in lower case
   private static void addGroups(Names names, List<GroupElement> groups) {
     for (GroupElement group : groups) {
       names.scope(group.getName());
       names.other(group.getName().toLowerCase(Locale.ROOT));
       for (FieldElement field : group.getFields()) {
         names.other(field.getName());
+        if (field.getType().startsWith("map<")) {
+          names.scope(mapEntryName(field.getName()));
+        }
       }
     }
   }

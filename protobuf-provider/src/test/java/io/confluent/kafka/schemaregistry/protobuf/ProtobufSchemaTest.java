@@ -4790,6 +4790,30 @@ public class ProtobufSchemaTest {
     }
   }
 
+  @Test
+  public void testNormalizedCustomOptionNameCapturedByMapEntryInGroup() {
+    Map<String, String> resolved =
+        Collections.singletonMap("attrs.proto", fieldOptionText("AttrsEntry", "marker", 50001));
+    List<SchemaReference> refs =
+        Collections.singletonList(new SchemaReference("attrs.proto", "attrs", 1));
+    String event = "syntax = \"proto2\";\n"
+        + "package acme;\n"
+        + "\n"
+        + "import \"attrs.proto\";\n"
+        + "\n"
+        + "message Event {\n"
+        + "  optional group Grp = 1 {\n"
+        + "    map<string, string> attrs = 1;\n"
+        + "    optional string a = 2 [(.AttrsEntry.marker) = true];\n"
+        + "  }\n"
+        + "}\n";
+
+    // For the map field, protoc declares a message AttrsEntry in the group, and finds it first
+    String text = new ProtobufSchema(event, refs, resolved, null, null)
+        .normalize().canonicalString();
+    assertTrue(text, text.contains("optional string a = 2 [(.AttrsEntry.marker) = true];"));
+  }
+
   private static String fieldOptionText(String packageName, String name, int number) {
     return "syntax = \"proto2\";\n"
         + (packageName.isEmpty() ? "" : "package " + packageName + ";\n")
