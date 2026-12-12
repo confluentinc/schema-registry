@@ -4784,6 +4784,51 @@ public class ProtobufSchemaTest {
     }
   }
 
+  @Test
+  public void testLookupWithSpelledOutMapEntry() {
+    Map<String, String> resolved = new HashMap<>();
+    resolved.put("attrs.proto", fieldOptionText("AttrsEntry", "marker", 50001));
+    resolved.put("app_attrs.proto", fieldOptionText("app.AttrsEntry", "marker", 50002));
+    List<SchemaReference> refs = Arrays.asList(
+        new SchemaReference("attrs.proto", "attrs", 1),
+        new SchemaReference("app_attrs.proto", "app_attrs", 1));
+    String event = "syntax = \"proto3\";\n"
+        + "package app;\n"
+        + "\n"
+        + "import \"attrs.proto\";\n"
+        + "import \"app_attrs.proto\";\n"
+        + "\n"
+        + "message Event {\n"
+        + "  %s\n"
+        + "  string a = 2 [(%s) = true];\n"
+        + "}\n";
+    String spelledOut = "repeated attrsEntry attrs = 1;\n"
+        + "  message attrsEntry {\n"
+        + "    option map_entry = true;\n"
+        + "    string key = 1;\n"
+        + "    string value = 2;\n"
+        + "  }";
+    MockSchemaRegistryClient fetcher = new MockSchemaRegistryClient();
+
+    // The schema declares no AttrsEntry in Event, so (AttrsEntry.marker) is app.AttrsEntry.marker
+    ProtobufSchema unqualified = new ProtobufSchema(
+        String.format(event, spelledOut, "AttrsEntry.marker"), refs, resolved, null, null);
+    ProtobufSchema qualified = new ProtobufSchema(
+        String.format(event, spelledOut, ".AttrsEntry.marker"), refs, resolved, null, null);
+    assertFalse(qualified.canLookup(unqualified, fetcher));
+    assertFalse(unqualified.canLookup(qualified, fetcher));
+
+    // For a map field protoc declares one, where it finds no marker: only the name with the
+    // dot can be meant
+    String map = "map<string, string> attrs = 1;";
+    unqualified = new ProtobufSchema(
+        String.format(event, map, "AttrsEntry.marker"), refs, resolved, null, null);
+    qualified = new ProtobufSchema(
+        String.format(event, map, ".AttrsEntry.marker"), refs, resolved, null, null);
+    assertTrue(qualified.canLookup(unqualified, fetcher));
+    assertTrue(unqualified.canLookup(qualified, fetcher));
+  }
+
   private static String fieldOptionText(String packageName, String name, int number) {
     return "syntax = \"proto2\";\n"
         + (packageName.isEmpty() ? "" : "package " + packageName + ";\n")

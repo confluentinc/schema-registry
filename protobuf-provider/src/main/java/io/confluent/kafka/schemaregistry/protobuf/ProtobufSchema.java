@@ -3938,7 +3938,7 @@ public class ProtobufSchema implements ParsedSchema {
     Set<SchemaEntity> entityToModify = new LinkedHashSet<>(tagsToAddMap.keySet());
     entityToModify.addAll(tagsToRemoveMap.keySet());
     Map<Object, OptionElement> optionCache = new HashMap<>();
-    VisibleNames names = VisibleNames.of(original, dependenciesWithLogicalTypes());
+    VisibleNames names = VisibleNames.of(original, dependenciesWithLogicalTypes(), false);
 
     for (SchemaEntity entity : entityToModify) {
       String[] identifiers = entity.getNormalizedPath().split("\\.");

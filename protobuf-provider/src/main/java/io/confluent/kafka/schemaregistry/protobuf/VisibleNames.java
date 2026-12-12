@@ -121,7 +121,14 @@ final class VisibleNames {
     return new VisibleNames(() -> Collections.singletonList(lazy(kind -> names(file, kind))));
   }
 
-  static VisibleNames of(ProtoFileElement file, Map<String, ProtoFileElement> dependencies) {
+  /**
+   * For a schema given as text.
+   *
+   * @param normalized whether the names are for the schema's normalized text, in which a map
+   *     entry message it spells out is written as a map field
+   */
+  static VisibleNames of(
+      ProtoFileElement file, Map<String, ProtoFileElement> dependencies, boolean normalized) {
     return new VisibleNames(() -> {
       List<ProtoFileElement> visible = new ArrayList<>();
       visible.add(file);
@@ -134,7 +141,9 @@ final class VisibleNames {
       }
       List<FileNames> files = new ArrayList<>(visible.size());
       for (ProtoFileElement element : visible) {
-        files.add(lazy(kind -> elementNames(element, kind)));
+        // Only the schema's own file is written again: the files it imports stay as they are
+        boolean mapFields = normalized && element == file;
+        files.add(lazy(kind -> elementNames(element, kind, mapFields)));
       }
       return files;
     });
@@ -330,13 +339,13 @@ final class VisibleNames {
     }
   }
 
-  private static Set<String> elementNames(ProtoFileElement file, Kind kind) {
+  private static Set<String> elementNames(ProtoFileElement file, Kind kind, boolean mapFields) {
     Set<String> names = new HashSet<>();
     String packageName = file.getPackageName() == null ? "" : file.getPackageName();
     if (kind != Kind.EXTENSIONS) {
       addPackage(names, packageName);
     }
-    addTypes(names, packageName, file.getTypes(), kind);
+    addTypes(names, packageName, file.getTypes(), kind, mapFields);
     for (ServiceElement service : file.getServices()) {
       String name = join(packageName, service.getName());
       if (kind != Kind.EXTENSIONS) {
@@ -355,7 +364,7 @@ final class VisibleNames {
   }
 
   private static void addTypes(
-      Set<String> names, String scope, List<TypeElement> types, Kind kind) {
+      Set<String> names, String scope, List<TypeElement> types, Kind kind, boolean mapFields) {
     for (TypeElement type : types) {
       String name = join(scope, type.getName());
       if (kind != Kind.EXTENSIONS) {
@@ -363,9 +372,9 @@ final class VisibleNames {
       }
       if (type instanceof MessageElement) {
         MessageElement message = (MessageElement) type;
-        addTypes(names, name, message.getNestedTypes(), kind);
+        addTypes(names, name, message.getNestedTypes(), kind, mapFields);
         if (kind != Kind.EXTENSIONS) {
-          addMapEntries(names, name, message);
+          addMapEntries(names, name, message, mapFields);
         }
         addGroups(names, name, message.getGroups(), kind);
         for (OneOfElement oneof : message.getOneOfs()) {
@@ -395,14 +404,17 @@ final class VisibleNames {
   }
 
   // For a map field, protoc declares in the field's message a message for its entries, named
-  // after the field. So it does for an entry message the schema spells out under any name,
-  // once the schema is normalized and the field is written as a map.
-  private static void addMapEntries(Set<String> names, String scope, MessageElement message) {
+  // after the field. An entry message the schema spells out, under any name, becomes such a
+  // field only in normalized text: elsewhere the message it declares is the one there is.
+  private static void addMapEntries(
+      Set<String> names, String scope, MessageElement message, boolean mapFields) {
     Set<String> entries = new HashSet<>();
-    for (TypeElement nested : message.getNestedTypes()) {
-      if (ProtobufSchema.findOption("map_entry", nested.getOptions())
-          .map(o -> Boolean.valueOf(o.getValue().toString())).orElse(false)) {
-        entries.add(nested.getName());
+    if (mapFields) {
+      for (TypeElement nested : message.getNestedTypes()) {
+        if (ProtobufSchema.findOption("map_entry", nested.getOptions())
+            .map(o -> Boolean.valueOf(o.getValue().toString())).orElse(false)) {
+          entries.add(nested.getName());
+        }
       }
     }
     for (FieldElement field : message.getFields()) {

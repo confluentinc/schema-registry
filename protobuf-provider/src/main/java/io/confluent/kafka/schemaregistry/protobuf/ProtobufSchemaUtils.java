@@ -292,7 +292,8 @@ public class ProtobufSchemaUtils {
   protected static String toFormattedString(FormatContext ctx, ProtobufSchema schema) {
     if (ctx.normalize()) {
       ctx.collectTypeInfo(schema, true);
-      ctx.names = VisibleNames.of(schema.rawSchema(), schema.dependenciesWithLogicalTypes());
+      ctx.names =
+          VisibleNames.of(schema.rawSchema(), schema.dependenciesWithLogicalTypes(), true);
     }
     return toString(ctx, schema.rawSchema());
   }
@@ -302,7 +303,7 @@ public class ProtobufSchemaUtils {
   protected static String toLookupString(ProtobufSchema schema) {
     FormatContext ctx = new FormatContext(false, false);
     ctx.setPackageName(schema.rawSchema().getPackageName(), true);
-    ctx.names = VisibleNames.of(schema.rawSchema(), schema.dependenciesWithLogicalTypes());
+    ctx.names = VisibleNames.of(schema.rawSchema(), schema.dependenciesWithLogicalTypes(), false);
     ctx.lookupOptionNames = true;
     return toString(ctx, schema.rawSchema());
   }
