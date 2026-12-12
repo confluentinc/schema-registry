@@ -24,7 +24,9 @@ import com.google.protobuf.ByteString;
 import com.google.protobuf.DescriptorProtos;
 import com.google.protobuf.DescriptorProtos.DescriptorProto;
 import com.google.protobuf.DescriptorProtos.FieldDescriptorProto;
+import com.google.protobuf.DescriptorProtos.FieldOptions;
 import com.google.protobuf.DescriptorProtos.FileDescriptorProto;
+import com.google.protobuf.DescriptorProtos.MessageOptions;
 import com.google.protobuf.DescriptorProtos.OneofDescriptorProto;
 import com.google.protobuf.DescriptorProtos.OneofOptions;
 import com.google.protobuf.Descriptors.Descriptor;
@@ -86,6 +88,7 @@ import static io.confluent.kafka.schemaregistry.protobuf.ProtobufSchema.PROTO3;
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
@@ -4361,6 +4364,522 @@ public class ProtobufSchemaTest {
     }
     file.addMessageType(message);
     return FileDescriptor.buildFrom(file.build(), imports.toArray(new FileDescriptor[0]));
+  }
+
+  @Test
+  public void testCustomOptionNameFromDescriptorNeedsLeadingDot() throws Exception {
+    FileDescriptor options = optionsFile("options.proto", "acme.options",
+        extension("marker", ".google.protobuf.FieldOptions"));
+    FieldOptions marker = FieldOptions.newBuilder()
+        .setField(options.findExtensionByName("marker"), true)
+        .build();
+
+    // protoc finds the package com.acme first, and looks for com.acme.options.marker
+    String text = eventText("com.acme.events", marker, options);
+    assertTrue(text, text.contains("string value = 1 [(.acme.options.marker) = true];"));
+    // No enclosing scope has a name acme
+    text = eventText("acme.events", marker, options);
+    assertTrue(text, text.contains("string value = 1 [(acme.options.marker) = true];"));
+    text = eventText("", marker, options);
+    assertTrue(text, text.contains("string value = 1 [(acme.options.marker) = true];"));
+  }
+
+  @Test
+  public void testOneofCustomOptionNameFromDescriptorNeedsLeadingDot() throws Exception {
+    FileDescriptor options = optionsFile("options.proto", "acme.options",
+        extension("required", ".google.protobuf.OneofOptions"));
+    OneofOptions oneofOptions = OneofOptions.newBuilder()
+        .setField(options.findExtensionByName("required"), true)
+        .build();
+    FileDescriptor event = FileDescriptor.buildFrom(FileDescriptorProto.newBuilder()
+        .setName("event.proto")
+        .setSyntax("proto3")
+        .setPackage("com.acme.events")
+        .addDependency("options.proto")
+        .addMessageType(DescriptorProto.newBuilder()
+            .setName("Reply")
+            .addOneofDecl(OneofDescriptorProto.newBuilder()
+                .setName("outcome")
+                .setOptions(oneofOptions))
+            .addField(stringField("ok", 1).setOneofIndex(0)))
+        .build(), new FileDescriptor[]{options});
+
+    // As for a field's options: protoc finds the package com.acme first
+    String text = new ProtobufSchema(event).canonicalString();
+    assertTrue(text, text.contains("option (.acme.options.required) = true;"));
+  }
+
+  @Test
+  public void testCustomOptionNameFromDescriptorNestedScope() throws Exception {
+    FileDescriptor options = optionsFile("options.proto", "zeta",
+        extension("fo", ".google.protobuf.FieldOptions"),
+        extension("mo", ".google.protobuf.MessageOptions"));
+    FieldOptions fieldOptions = FieldOptions.newBuilder()
+        .setField(options.findExtensionByName("fo"), true)
+        .build();
+    MessageOptions messageOptions = MessageOptions.newBuilder()
+        .setField(options.findExtensionByName("mo"), true)
+        .build();
+    FileDescriptor event = FileDescriptor.buildFrom(FileDescriptorProto.newBuilder()
+        .setName("event.proto")
+        .setSyntax("proto3")
+        .setPackage("acme")
+        .addDependency("options.proto")
+        .addMessageType(DescriptorProto.newBuilder()
+            .setName("Event")
+            .setOptions(messageOptions)
+            .addField(stringField("value", 1).setOptions(fieldOptions))
+            .addNestedType(DescriptorProto.newBuilder().setName("zeta")))
+        .build(), new FileDescriptor[]{options});
+
+    // A message's options are looked up from outside it, its fields' options from inside
+    String text = new ProtobufSchema(event).canonicalString();
+    assertTrue(text, text.contains("option (zeta.mo) = true;"));
+    assertTrue(text, text.contains("string value = 1 [(.zeta.fo) = true];"));
+  }
+
+  @Test
+  public void testCustomOptionNameFromDescriptorVisibleImports() throws Exception {
+    FileDescriptor deep = FileDescriptor.buildFrom(FileDescriptorProto.newBuilder()
+        .setName("deep.proto")
+        .setPackage("com.acme.zeta")
+        .build(), new FileDescriptor[0]);
+    FieldDescriptorProto marker = extension("marker", ".google.protobuf.FieldOptions");
+    FileDescriptor options = FileDescriptor.buildFrom(FileDescriptorProto.newBuilder()
+        .setName("options.proto")
+        .setPackage("zeta")
+        .addDependency("google/protobuf/descriptor.proto")
+        .addDependency("deep.proto")
+        .addExtension(marker)
+        .build(), new FileDescriptor[]{DescriptorProtos.getDescriptor(), deep});
+    FileDescriptor publicOptions = FileDescriptor.buildFrom(FileDescriptorProto.newBuilder()
+        .setName("options.proto")
+        .setPackage("zeta")
+        .addDependency("google/protobuf/descriptor.proto")
+        .addDependency("deep.proto")
+        .addPublicDependency(1)
+        .addExtension(marker)
+        .build(), new FileDescriptor[]{DescriptorProtos.getDescriptor(), deep});
+
+    // The package com.acme.zeta is only seen through a public import
+    String text = eventText("com.acme.events", FieldOptions.newBuilder()
+        .setField(options.findExtensionByName("marker"), true).build(), options);
+    assertTrue(text, text.contains("[(zeta.marker) = true]"));
+    text = eventText("com.acme.events", FieldOptions.newBuilder()
+        .setField(publicOptions.findExtensionByName("marker"), true).build(), publicOptions);
+    assertTrue(text, text.contains("[(.zeta.marker) = true]"));
+  }
+
+  @Test
+  public void testCustomOptionNameFromDescriptorWithoutPackage() throws Exception {
+    FileDescriptor options = optionsFile("options.proto", "",
+        extension("marker", ".google.protobuf.FieldOptions"));
+    FieldOptions fieldOptions = FieldOptions.newBuilder()
+        .setField(options.findExtensionByName("marker"), true)
+        .build();
+    FileDescriptor event = FileDescriptor.buildFrom(FileDescriptorProto.newBuilder()
+        .setName("event.proto")
+        .setSyntax("proto3")
+        .setPackage("acme")
+        .addDependency("options.proto")
+        .addMessageType(DescriptorProto.newBuilder()
+            .setName("Event")
+            .addField(stringField("value", 1).setOptions(fieldOptions))
+            .addField(stringField("marker", 2)))
+        .addMessageType(DescriptorProto.newBuilder()
+            .setName("Other")
+            .addField(stringField("value", 1).setOptions(fieldOptions)))
+        .build(), new FileDescriptor[]{options});
+
+    // A name of one part is any name found, here the field Event.marker
+    String text = new ProtobufSchema(event).canonicalString();
+    assertTrue(text, text.contains("message Event {\n  string value = 1 [(.marker) = true];"));
+    assertTrue(text, text.contains("message Other {\n  string value = 1 [(marker) = true];"));
+  }
+
+  @Test
+  public void testConfluentMetaNameFromDescriptorNeedsLeadingDot() throws Exception {
+    FieldOptions meta = FieldOptions.newBuilder()
+        .setExtension(MetaProto.fieldMeta, Meta.newBuilder().addTags("PII").build())
+        .build();
+    FileDescriptor[] imports = new FileDescriptor[]{MetaProto.getDescriptor()};
+
+    String text = eventText("acme.events", meta, imports);
+    assertTrue(text, text.contains("[(confluent.field_meta) = {"));
+    // protoc finds the package io.confluent first, and looks for io.confluent.field_meta
+    text = eventText("io.confluent.events", meta, imports);
+    assertTrue(text, text.contains("[(.confluent.field_meta) = {"));
+
+    // The qualified name is still read as the Confluent meta, and is not a custom option
+    ProtobufSchema schema = new ProtobufSchema(text);
+    assertEquals(Collections.singleton("PII"),
+        schema.inlineTaggedEntities().values().iterator().next());
+    assertTrue(schema.formattedString(Format.IGNORE_EXTENSIONS.symbol())
+        .contains("[(.confluent.field_meta) = {"));
+  }
+
+  @Test
+  public void testNormalizedCustomOptionNameNeedsLeadingDot() throws Exception {
+    String options = "package acme.options;\n"
+        + "\n"
+        + "import \"google/protobuf/descriptor.proto\";\n"
+        + "\n"
+        + "extend .google.protobuf.FieldOptions {\n"
+        + "  optional bool marker = 50001;\n"
+        + "}\n"
+        + "extend .google.protobuf.MessageOptions {\n"
+        + "  optional bool message_marker = 50001;\n"
+        + "}\n";
+    String event = "syntax = \"proto3\";\n"
+        + "package %s;\n"
+        + "\n"
+        + "import \"options.proto\";\n"
+        + "\n"
+        + "message Event {\n"
+        + "  option (%smessage_marker) = true;\n"
+        + "\n"
+        + "  string value = 1 [(%smarker) = true];\n"
+        + "\n"
+        + "  message acme {}\n"
+        + "}\n";
+    List<SchemaReference> refs =
+        Collections.singletonList(new SchemaReference("options.proto", "options", 1));
+    Map<String, String> resolved = Collections.singletonMap("options.proto", options);
+
+    // However the name is written, it is normalized to the same text, which protoc accepts
+    String expected = String.format(event, "com.acme.events", ".acme.options.", ".acme.options.");
+    for (String prefix : new String[]{"acme.options.", ".acme.options."}) {
+      ProtobufSchema schema = new ProtobufSchema(
+          String.format(event, "com.acme.events", prefix, prefix), refs, resolved, null, null);
+      assertEquals(expected, schema.normalize().canonicalString());
+    }
+    // Only the nested message acme captures the name, and only from inside the message
+    expected = String.format(event, "foo.events", "acme.options.", ".acme.options.");
+    for (String prefix : new String[]{"acme.options.", ".acme.options."}) {
+      ProtobufSchema schema = new ProtobufSchema(
+          String.format(event, "foo.events", prefix, prefix), refs, resolved, null, null);
+      assertEquals(expected, schema.normalize().canonicalString());
+    }
+  }
+
+  @Test
+  public void testLookupIgnoresLeadingDotOnCustomOptionName() {
+    String event = "syntax = \"proto3\";\n"
+        + "package io.confluent.events;\n"
+        + "\n"
+        + "import \"confluent/meta.proto\";\n"
+        + "\n"
+        + "message Event {\n"
+        + "  string value = 1 [(%s) = {\n"
+        + "    tags: [\"PII\"]\n"
+        + "  }];\n"
+        + "}\n";
+    ProtobufSchema unqualified = new ProtobufSchema(String.format(event, "confluent.field_meta"));
+    ProtobufSchema qualified = new ProtobufSchema(String.format(event, ".confluent.field_meta"));
+    ProtobufSchema other = new ProtobufSchema(String.format(event, ".confluent.other_meta"));
+    MockSchemaRegistryClient fetcher = new MockSchemaRegistryClient();
+
+    // A schema an earlier version wrote without the dot is found, and the reverse
+    assertNotEquals(unqualified, qualified);
+    assertTrue(qualified.canLookup(unqualified, fetcher));
+    assertTrue(unqualified.canLookup(qualified, fetcher));
+    assertFalse(qualified.canLookup(other, fetcher));
+    assertFalse(unqualified.canLookup(other, fetcher));
+  }
+
+  @Test
+  public void testLookupKeepsOptionNameThatIsAnotherExtension() {
+    Map<String, String> resolved = new HashMap<>();
+    resolved.put("opts.proto", fieldOptionText("opts", "marker", 50001));
+    resolved.put("app_opts.proto", fieldOptionText("app.opts", "marker", 50002));
+    List<SchemaReference> refs = Arrays.asList(
+        new SchemaReference("opts.proto", "opts", 1),
+        new SchemaReference("app_opts.proto", "app_opts", 1));
+    String event = "syntax = \"proto2\";\n"
+        + "package %s;\n"
+        + "\n"
+        + "import \"opts.proto\";\n"
+        + "import \"app_opts.proto\";\n"
+        + "\n"
+        + "message Event {\n"
+        + "  optional string value = 1 [(%s) = true];\n"
+        + "}\n";
+    MockSchemaRegistryClient fetcher = new MockSchemaRegistryClient();
+
+    // In package app, (opts.marker) is app.opts.marker: not the same schema as with the dot
+    ProtobufSchema unqualified = new ProtobufSchema(
+        String.format(event, "app", "opts.marker"), refs, resolved, null, null);
+    ProtobufSchema qualified = new ProtobufSchema(
+        String.format(event, "app", ".opts.marker"), refs, resolved, null, null);
+    assertFalse(qualified.canLookup(unqualified, fetcher));
+    assertFalse(unqualified.canLookup(qualified, fetcher));
+
+    // In package com.opts, protoc finds no com.opts.marker, so only opts.marker can be meant
+    unqualified = new ProtobufSchema(
+        String.format(event, "com.opts", "opts.marker"), refs, resolved, null, null);
+    qualified = new ProtobufSchema(
+        String.format(event, "com.opts", ".opts.marker"), refs, resolved, null, null);
+    assertTrue(qualified.canLookup(unqualified, fetcher));
+    assertTrue(unqualified.canLookup(qualified, fetcher));
+  }
+
+  @Test
+  public void testNormalizedCustomOptionNameCapturedByGroup() {
+    Map<String, String> resolved = new HashMap<>();
+    resolved.put("bare.proto", fieldOptionText("", "grp", 50001));
+    resolved.put("zcap.proto", fieldOptionText("Zeta", "marker", 50002));
+    List<SchemaReference> refs = Arrays.asList(
+        new SchemaReference("bare.proto", "bare", 1),
+        new SchemaReference("zcap.proto", "zcap", 1));
+    String event = "syntax = \"proto2\";\n"
+        + "package acme;\n"
+        + "\n"
+        + "import \"bare.proto\";\n"
+        + "import \"zcap.proto\";\n"
+        + "\n"
+        + "message Event {\n"
+        + "  optional group Grp = 1 {\n"
+        + "    optional int32 x = 1;\n"
+        + "  }\n"
+        + "  optional string a = 2 [(.grp) = true];\n"
+        + "  optional string b = 3 [(.Zeta.marker) = true];\n"
+        + "  oneof choice {\n"
+        + "    group Zeta = 4 {\n"
+        + "      optional int32 y = 1;\n"
+        + "    }\n"
+        + "    int32 c = 5;\n"
+        + "  }\n"
+        + "}\n";
+
+    // A group declares a field grp and a message Zeta in Event, which protoc finds first
+    String text = new ProtobufSchema(event, refs, resolved, null, null)
+        .normalize().canonicalString();
+    assertTrue(text, text.contains("optional string a = 2 [(.grp) = true];"));
+    assertTrue(text, text.contains("optional string b = 3 [(.Zeta.marker) = true];"));
+  }
+
+  @Test
+  public void testNormalizedCustomOptionNameCapturedInsideGroup() {
+    Map<String, String> resolved =
+        Collections.singletonMap("bare.proto", fieldOptionText("", "marker", 50001));
+    List<SchemaReference> refs =
+        Collections.singletonList(new SchemaReference("bare.proto", "bare", 1));
+    String event = "syntax = \"proto2\";\n"
+        + "package acme;\n"
+        + "\n"
+        + "import \"bare.proto\";\n"
+        + "\n"
+        + "message Event {\n"
+        + "  optional group Grp = 1 {\n"
+        + "    optional int32 marker = 1;\n"
+        + "    optional int32 x = 2 [(.marker) = true];\n"
+        + "  }\n"
+        + "  optional string a = 3 [(.marker) = true];\n"
+        + "  oneof choice {\n"
+        + "    group Other = 4 {\n"
+        + "      optional int32 marker = 1;\n"
+        + "      optional int32 y = 2 [(.marker) = true];\n"
+        + "    }\n"
+        + "    int32 c = 5;\n"
+        + "  }\n"
+        + "}\n";
+
+    // A group is the scope of its fields: protoc finds its field marker first, from inside it
+    String text = new ProtobufSchema(event, refs, resolved, null, null)
+        .normalize().canonicalString();
+    assertTrue(text, text.contains("optional int32 x = 2 [(.marker) = true];"));
+    assertTrue(text, text.contains("optional int32 y = 2 [(.marker) = true];"));
+    assertTrue(text, text.contains("optional string a = 3 [(marker) = true];"));
+  }
+
+  @Test
+  public void testTagEditWritesConfluentMetaNameWithLeadingDot() {
+    String event = "syntax = \"proto3\";\n"
+        + "package %s;\n"
+        + "\n"
+        + "import \"confluent/meta.proto\";\n"
+        + "\n"
+        + "message Event {\n"
+        + "  string value = 1 [(%s) = {\n"
+        + "    tags: [\"PII\"]\n"
+        + "  }];\n"
+        + "  string other = 2;\n"
+        + "}\n";
+    Map<SchemaEntity, Set<String>> tags = new HashMap<>();
+    tags.put(new SchemaEntity("Event.value", SchemaEntity.EntityType.SR_FIELD),
+        Collections.singleton("PRIVATE"));
+    tags.put(new SchemaEntity("Event.other", SchemaEntity.EntityType.SR_FIELD),
+        Collections.singleton("PUBLIC"));
+    tags.put(new SchemaEntity("Event", SchemaEntity.EntityType.SR_RECORD),
+        Collections.singleton("EVENT"));
+
+    // In package io.confluent.events, protoc needs the dot: kept where written, and added
+    ProtobufSchema schema = new ProtobufSchema(
+        String.format(event, "io.confluent.events", ".confluent.field_meta"));
+    for (boolean addBeforeRemove : new boolean[]{true, false}) {
+      String text = schema.copy(tags, Collections.emptyMap(), addBeforeRemove).canonicalString();
+      assertTrue(text, text.contains("option (.confluent.message_meta) = {"));
+      assertTrue(text, text.contains("string value = 1 [(.confluent.field_meta) = {"));
+      assertTrue(text, text.contains("string other = 2 [(.confluent.field_meta) = {"));
+      assertFalse(text, text.contains("(confluent."));
+      // Removing tags keeps it too
+      text = new ProtobufSchema(text).copy(Collections.emptyMap(), tags, addBeforeRemove)
+          .canonicalString();
+      assertTrue(text, text.contains("string value = 1 [(.confluent.field_meta) = {"));
+      assertFalse(text, text.contains("(confluent."));
+    }
+
+    // An option written without the dot stays as it is, and nothing else changes in a package
+    // where protoc needs none
+    for (String packageName : new String[]{"io.confluent.events", "acme.events"}) {
+      String text = new ProtobufSchema(String.format(event, packageName, "confluent.field_meta"))
+          .copy(tags, Collections.emptyMap()).canonicalString();
+      assertTrue(text, text.contains("string value = 1 [(confluent.field_meta) = {"));
+    }
+    String text = new ProtobufSchema(String.format(event, "acme.events", "confluent.field_meta"))
+        .copy(tags, Collections.emptyMap()).canonicalString();
+    assertTrue(text, text.contains("option (confluent.message_meta) = {"));
+    assertTrue(text, text.contains("string other = 2 [(confluent.field_meta) = {"));
+  }
+
+  @Test
+  public void testNormalizedCustomOptionNameCapturedByMapEntry() {
+    Map<String, String> resolved = new HashMap<>();
+    resolved.put("attrs.proto", fieldOptionText("AttrsEntry", "marker", 50001));
+    resolved.put("my_attrs.proto", fieldOptionText("MyAttrsEntry", "marker", 50002));
+    List<SchemaReference> refs = Arrays.asList(
+        new SchemaReference("attrs.proto", "attrs", 1),
+        new SchemaReference("my_attrs.proto", "my_attrs", 1));
+    String event = "syntax = \"proto3\";\n"
+        + "package acme;\n"
+        + "\n"
+        + "import \"attrs.proto\";\n"
+        + "import \"my_attrs.proto\";\n"
+        + "\n"
+        + "message Event {\n"
+        + "  %s\n"
+        + "  map<string, string> my_attrs = 2;\n"
+        + "  string a = 3 [(.AttrsEntry.marker) = true];\n"
+        + "  string b = 4 [(.MyAttrsEntry.marker) = true];\n"
+        + "}\n"
+        + "message Other {\n"
+        + "  string a = 1 [(.AttrsEntry.marker) = true];\n"
+        + "}\n";
+    String spelledOut = "repeated attrsEntry attrs = 1;\n"
+        + "  message attrsEntry {\n"
+        + "    option map_entry = true;\n"
+        + "    string key = 1;\n"
+        + "    string value = 2;\n"
+        + "  }";
+
+    // For a map field protoc declares a message AttrsEntry or MyAttrsEntry in Event, which it
+    // finds first; also for an entry message spelled out, which is normalized to a map field
+    for (String attrs : new String[]{"map<string, string> attrs = 1;", spelledOut}) {
+      String text = new ProtobufSchema(String.format(event, attrs), refs, resolved, null, null)
+          .normalize().canonicalString();
+      assertTrue(text, text.contains("map<string, string> attrs = 1;"));
+      assertTrue(text, text.contains("string a = 3 [(.AttrsEntry.marker) = true];"));
+      assertTrue(text, text.contains("string b = 4 [(.MyAttrsEntry.marker) = true];"));
+      assertTrue(text, text.contains("string a = 1 [(AttrsEntry.marker) = true];"));
+    }
+  }
+
+  @Test
+  public void testLookupWithSpelledOutMapEntry() {
+    Map<String, String> resolved = new HashMap<>();
+    resolved.put("attrs.proto", fieldOptionText("AttrsEntry", "marker", 50001));
+    resolved.put("app_attrs.proto", fieldOptionText("app.AttrsEntry", "marker", 50002));
+    List<SchemaReference> refs = Arrays.asList(
+        new SchemaReference("attrs.proto", "attrs", 1),
+        new SchemaReference("app_attrs.proto", "app_attrs", 1));
+    String event = "syntax = \"proto3\";\n"
+        + "package app;\n"
+        + "\n"
+        + "import \"attrs.proto\";\n"
+        + "import \"app_attrs.proto\";\n"
+        + "\n"
+        + "message Event {\n"
+        + "  %s\n"
+        + "  string a = 2 [(%s) = true];\n"
+        + "}\n";
+    String spelledOut = "repeated attrsEntry attrs = 1;\n"
+        + "  message attrsEntry {\n"
+        + "    option map_entry = true;\n"
+        + "    string key = 1;\n"
+        + "    string value = 2;\n"
+        + "  }";
+    MockSchemaRegistryClient fetcher = new MockSchemaRegistryClient();
+
+    // The schema declares no AttrsEntry in Event, so (AttrsEntry.marker) is app.AttrsEntry.marker
+    ProtobufSchema unqualified = new ProtobufSchema(
+        String.format(event, spelledOut, "AttrsEntry.marker"), refs, resolved, null, null);
+    ProtobufSchema qualified = new ProtobufSchema(
+        String.format(event, spelledOut, ".AttrsEntry.marker"), refs, resolved, null, null);
+    assertFalse(qualified.canLookup(unqualified, fetcher));
+    assertFalse(unqualified.canLookup(qualified, fetcher));
+
+    // For a map field protoc declares one, where it finds no marker: only the name with the
+    // dot can be meant
+    String map = "map<string, string> attrs = 1;";
+    unqualified = new ProtobufSchema(
+        String.format(event, map, "AttrsEntry.marker"), refs, resolved, null, null);
+    qualified = new ProtobufSchema(
+        String.format(event, map, ".AttrsEntry.marker"), refs, resolved, null, null);
+    assertTrue(qualified.canLookup(unqualified, fetcher));
+    assertTrue(unqualified.canLookup(qualified, fetcher));
+  }
+
+  private static String fieldOptionText(String packageName, String name, int number) {
+    return "syntax = \"proto2\";\n"
+        + (packageName.isEmpty() ? "" : "package " + packageName + ";\n")
+        + "import \"google/protobuf/descriptor.proto\";\n"
+        + "extend google.protobuf.FieldOptions {\n"
+        + "  optional bool " + name + " = " + number + ";\n"
+        + "}\n";
+  }
+
+  private static FieldDescriptorProto extension(String name, String extendee) {
+    return FieldDescriptorProto.newBuilder()
+        .setName(name)
+        .setNumber(50001)
+        .setLabel(FieldDescriptorProto.Label.LABEL_OPTIONAL)
+        .setType(FieldDescriptorProto.Type.TYPE_BOOL)
+        .setExtendee(extendee)
+        .build();
+  }
+
+  private static FieldDescriptorProto.Builder stringField(String name, int number) {
+    return FieldDescriptorProto.newBuilder()
+        .setName(name)
+        .setNumber(number)
+        .setLabel(FieldDescriptorProto.Label.LABEL_OPTIONAL)
+        .setType(FieldDescriptorProto.Type.TYPE_STRING);
+  }
+
+  private static FileDescriptor optionsFile(
+      String name, String packageName, FieldDescriptorProto... extensions) throws Exception {
+    return FileDescriptor.buildFrom(FileDescriptorProto.newBuilder()
+        .setName(name)
+        .setPackage(packageName)
+        .addDependency("google/protobuf/descriptor.proto")
+        .addAllExtension(Arrays.asList(extensions))
+        .build(), new FileDescriptor[]{DescriptorProtos.getDescriptor()});
+  }
+
+  // The text of a file in the given package whose one field carries the given options
+  private static String eventText(
+      String packageName, FieldOptions options, FileDescriptor... imports) throws Exception {
+    FileDescriptorProto.Builder file = FileDescriptorProto.newBuilder()
+        .setName("event.proto")
+        .setSyntax("proto3")
+        .setPackage(packageName)
+        .addMessageType(DescriptorProto.newBuilder()
+            .setName("Event")
+            .addField(stringField("value", 1).setOptions(options)));
+    for (FileDescriptor imported : imports) {
+      file.addDependency(imported.getName());
+    }
+    return new ProtobufSchema(FileDescriptor.buildFrom(file.build(), imports)).canonicalString();
   }
 
   @Test
