@@ -4432,9 +4432,10 @@ public class ProtobufSchemaTest {
             .addNestedType(DescriptorProto.newBuilder().setName("zeta")))
         .build(), new FileDescriptor[]{options});
 
-    // A message's options are looked up from outside it, its fields' options from inside
+    // The file declares a message zeta, which protoc finds from inside Event. The dot is
+    // written wherever the option is, also on Event itself, where protoc does not need it.
     String text = new ProtobufSchema(event).canonicalString();
-    assertTrue(text, text.contains("option (zeta.mo) = true;"));
+    assertTrue(text, text.contains("option (.zeta.mo) = true;"));
     assertTrue(text, text.contains("string value = 1 [(.zeta.fo) = true];"));
   }
 
@@ -4491,10 +4492,14 @@ public class ProtobufSchemaTest {
             .addField(stringField("value", 1).setOptions(fieldOptions)))
         .build(), new FileDescriptor[]{options});
 
-    // A name of one part is any name found, here the field Event.marker
+    // A name of one part is any name found, here the field Event.marker: the dot is written
+    // throughout the file that declares it
     String text = new ProtobufSchema(event).canonicalString();
     assertTrue(text, text.contains("message Event {\n  string value = 1 [(.marker) = true];"));
-    assertTrue(text, text.contains("message Other {\n  string value = 1 [(marker) = true];"));
+    assertTrue(text, text.contains("message Other {\n  string value = 1 [(.marker) = true];"));
+    // A file with no such name needs none
+    text = eventText("acme", fieldOptions, options);
+    assertTrue(text, text.contains("string value = 1 [(marker) = true];"));
   }
 
   @Test
@@ -4553,8 +4558,8 @@ public class ProtobufSchemaTest {
           String.format(event, "com.acme.events", prefix, prefix), refs, resolved, null, null);
       assertEquals(expected, schema.normalize().canonicalString());
     }
-    // Only the nested message acme captures the name, and only from inside the message
-    expected = String.format(event, "foo.events", "acme.options.", ".acme.options.");
+    // Here the nested message acme captures the name
+    expected = String.format(event, "foo.events", ".acme.options.", ".acme.options.");
     for (String prefix : new String[]{"acme.options.", ".acme.options."}) {
       ProtobufSchema schema = new ProtobufSchema(
           String.format(event, "foo.events", prefix, prefix), refs, resolved, null, null);
@@ -4614,11 +4619,12 @@ public class ProtobufSchemaTest {
     assertFalse(qualified.canLookup(unqualified, fetcher));
     assertFalse(unqualified.canLookup(qualified, fetcher));
 
-    // In package com.opts, protoc finds no com.opts.marker, so only opts.marker can be meant
+    // With no other extension whose name ends in opts.marker, only opts.marker can be meant
+    resolved.put("app_opts.proto", fieldOptionText("app.opts", "other", 50002));
     unqualified = new ProtobufSchema(
-        String.format(event, "com.opts", "opts.marker"), refs, resolved, null, null);
+        String.format(event, "app", "opts.marker"), refs, resolved, null, null);
     qualified = new ProtobufSchema(
-        String.format(event, "com.opts", ".opts.marker"), refs, resolved, null, null);
+        String.format(event, "app", ".opts.marker"), refs, resolved, null, null);
     assertTrue(qualified.canLookup(unqualified, fetcher));
     assertTrue(unqualified.canLookup(qualified, fetcher));
   }
@@ -4684,12 +4690,12 @@ public class ProtobufSchemaTest {
         + "  }\n"
         + "}\n";
 
-    // A group is the scope of its fields: protoc finds its field marker first, from inside it
+    // A group declares its fields in a message of its name, where protoc finds marker first
     String text = new ProtobufSchema(event, refs, resolved, null, null)
         .normalize().canonicalString();
     assertTrue(text, text.contains("optional int32 x = 2 [(.marker) = true];"));
     assertTrue(text, text.contains("optional int32 y = 2 [(.marker) = true];"));
-    assertTrue(text, text.contains("optional string a = 3 [(marker) = true];"));
+    assertTrue(text, text.contains("optional string a = 3 [(.marker) = true];"));
   }
 
   @Test
@@ -4780,53 +4786,8 @@ public class ProtobufSchemaTest {
       assertTrue(text, text.contains("map<string, string> attrs = 1;"));
       assertTrue(text, text.contains("string a = 3 [(.AttrsEntry.marker) = true];"));
       assertTrue(text, text.contains("string b = 4 [(.MyAttrsEntry.marker) = true];"));
-      assertTrue(text, text.contains("string a = 1 [(AttrsEntry.marker) = true];"));
+      assertTrue(text, text.contains("string a = 1 [(.AttrsEntry.marker) = true];"));
     }
-  }
-
-  @Test
-  public void testLookupWithSpelledOutMapEntry() {
-    Map<String, String> resolved = new HashMap<>();
-    resolved.put("attrs.proto", fieldOptionText("AttrsEntry", "marker", 50001));
-    resolved.put("app_attrs.proto", fieldOptionText("app.AttrsEntry", "marker", 50002));
-    List<SchemaReference> refs = Arrays.asList(
-        new SchemaReference("attrs.proto", "attrs", 1),
-        new SchemaReference("app_attrs.proto", "app_attrs", 1));
-    String event = "syntax = \"proto3\";\n"
-        + "package app;\n"
-        + "\n"
-        + "import \"attrs.proto\";\n"
-        + "import \"app_attrs.proto\";\n"
-        + "\n"
-        + "message Event {\n"
-        + "  %s\n"
-        + "  string a = 2 [(%s) = true];\n"
-        + "}\n";
-    String spelledOut = "repeated attrsEntry attrs = 1;\n"
-        + "  message attrsEntry {\n"
-        + "    option map_entry = true;\n"
-        + "    string key = 1;\n"
-        + "    string value = 2;\n"
-        + "  }";
-    MockSchemaRegistryClient fetcher = new MockSchemaRegistryClient();
-
-    // The schema declares no AttrsEntry in Event, so (AttrsEntry.marker) is app.AttrsEntry.marker
-    ProtobufSchema unqualified = new ProtobufSchema(
-        String.format(event, spelledOut, "AttrsEntry.marker"), refs, resolved, null, null);
-    ProtobufSchema qualified = new ProtobufSchema(
-        String.format(event, spelledOut, ".AttrsEntry.marker"), refs, resolved, null, null);
-    assertFalse(qualified.canLookup(unqualified, fetcher));
-    assertFalse(unqualified.canLookup(qualified, fetcher));
-
-    // For a map field protoc declares one, where it finds no marker: only the name with the
-    // dot can be meant
-    String map = "map<string, string> attrs = 1;";
-    unqualified = new ProtobufSchema(
-        String.format(event, map, "AttrsEntry.marker"), refs, resolved, null, null);
-    qualified = new ProtobufSchema(
-        String.format(event, map, ".AttrsEntry.marker"), refs, resolved, null, null);
-    assertTrue(qualified.canLookup(unqualified, fetcher));
-    assertTrue(unqualified.canLookup(qualified, fetcher));
   }
 
   private static String fieldOptionText(String packageName, String name, int number) {

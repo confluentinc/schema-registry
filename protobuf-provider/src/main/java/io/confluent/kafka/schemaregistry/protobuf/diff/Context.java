@@ -213,26 +213,6 @@ public class Context {
     fullName.addAll(parts);
   }
 
-  /**
-   * Returns the full name of the scope entered so far, without its innermost {@code outer}
-   * names.
-   */
-  public String scopeName(final boolean isOriginal, final int outer) {
-    String packageName = isOriginal ? originalPackageName : updatePackageName;
-    StringBuilder sb = new StringBuilder(packageName == null ? "" : packageName);
-    int count = fullName.size() - outer;
-    for (String name : fullName) {
-      if (count-- <= 0) {
-        break;
-      }
-      if (sb.length() > 0) {
-        sb.append('.');
-      }
-      sb.append(name);
-    }
-    return sb.toString();
-  }
-
   public PathScope enterPath(final String path) {
     return new PathScope(path);
   }
@@ -324,6 +304,22 @@ public class Context {
     } else {
       return updateExtendFields.get(name);
     }
+  }
+
+  /**
+   * Returns whether an extension field has a full name that ends with the given name, in a
+   * scope: one that the name, written in an enclosing scope, would be found as.
+   */
+  public boolean hasExtendFieldInScope(final String name, final boolean isOriginal) {
+    String suffix = "." + name;
+    Map<String, ExtendFieldElementInfo> fields =
+        isOriginal ? originalExtendFields : updateExtendFields;
+    for (String fullName : fields.keySet()) {
+      if (fullName.endsWith(suffix)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   public boolean isCompatible() {
