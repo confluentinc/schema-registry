@@ -3938,6 +3938,7 @@ public class ProtobufSchema implements ParsedSchema {
     Set<SchemaEntity> entityToModify = new LinkedHashSet<>(tagsToAddMap.keySet());
     entityToModify.addAll(tagsToRemoveMap.keySet());
     Map<Object, OptionElement> optionCache = new HashMap<>();
+    VisibleNames names = VisibleNames.of(original, dependenciesWithLogicalTypes());
 
     for (SchemaEntity entity : entityToModify) {
       String[] identifiers = entity.getNormalizedPath().split("\\.");
@@ -3971,6 +3972,8 @@ public class ProtobufSchema implements ParsedSchema {
         }
       }
 
+      String writtenName = metaOptionName(metaName, allOptions, names,
+          enclosingScope(original.getPackageName(), identifiers));
       Set<String> tagsToAdd = tagsToAddMap.get(entity);
       Set<String> tagsToRemove = tagsToRemoveMap.get(entity);
 
@@ -3992,9 +3995,43 @@ public class ProtobufSchema implements ParsedSchema {
           addTags(mergedOptions, metaName, tagsToAdd);
         }
       }
+      OptionElement metaOption = mergedOptions.get(metaName);
+      if (metaOption != null && !metaOption.getName().equals(writtenName)) {
+        mergedOptions.put(metaName, new OptionElement(writtenName,
+            metaOption.getKind(), metaOption.getValue(), metaOption.isParenthesized()));
+      }
       optionCache.put(matchingElement, mergedOptions.get(metaName));
       ((ObjectNode) entityNode).replace("options", jsonMapper.valueToTree(mergedOptions.values()));
     }
+  }
+
+  // The scope a message's options are looked up from, or those of a field of a message: the
+  // names of the path before the last, in the file's package
+  private static String enclosingScope(String packageName, String[] identifiers) {
+    StringBuilder scope = new StringBuilder(packageName == null ? "" : packageName);
+    for (int i = 0; i < identifiers.length - 1; i++) {
+      if (scope.length() > 0) {
+        scope.append('.');
+      }
+      scope.append(identifiers[i]);
+    }
+    return scope.toString();
+  }
+
+  // The name to write an element's Confluent meta option by: as the element has it, with the
+  // leading dot if it is written both ways; or for a new one, with the dot if protoc needs it
+  private static String metaOptionName(
+      String metaName, List<OptionElement> options, VisibleNames names, String scope) {
+    boolean present = false;
+    for (OptionElement option : options) {
+      if (option.isParenthesized()) {
+        if (option.getName().equals("." + metaName)) {
+          return option.getName();
+        }
+        present |= option.getName().equals(metaName);
+      }
+    }
+    return present ? metaName : names.qualify(scope, metaName);
   }
 
   @SuppressWarnings("unchecked")

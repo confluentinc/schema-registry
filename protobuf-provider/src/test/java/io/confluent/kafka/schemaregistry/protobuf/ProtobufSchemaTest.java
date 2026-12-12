@@ -4692,6 +4692,56 @@ public class ProtobufSchemaTest {
     assertTrue(text, text.contains("optional string a = 3 [(marker) = true];"));
   }
 
+  @Test
+  public void testTagEditWritesConfluentMetaNameWithLeadingDot() {
+    String event = "syntax = \"proto3\";\n"
+        + "package %s;\n"
+        + "\n"
+        + "import \"confluent/meta.proto\";\n"
+        + "\n"
+        + "message Event {\n"
+        + "  string value = 1 [(%s) = {\n"
+        + "    tags: [\"PII\"]\n"
+        + "  }];\n"
+        + "  string other = 2;\n"
+        + "}\n";
+    Map<SchemaEntity, Set<String>> tags = new HashMap<>();
+    tags.put(new SchemaEntity("Event.value", SchemaEntity.EntityType.SR_FIELD),
+        Collections.singleton("PRIVATE"));
+    tags.put(new SchemaEntity("Event.other", SchemaEntity.EntityType.SR_FIELD),
+        Collections.singleton("PUBLIC"));
+    tags.put(new SchemaEntity("Event", SchemaEntity.EntityType.SR_RECORD),
+        Collections.singleton("EVENT"));
+
+    // In package io.confluent.events, protoc needs the dot: kept where written, and added
+    ProtobufSchema schema = new ProtobufSchema(
+        String.format(event, "io.confluent.events", ".confluent.field_meta"));
+    for (boolean addBeforeRemove : new boolean[]{true, false}) {
+      String text = schema.copy(tags, Collections.emptyMap(), addBeforeRemove).canonicalString();
+      assertTrue(text, text.contains("option (.confluent.message_meta) = {"));
+      assertTrue(text, text.contains("string value = 1 [(.confluent.field_meta) = {"));
+      assertTrue(text, text.contains("string other = 2 [(.confluent.field_meta) = {"));
+      assertFalse(text, text.contains("(confluent."));
+      // Removing tags keeps it too
+      text = new ProtobufSchema(text).copy(Collections.emptyMap(), tags, addBeforeRemove)
+          .canonicalString();
+      assertTrue(text, text.contains("string value = 1 [(.confluent.field_meta) = {"));
+      assertFalse(text, text.contains("(confluent."));
+    }
+
+    // An option written without the dot stays as it is, and nothing else changes in a package
+    // where protoc needs none
+    for (String packageName : new String[]{"io.confluent.events", "acme.events"}) {
+      String text = new ProtobufSchema(String.format(event, packageName, "confluent.field_meta"))
+          .copy(tags, Collections.emptyMap()).canonicalString();
+      assertTrue(text, text.contains("string value = 1 [(confluent.field_meta) = {"));
+    }
+    String text = new ProtobufSchema(String.format(event, "acme.events", "confluent.field_meta"))
+        .copy(tags, Collections.emptyMap()).canonicalString();
+    assertTrue(text, text.contains("option (confluent.message_meta) = {"));
+    assertTrue(text, text.contains("string other = 2 [(confluent.field_meta) = {"));
+  }
+
   private static String fieldOptionText(String packageName, String name, int number) {
     return "syntax = \"proto2\";\n"
         + (packageName.isEmpty() ? "" : "package " + packageName + ";\n")
