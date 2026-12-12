@@ -4742,6 +4742,48 @@ public class ProtobufSchemaTest {
     assertTrue(text, text.contains("string other = 2 [(confluent.field_meta) = {"));
   }
 
+  @Test
+  public void testNormalizedCustomOptionNameCapturedByMapEntry() {
+    Map<String, String> resolved = new HashMap<>();
+    resolved.put("attrs.proto", fieldOptionText("AttrsEntry", "marker", 50001));
+    resolved.put("my_attrs.proto", fieldOptionText("MyAttrsEntry", "marker", 50002));
+    List<SchemaReference> refs = Arrays.asList(
+        new SchemaReference("attrs.proto", "attrs", 1),
+        new SchemaReference("my_attrs.proto", "my_attrs", 1));
+    String event = "syntax = \"proto3\";\n"
+        + "package acme;\n"
+        + "\n"
+        + "import \"attrs.proto\";\n"
+        + "import \"my_attrs.proto\";\n"
+        + "\n"
+        + "message Event {\n"
+        + "  %s\n"
+        + "  map<string, string> my_attrs = 2;\n"
+        + "  string a = 3 [(.AttrsEntry.marker) = true];\n"
+        + "  string b = 4 [(.MyAttrsEntry.marker) = true];\n"
+        + "}\n"
+        + "message Other {\n"
+        + "  string a = 1 [(.AttrsEntry.marker) = true];\n"
+        + "}\n";
+    String spelledOut = "repeated attrsEntry attrs = 1;\n"
+        + "  message attrsEntry {\n"
+        + "    option map_entry = true;\n"
+        + "    string key = 1;\n"
+        + "    string value = 2;\n"
+        + "  }";
+
+    // For a map field protoc declares a message AttrsEntry or MyAttrsEntry in Event, which it
+    // finds first; also for an entry message spelled out, which is normalized to a map field
+    for (String attrs : new String[]{"map<string, string> attrs = 1;", spelledOut}) {
+      String text = new ProtobufSchema(String.format(event, attrs), refs, resolved, null, null)
+          .normalize().canonicalString();
+      assertTrue(text, text.contains("map<string, string> attrs = 1;"));
+      assertTrue(text, text.contains("string a = 3 [(.AttrsEntry.marker) = true];"));
+      assertTrue(text, text.contains("string b = 4 [(.MyAttrsEntry.marker) = true];"));
+      assertTrue(text, text.contains("string a = 1 [(AttrsEntry.marker) = true];"));
+    }
+  }
+
   private static String fieldOptionText(String packageName, String name, int number) {
     return "syntax = \"proto2\";\n"
         + (packageName.isEmpty() ? "" : "package " + packageName + ";\n")

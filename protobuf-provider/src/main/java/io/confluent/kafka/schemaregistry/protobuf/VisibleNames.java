@@ -364,6 +364,9 @@ final class VisibleNames {
       if (type instanceof MessageElement) {
         MessageElement message = (MessageElement) type;
         addTypes(names, name, message.getNestedTypes(), kind);
+        if (kind != Kind.EXTENSIONS) {
+          addMapEntries(names, name, message);
+        }
         addGroups(names, name, message.getGroups(), kind);
         for (OneOfElement oneof : message.getOneOfs()) {
           addGroups(names, name, oneof.getGroups(), kind);
@@ -389,6 +392,41 @@ final class VisibleNames {
         }
       }
     }
+  }
+
+  // For a map field, protoc declares in the field's message a message for its entries, named
+  // after the field. So it does for an entry message the schema spells out under any name,
+  // once the schema is normalized and the field is written as a map.
+  private static void addMapEntries(Set<String> names, String scope, MessageElement message) {
+    Set<String> entries = new HashSet<>();
+    for (TypeElement nested : message.getNestedTypes()) {
+      if (ProtobufSchema.findOption("map_entry", nested.getOptions())
+          .map(o -> Boolean.valueOf(o.getValue().toString())).orElse(false)) {
+        entries.add(nested.getName());
+      }
+    }
+    for (FieldElement field : message.getFields()) {
+      String type = field.getType();
+      if (type.startsWith("map<") || entries.contains(type.substring(type.lastIndexOf('.') + 1))) {
+        names.add(join(scope, mapEntryName(field.getName())));
+      }
+    }
+  }
+
+  // As protoc names it: the parts of the field's name between underscores, each capitalized
+  private static String mapEntryName(String fieldName) {
+    StringBuilder name = new StringBuilder();
+    boolean capitalize = true;
+    for (int i = 0; i < fieldName.length(); i++) {
+      char c = fieldName.charAt(i);
+      if (c == '_') {
+        capitalize = true;
+      } else {
+        name.append(capitalize && c >= 'a' && c <= 'z' ? (char) (c - 'a' + 'A') : c);
+        capitalize = false;
+      }
+    }
+    return name.append(ProtobufSchema.MAP_ENTRY_SUFFIX).toString();
   }
 
   // A group, also one in a oneof, declares in its message both a message of its name, which
