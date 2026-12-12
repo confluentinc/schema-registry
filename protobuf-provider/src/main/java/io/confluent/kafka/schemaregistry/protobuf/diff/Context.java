@@ -213,6 +213,26 @@ public class Context {
     fullName.addAll(parts);
   }
 
+  /**
+   * Returns the full name of the scope entered so far, without its innermost {@code outer}
+   * names.
+   */
+  public String scopeName(final boolean isOriginal, final int outer) {
+    String packageName = isOriginal ? originalPackageName : updatePackageName;
+    StringBuilder sb = new StringBuilder(packageName == null ? "" : packageName);
+    int count = fullName.size() - outer;
+    for (String name : fullName) {
+      if (count-- <= 0) {
+        break;
+      }
+      if (sb.length() > 0) {
+        sb.append('.');
+      }
+      sb.append(name);
+    }
+    return sb.toString();
+  }
+
   public PathScope enterPath(final String path) {
     return new PathScope(path);
   }
