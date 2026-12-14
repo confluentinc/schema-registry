@@ -263,10 +263,13 @@ public class ObjectSchemaDiff {
             // We only consider the content model of the original
             // since we can only add properties if the original is a closed content model
             if (isOpenContentModel(original)) {
-              if (updateSchema instanceof EmptySchema) {
+              boolean updateRequired = update.getRequiredProperties().contains(propertyKey);
+              boolean originalRequired = original.getRequiredProperties().contains(propertyKey);
+              // An empty schema adds no constraint unless it makes the property newly required.
+              if (updateSchema instanceof EmptySchema && (!updateRequired || originalRequired)) {
                 // compatible
                 ctx.addDifference(PROPERTY_WITH_EMPTY_SCHEMA_ADDED_TO_OPEN_CONTENT_MODEL);
-              } else if (update.getRequiredProperties().contains(propertyKey)) {
+              } else if (updateRequired) {
                 if (updateSchema.hasDefaultValue()) {
                   // compatible only under LENIENT
                   ctx.addDifference(REQUIRED_PROPERTY_WITH_DEFAULT_ADDED_TO_OPEN_CONTENT_MODEL);
