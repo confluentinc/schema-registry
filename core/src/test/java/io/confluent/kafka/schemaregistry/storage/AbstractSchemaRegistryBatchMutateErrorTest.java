@@ -17,6 +17,7 @@ package io.confluent.kafka.schemaregistry.storage;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.spy;
@@ -30,12 +31,13 @@ import io.confluent.kafka.schemaregistry.client.rest.entities.requests.Associati
 import io.confluent.kafka.schemaregistry.client.rest.entities.requests.AssociationCreateOp;
 import io.confluent.kafka.schemaregistry.client.rest.entities.requests.AssociationOpRequest;
 import io.confluent.kafka.schemaregistry.rest.exceptions.Errors;
+import io.confluent.kafka.schemaregistry.utils.TestUtils;
 import io.confluent.rest.exceptions.RestException;
 import io.confluent.rest.exceptions.RestServerErrorException;
 import org.junit.jupiter.api.Test;
 
 /**
- * Error codes of batch-mutate item results when an association write hook throws.
+ * Error codes of batch-mutate item results when applying an item throws.
  */
 public class AbstractSchemaRegistryBatchMutateErrorTest extends ClusterTestHarness {
 
@@ -49,8 +51,32 @@ public class AbstractSchemaRegistryBatchMutateErrorTest extends ClusterTestHarne
   public void testRestExceptionsFromHookKeepTheirErrorCode() throws Exception {
     // Errors.invalidSubjectException is a RestConstraintViolationException, which is not a
     // RestException, so both families are checked
-    assertKeepsErrorCode(Errors.invalidSubjectException(SUBJECT), 42208);
+    assertKeepsErrorCode(
+        Errors.invalidSubjectException(SUBJECT), Errors.INVALID_SUBJECT_ERROR_CODE);
     assertKeepsErrorCode(new RestException("forbidden", 403, 40301), 40301);
+  }
+
+  @Test
+  public void testRestExceptionFromPutAssociationKeepsItsErrorCode() throws Exception {
+    // A registered version lets the create get past validation to putAssociation
+    restApp.restClient.registerSchema(TestUtils.getRandomCanonicalAvroString(1).get(0), SUBJECT);
+    KafkaSchemaRegistry registry = spy((KafkaSchemaRegistry) restApp.schemaRegistry());
+    RuntimeException thrown = Errors.invalidSubjectException(SUBJECT);
+    doThrow(thrown).when(registry).putAssociation(any());
+
+    ErrorMessage error = mutateSingleItem(registry);
+
+    assertEquals(Errors.INVALID_SUBJECT_ERROR_CODE, error.getErrorCode());
+    assertEquals(thrown.getMessage(), error.getMessage());
+  }
+
+  @Test
+  public void testReadOnlySubjectIsOperationNotPermitted() throws Exception {
+    restApp.restClient.setMode("READONLY", SUBJECT, true);
+
+    ErrorMessage error = mutateSingleItem((KafkaSchemaRegistry) restApp.schemaRegistry());
+
+    assertEquals(Errors.OPERATION_NOT_PERMITTED_ERROR_CODE, error.getErrorCode());
   }
 
   @Test
