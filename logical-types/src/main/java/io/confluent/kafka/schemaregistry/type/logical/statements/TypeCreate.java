@@ -83,6 +83,9 @@ public final class TypeCreate {
         ? TypeScripts.withNamespace(parsed, name.substring(0, dot)) : parsed, subject);
     // Only a JSON type is judged by what the types it refers to are, and only one with a
     // union and a name in it.
+    // A property of the package's own is no statement's to set, nor an alias with spaces.
+    TypeAlter.refuseInternalParams(lt.getRootSchema());
+    lt.getNamedTypes().values().forEach(TypeAlter::refuseInternalParams);
     boolean named = format == SchemaType.JSON && (Formats.namesInAUnion(lt.getRootSchema())
         || lt.getNamedTypes().values().stream().anyMatch(Formats::namesInAUnion));
     Formats.refuseUnwritable(format, lt, !named ? KnownTypes.none()

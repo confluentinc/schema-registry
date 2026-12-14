@@ -83,9 +83,9 @@ public class ConfigResource {
   }
 
   /**
-   * Rejects compatibilityPolicy=LOGICAL up front unless compatibilityLevel is BACKWARD,
-   * BACKWARD_TRANSITIVE, FULL or FULL_TRANSITIVE. Iceberg, the only current LOGICAL target,
-   * supports only backward-compatible evolution, so NONE and the forward levels are rejected.
+   * Rejects compatibilityPolicy=LOGICAL or LOGICAL_V3 up front unless compatibilityLevel is
+   * BACKWARD, BACKWARD_TRANSITIVE, FULL or FULL_TRANSITIVE. Iceberg supports only
+   * backward-compatible evolution, so NONE and the forward levels are rejected.
    *
    * <p>Checks only what this request determines on its own: a field it sets explicitly, or one
    * it omits, whose current effective value already stands. A field explicitly set to
@@ -119,10 +119,10 @@ public class ConfigResource {
     CompatibilityPolicy effectivePolicy = requestedPolicy != null
         ? CompatibilityPolicy.forName(requestedPolicy.get())
         : CompatibilityPolicy.forName(existingConfig.getCompatibilityPolicy());
-    if (effectivePolicy == CompatibilityPolicy.LOGICAL
+    if (CompatibilityPolicy.isLogical(effectivePolicy)
         && !LogicalPolicyChecker.supportsLevel(effectiveLevel)) {
       throw new RestInvalidCompatibilityException(
-          LogicalPolicyChecker.unsupportedLevelMessage(effectiveLevel));
+          LogicalPolicyChecker.unsupportedLevelMessage(effectiveLevel, effectivePolicy));
     }
   }
 

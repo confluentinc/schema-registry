@@ -99,8 +99,9 @@ public class CompatibilityChecker {
     List<ParsedSchemaHolder> previousSchemasCopy = new ArrayList<>(previousSchemas);
     // Validator checks in list order, but checks should occur in reverse chronological order
     Collections.reverse(previousSchemasCopy);
-    // LOGICAL judges the logical shape with its own checks, so the native check runs as LENIENT.
-    CompatibilityPolicy nativePolicy = policy == CompatibilityPolicy.LOGICAL
+    // A logical policy judges the logical shape with its own checks, so the native check runs as
+    // LENIENT.
+    CompatibilityPolicy nativePolicy = CompatibilityPolicy.isLogical(policy)
         ? CompatibilityPolicy.LENIENT : policy;
     return validator.validate(nativePolicy, newSchema, previousSchemasCopy);
   }

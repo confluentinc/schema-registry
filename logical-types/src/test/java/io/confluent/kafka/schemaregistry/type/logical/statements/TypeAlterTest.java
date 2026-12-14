@@ -993,7 +993,7 @@ class TypeAlterTest {
             + "the Protobuf field number 19000: Protobuf keeps it for itself; give it "
             + "another, or none"},
         {"ARRAY<STRUCT<y STRUCT<x INT WITH ('protobuf.field.number' = '536870912')>>>",
-            "Attribute r.y.x cannot have the Protobuf field number 536870912: a field's "
+            "Attribute r.element.y.x cannot have the Protobuf field number 536870912: a field's "
             + "number is 536870911 at most; give it another, or none"},
         {"STRUCT<v UNION(p INT WITH ('protobuf.field.number' = '19999'), q STRING)>",
             "Branch p of attribute r.v cannot have the Protobuf field number 19999: Protobuf "
@@ -1013,9 +1013,9 @@ class TypeAlterTest {
         {"STRUCT<x INT" + five + ", v UNION(p INT" + five + ", q STRING)>", "Branch p of "
             + "attribute r.v cannot have the Protobuf field number 5: attribute r.x has it; "
             + "give it another, or none"},
-        {"ARRAY<STRUCT<s STRUCT<x INT" + five + ", y INT" + five + ">>>", "Attribute r.s.y "
-            + "cannot have the Protobuf field number 5: attribute r.s.x has it; give it "
-            + "another, or none"}};
+        {"ARRAY<STRUCT<s STRUCT<x INT" + five + ", y INT" + five + ">>>", "Attribute "
+            + "r.element.s.y cannot have the Protobuf field number 5: attribute r.element.s.x "
+            + "has it; give it another, or none"}};
     for (String[] number : shared) {
       assertThatThrownBy(() -> registry.alter("bn", new AddAttribute("r", number[0])))
           .as(number[0]).isInstanceOf(TypeRefusedException.class).hasMessage(number[1]);
@@ -3932,14 +3932,16 @@ class TypeAlterTest {
     // As one said for a union in a row, a map or an array, of a new attribute as of a
     // type that is made.
     String numbered = "w UNION(c INT, d STRING) WITH ('protobuf.field.number' = '9')";
-    for (String type : List.of("STRUCT(x INT, " + numbered + ")",
-        "MAP<STRING, STRUCT(" + numbered + ")>", "ARRAY<STRUCT(x INT, " + numbered + ")>")) {
+    String[][] types = {{"STRUCT(x INT, " + numbered + ")", "n.w"},
+        {"MAP<STRING, STRUCT(" + numbered + ")>", "n.value.w"},
+        {"ARRAY<STRUCT(x INT, " + numbered + ")>", "n.element.w"}};
+    for (String[] type : types) {
       for (Runnable statement : List.<Runnable>of(
-          () -> registry.alter("pnu", new AddAttribute("n", type)),
-          () -> create("pnc", SchemaType.PROTOBUF, "(a INT, n " + type + ")"))) {
-        assertThatThrownBy(statement::run).as(type).isInstanceOf(TypeRefusedException.class)
-            .hasMessage("Attribute n.w cannot have a Protobuf field number: a UNION is a "
-                + "oneof, which has none; give it none");
+          () -> registry.alter("pnu", new AddAttribute("n", type[0])),
+          () -> create("pnc", SchemaType.PROTOBUF, "(a INT, n " + type[0] + ")"))) {
+        assertThatThrownBy(statement::run).as(type[0]).isInstanceOf(TypeRefusedException.class)
+            .hasMessage("Attribute " + type[1] + " cannot have a Protobuf field number: a UNION "
+                + "is a oneof, which has none; give it none");
       }
     }
     assertThatThrownBy(() -> create("pnc", SchemaType.PROTOBUF, "(a INT, " + numbered + ")"))
@@ -4028,10 +4030,10 @@ class TypeAlterTest {
     String[][] paths = {
         {"r", "STRUCT<m INT, s STRUCT<k INT" + nine + ">>", "Attribute r.s.k "},
         {"u", "UNION(p INT, q STRUCT<k INT" + nine + ">)", "Attribute u.q.k "},
-        {"l", "ARRAY<STRUCT<k INT" + nine + ">>", "Attribute l.k "},
-        {"ms", "MULTISET<STRUCT<k INT" + nine + ">>", "Attribute ms.k "},
-        {"mk", "MAP<STRUCT<k INT" + nine + ">, STRING>", "Attribute mk.k "},
-        {"mv", "MAP<STRING, STRUCT<k INT" + nine + ">>", "Attribute mv.k "}};
+        {"l", "ARRAY<STRUCT<k INT" + nine + ">>", "Attribute l.element.k "},
+        {"ms", "MULTISET<STRUCT<k INT" + nine + ">>", "Attribute ms.element.k "},
+        {"mk", "MAP<STRUCT<k INT" + nine + ">, STRING>", "Attribute mk.key.k "},
+        {"mv", "MAP<STRING, STRUCT<k INT" + nine + ">>", "Attribute mv.value.k "}};
     for (String[] path : paths) {
       assertThatThrownBy(() -> registry.alter("pnp", new AlterAttributeType(path[0], path[1])))
           .as(path[1]).isInstanceOf(TypeRefusedException.class)

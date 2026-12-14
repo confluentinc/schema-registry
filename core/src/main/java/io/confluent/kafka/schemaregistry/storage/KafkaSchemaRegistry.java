@@ -535,9 +535,9 @@ public class KafkaSchemaRegistry extends AbstractSchemaRegistry implements
         validateReferencesNotStronglyAssociated(subject, schema);
       }
 
-      // Under LOGICAL, re-registering the content of a soft-deleted version of the subject stamps
-      // confluent:version into the metadata, so the schema gets a new ID and the soft-deleted
-      // version, part of the history provenance computes over, is not tombstoned below.
+      // Under a logical policy, re-registering the content of a soft-deleted version of the
+      // subject stamps confluent:version into the metadata, so the schema gets a new ID and the
+      // soft-deleted version, part of the history provenance computes over, is not tombstoned.
       boolean stampVersion = false;
       if (parsedSchema != null) {
         // see if the schema to be registered already exists
@@ -554,8 +554,8 @@ public class KafkaSchemaRegistry extends AbstractSchemaRegistry implements
               && schema.getVersion() == 0
               && !mode.isImportOrForwardMode()
               && schemaIdAndSubjects.hasSubject(subject)
-              && CompatibilityPolicy.forName(config.getCompatibilityPolicy())
-                  == CompatibilityPolicy.LOGICAL) {
+              && CompatibilityPolicy.isLogical(
+                  CompatibilityPolicy.forName(config.getCompatibilityPolicy()))) {
             // the schema was soft-deleted under the input subject; a new ID is assigned below
             stampVersion = true;
           } else {
@@ -608,7 +608,7 @@ public class KafkaSchemaRegistry extends AbstractSchemaRegistry implements
       if (!mode.isImportOrForwardMode() && !force) {
         // sort undeleted in ascending
         Collections.reverse(undeletedVersions);
-        // Under LOGICAL, soft-deleted versions are checked too, in ascending order with the rest.
+        // Under a logical policy, soft-deleted versions are checked too, in ascending order.
         List<ParsedSchemaHolder> previousVersions = undeletedVersions;
         if (checksSoftDeletedVersions(subject)) {
           previousVersions = new ArrayList<>(allVersions.size());
@@ -1548,6 +1548,12 @@ public class KafkaSchemaRegistry extends AbstractSchemaRegistry implements
       kafkaStore.waitUntilKafkaReaderReachesLastOffset(subject, kafkaStoreTimeoutMs);
       ConfigValue oldConfig = (ConfigValue) kafkaStore.get(configKey);
       ConfigValue newConfig = ConfigValue.update(subject, oldConfig, config, ruleSetHandler);
+      // An update that changes nothing, such as an empty one, writes nothing: it neither
+      // creates a record where there was none nor rewrites the one there is
+      ConfigValue current = oldConfig != null ? oldConfig : new ConfigValue(subject, new Config());
+      if (newConfig.equals(current)) {
+        return newConfig.toConfigEntity();
+      }
       kafkaStore.put(configKey, newConfig);
       log.debug("Wrote new config: {} to the Kafka data store with key {}", config, configKey);
       return newConfig.toConfigEntity();

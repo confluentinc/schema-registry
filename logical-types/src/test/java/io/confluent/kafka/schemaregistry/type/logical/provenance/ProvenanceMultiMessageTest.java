@@ -113,6 +113,20 @@ class ProvenanceMultiMessageTest {
   }
 
   @Test
+  void aSubjectShrinkingToOneMessageOfAPackageFreeFileStartsOver() {
+    // A's field B and the top-level message B are two locations, though no package tells their
+    // names apart: rooted at A, nothing continues the messages of the file read whole.
+    String a = "message A { .B B = 1; }";
+    String b = "message B { int32 y = 1; }";
+    List<ProvenanceVersion> versions = compute(packageFree(null, a, b), packageFree("A", a, b));
+    Map<List<Integer>, Integer> v1 = pids(versions.get(0));
+    Map<List<Integer>, Integer> v2 = pids(versions.get(1));
+
+    assertThat(v2.get(path(0))).isNotIn(v1.values());
+    assertThat(v2.get(path(0, 0))).isNotIn(v1.values());
+  }
+
+  @Test
   void aRootThatMovesToAnotherMessageAndBackStartsOver() {
     // As a reader rooted at each version's root sees it: B is no column of v2, rooted at A.
     String a = "message A { int32 a = 1; }";
@@ -204,6 +218,14 @@ class ProvenanceMultiMessageTest {
         + "option (confluent.file_meta) = { params: [ { key: \"logical.root\", value: \"" + root
         + "\" } ] };\n", Collections.singletonList(new SchemaReference("leaf.proto", "leaf", 1)),
         Collections.singletonMap("leaf.proto", file), null, null);
+  }
+
+  // A file with no package, rooted at root where it is not null.
+  private static ProtobufSchema packageFree(String root, String... messages) {
+    return new ProtobufSchema("syntax = \"proto3\";\n" + (root == null ? ""
+        : "import \"confluent/meta.proto\";\noption (confluent.file_meta) = { params: [ { key: "
+        + "\"logical.root\", value: \"" + root + "\" } ] };\n") + String.join("\n", messages)
+        + "\n");
   }
 
   private static ProtobufSchema proto(String... messages) {

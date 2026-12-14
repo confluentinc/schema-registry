@@ -134,7 +134,7 @@ public class CompatibilityResource {
     VersionId versionId = parseVersionId(version);
     Schema schemaForSpecifiedVersion;
     try {
-      // Soft-deleted versions are checked against only under LOGICAL, as registration checks them.
+      // Soft-deleted versions are checked only under a logical policy, as registration checks them.
       if (!schemaRegistry.checksSoftDeletedVersions(subject)) {
         schemaForSpecifiedVersion = schemaRegistry.get(subject, versionId.getVersionId(), false);
       } else if (versionId.isLatest()) {
@@ -233,7 +233,7 @@ public class CompatibilityResource {
     List<String> errorMessages;
     List<SchemaKey> previousSchemas = new ArrayList<>();
     try {
-      // Soft-deleted versions are checked against only under LOGICAL, as registration checks them.
+      // Soft-deleted versions are checked only under a logical policy, as registration checks them.
       LookupFilter filter = schemaRegistry.checksSoftDeletedVersions(subject)
           ? LookupFilter.INCLUDE_DELETED : LookupFilter.DEFAULT;
       schemaRegistry.getAllVersions(subject, filter).forEachRemaining(previousSchemas::add);

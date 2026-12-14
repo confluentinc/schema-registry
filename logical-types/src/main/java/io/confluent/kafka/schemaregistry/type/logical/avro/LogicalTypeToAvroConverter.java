@@ -123,6 +123,58 @@ public class LogicalTypeToAvroConverter {
     return AvroToLogicalTypeConverter.pinNameParams(root, field);
   }
 
+  /**
+   * As {@link #typeNameParams(LogicalType, String, String)}, for a field of a struct within one
+   * of the root struct's fields: {@code within} names the fields down to that struct, the parts
+   * of a collection as {@code element}, {@code key} and {@code value}. Null where the schema
+   * written has no record of that field there.
+   */
+  public static Map<String, Object> typeNameParams(
+      LogicalType logicalType, String rowName, List<String> within, String fieldName) {
+    org.apache.avro.Schema at = notNull(fromLogicalType(logicalType, rowName).rawSchema());
+    for (String part : within) {
+      switch (at.getType()) {
+        case RECORD:
+          at = at.getField(part) != null ? at.getField(part).schema() : null;
+          break;
+        case ARRAY: {
+          // A map whose keys are no strings is an array of entries of a key and a value; a
+          // multiset's, of its element as the key and its count.
+          org.apache.avro.Schema element = notNull(at.getElementType());
+          String step = !CommonConstants.FLINK_MULTISET_TYPE.equals(
+              at.getProp(CommonConstants.FLINK_TYPE)) ? part
+              : "element".equals(part) ? CommonConstants.KEY_FIELD : null;
+          at = "element".equals(step) ? element
+              : step != null && element.getType() == org.apache.avro.Schema.Type.RECORD
+                && element.getField(step) != null ? element.getField(step).schema() : null;
+          break;
+        }
+        case MAP:
+          at = CommonConstants.VALUE_FIELD.equals(part) ? at.getValueType() : null;
+          break;
+        default:
+          at = null;
+      }
+      if (at == null) {
+        return null;
+      }
+      at = notNull(at);
+    }
+    return at.getType() == org.apache.avro.Schema.Type.RECORD && at.getField(fieldName) != null
+        ? AvroToLogicalTypeConverter.pinNameParams(at, at.getField(fieldName)) : null;
+  }
+
+  // The type a nullable one is of, where it is written as a union with null.
+  private static org.apache.avro.Schema notNull(org.apache.avro.Schema schema) {
+    if (schema.getType() != org.apache.avro.Schema.Type.UNION || schema.getTypes().size() != 2) {
+      return schema;
+    }
+    org.apache.avro.Schema first = schema.getTypes().get(0);
+    org.apache.avro.Schema second = schema.getTypes().get(1);
+    return first.getType() == org.apache.avro.Schema.Type.NULL ? second
+        : second.getType() == org.apache.avro.Schema.Type.NULL ? first : schema;
+  }
+
   // The root schema and its metadata, before the checks and normalization of the whole.
   private static final class Emitted {
     private final org.apache.avro.Schema schema;

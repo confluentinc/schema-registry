@@ -552,12 +552,18 @@ public final class ProvenanceComputer {
               where.descend(schema.getElementType(), 0, schema.getElementNativeNames()),
               derived);
           break;
-        case MAP:
+        case MAP: {
+          // The key and the value are the fields of the map's entry message, a union of either
+          // its oneof: numbered as that message, not the struct holding the map.
+          Map<Object, Integer> entry = deriveNumbers(Schema.createStruct(Arrays.asList(
+              new Field("key", schema.getKeyType(), 0),
+              new Field("value", schema.getValueType(), 1))));
           processType(schema.getKeyType(), owner, step(step, "{key}"),
-              where.descend(schema.getKeyType(), 0, schema.getKeyNativeNames()), derived);
+              where.descend(schema.getKeyType(), 0, schema.getKeyNativeNames()), entry);
           processType(schema.getValueType(), owner, step(step, "{value}"),
-              where.descend(schema.getValueType(), 1, schema.getValueNativeNames()), derived);
+              where.descend(schema.getValueType(), 1, schema.getValueNativeNames()), entry);
           break;
+        }
         case NAMED_TYPE_REF: {
           String name = schema.getQualifiedName();
           Schema named = namedTypes.get(name);
@@ -775,11 +781,14 @@ public final class ProvenanceComputer {
           repeated.add(p.number);
         }
       }
+      // Previous peers numbered none: matched by name, as any peer of no number is.
+      boolean unnumbered = byNumber.isEmpty()
+          && previous.stream().allMatch(p -> p.memberNumbers == null);
       List<Node> overlapping = new ArrayList<>();
       for (Node peer : peers) {
         Node found = peer.memberNumbers != null
             ? sole(previous, p -> sharesMembers(p, peer))
-            : peer.number != null
+            : peer.number != null && !unnumbered
             ? (repeated.contains(peer.number) ? null : byNumber.get(peer.number))
             : sole(previous, p -> p.number == null && p.memberNumbers == null
                 && peer.name.equals(p.name));

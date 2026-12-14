@@ -17,7 +17,10 @@
 package io.confluent.kafka.schemaregistry;
 
 public enum CompatibilityPolicy {
+  /** The logical checks for Flink and Iceberg format-version 2. */
   LOGICAL,
+  /** The logical checks for Flink and Iceberg format-version 3. */
+  LOGICAL_V3,
   STRICT,
   LENIENT;
 
@@ -25,6 +28,14 @@ public enum CompatibilityPolicy {
 
   private CompatibilityPolicy() {
     this.name = name();
+  }
+
+  /**
+   * Whether {@code policy} is one of the logical policies, which add the logical checks on top of
+   * a LENIENT native check; false for null.
+   */
+  public static boolean isLogical(CompatibilityPolicy policy) {
+    return policy == LOGICAL || policy == LOGICAL_V3;
   }
 
   public static CompatibilityPolicy forName(String name) {
@@ -35,6 +46,8 @@ public enum CompatibilityPolicy {
     name = name.toUpperCase();
     if (LOGICAL.name.equals(name)) {
       return LOGICAL;
+    } else if (LOGICAL_V3.name.equals(name)) {
+      return LOGICAL_V3;
     } else if (STRICT.name.equals(name)) {
       return STRICT;
     } else if (LENIENT.name.equals(name)) {

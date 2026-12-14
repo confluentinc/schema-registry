@@ -1395,7 +1395,8 @@ public abstract class AbstractSchemaRegistry implements SchemaRegistry,
   }
 
   /**
-   * LOGICAL's findings with the members of two versions paired by their provenance check ids
+   * A logical policy's findings with the members of two versions paired by their provenance
+   * check ids
    * ({@link ProvenancePolicyChecker}). Provenance is computed over the subject's versions from the
    * oldest one the level compares to the last below {@code beforeVersion}, soft-deleted ones
    * included, the candidate after them: the caller's holders are reused and any other version in
@@ -1404,16 +1405,19 @@ public abstract class AbstractSchemaRegistry implements SchemaRegistry,
    * level is given the version just before it, so the range is that version alone.
    */
   private List<String> logicalFindings(ParsedSchema parsedSchema,
-      List<ParsedSchemaHolder> previousSchemas, CompatibilityLevel level, int beforeVersion) {
+      List<ParsedSchemaHolder> previousSchemas, CompatibilityLevel level, int beforeVersion,
+      CompatibilityPolicy policy) {
     if (previousSchemas.isEmpty() || level == null || level == CompatibilityLevel.NONE) {
-      return LogicalPolicyChecker.check(parsedSchema, previousSchemas, level, logicalChecks);
+      return LogicalPolicyChecker.check(parsedSchema, previousSchemas, level, logicalChecks,
+              policy);
     }
     try {
       String subject = null;
       Map<Integer, ParsedSchemaHolder> passed = new HashMap<>();
       for (ParsedSchemaHolder holder : previousSchemas) {
         if (!(holder instanceof SchemaValueHolder)) {
-          return LogicalPolicyChecker.check(parsedSchema, previousSchemas, level, logicalChecks);
+          return LogicalPolicyChecker.check(parsedSchema, previousSchemas, level, logicalChecks,
+              policy);
         }
         SchemaValue value = ((SchemaValueHolder) holder).schemaValue();
         subject = value.getSubject();
@@ -1440,7 +1444,8 @@ public abstract class AbstractSchemaRegistry implements SchemaRegistry,
       if (!numbers.containsAll(passed.keySet().stream()
           .filter(version -> version >= oldest).collect(Collectors.toList()))) {
         // The caller's versions are not the subject's, as they are for every caller today.
-        return LogicalPolicyChecker.check(parsedSchema, previousSchemas, level, logicalChecks);
+        return LogicalPolicyChecker.check(parsedSchema, previousSchemas, level, logicalChecks,
+              policy);
       }
       List<ParsedSchemaHolder> range = new ArrayList<>(numbers.size());
       List<Integer> compared = new ArrayList<>();
@@ -1458,7 +1463,8 @@ public abstract class AbstractSchemaRegistry implements SchemaRegistry,
       int candidateNumber = beforeVersion != AFTER_LATEST ? beforeVersion
           : numbers.get(numbers.size() - 1) + 1;
       return ProvenancePolicyChecker.check(subject, parsedSchema, range, numbers, compared,
-          level, PairBy.CHECK_ID, candidateNumber, beforeVersion == AFTER_LATEST, logicalChecks);
+          level, PairBy.CHECK_ID, candidateNumber, beforeVersion == AFTER_LATEST, logicalChecks,
+          policy);
     } catch (SchemaRegistryException e) {
       // As a lazy holder reports a version it cannot read.
       throw new IllegalStateException(e);
@@ -1517,11 +1523,12 @@ public abstract class AbstractSchemaRegistry implements SchemaRegistry,
     CompatibilityLevel compatibility = CompatibilityLevel.forName(config.getCompatibilityLevel());
     CompatibilityPolicy compatibilityPolicy =
             CompatibilityPolicy.forName(config.getCompatibilityPolicy());
-    if (compatibilityPolicy == CompatibilityPolicy.LOGICAL
+    if (CompatibilityPolicy.isLogical(compatibilityPolicy)
             && !LogicalPolicyChecker.supportsLevel(compatibility)) {
-      // LOGICAL requires a backward-compatible level (Iceberg supports only backward evolution),
-      // so any other level is rejected regardless of the schema being registered.
-      errorMessages.add(LogicalPolicyChecker.unsupportedLevelMessage(compatibility));
+      // A logical policy requires a backward-compatible level (Iceberg supports only backward
+      // evolution), so any other level is rejected regardless of the schema being registered.
+      errorMessages.add(
+          LogicalPolicyChecker.unsupportedLevelMessage(compatibility, compatibilityPolicy));
       return errorMessages;
     }
     String compatibilityGroup = config.getCompatibilityGroup();
@@ -1534,14 +1541,16 @@ public abstract class AbstractSchemaRegistry implements SchemaRegistry,
                       getCompatibilityGroupValue(s.schema(), compatibilityGroup)))
               .collect(Collectors.toList());
     }
-    if (compatibilityPolicy == CompatibilityPolicy.LOGICAL) {
-      // Additive: the native check below still runs, as LENIENT; LOGICAL layers the Flink/Iceberg
-      // logical-type checks on top, so it can only make registration stricter than LENIENT.
+    if (CompatibilityPolicy.isLogical(compatibilityPolicy)) {
+      // Additive: the native check below still runs, as LENIENT; a logical policy layers the
+      // Flink/Iceberg logical-type checks on top, so it can only make registration stricter than
+      // LENIENT.
       // A group selects the versions compared; provenance, as the endpoint's ids, ignores groups.
       errorMessages.addAll(pairBy == PairBy.CHECK_ID
-              ? logicalFindings(parsedSchema, previousSchemas, compatibility, beforeVersion)
+              ? logicalFindings(parsedSchema, previousSchemas, compatibility, beforeVersion,
+                  compatibilityPolicy)
               : LogicalPolicyChecker.check(parsedSchema, previousSchemas, compatibility,
-                  logicalChecks));
+                  logicalChecks, compatibilityPolicy));
     }
     errorMessages.addAll(
             parsedSchema.isCompatible(compatibility, compatibilityPolicy, previousSchemas));
@@ -2416,6 +2425,15 @@ public abstract class AbstractSchemaRegistry implements SchemaRegistry,
     return NO_OP_LOCK;
   }
 
+  /**
+   * Returns the lock that {@link #mutateAssociations} holds while it applies one op request.
+   * The default is {@link #lockForAssociation(String)} whether or not the request is a dry run;
+   * a subclass whose dry runs need no lock can override this.
+   */
+  protected Lock lockForAssociation(String context, boolean dryRun) {
+    return lockForAssociation(context);
+  }
+
   protected CloseableIterator<SchemaRegistryValue> listAssociationValuesByResourceName(
       String resourceName, String resourceNamespace, String resourceType)
       throws StoreException {
@@ -2956,12 +2974,12 @@ public abstract class AbstractSchemaRegistry implements SchemaRegistry,
 
   /**
    * Deletes the associations for a resource and leaves any cascaded subject deletes to run in
-   * the background. The caller holds the tenant's store lock: {@code lockForAssociation(context)}
-   * from {@code mutateAssociations}, or the subclass's own delete lock. Each queued delete takes
-   * {@link #lockForAssociation} for its subject's tenant-qualified context, the form
-   * {@code mutateAssociations} locks with, so a subclass whose lock covers the tenant makes a
-   * queued delete wait for the request that queued it. A subclass whose {@code isLeader()} stays
-   * false reports every queued delete as not run.
+   * the background. It is never called for a dry run. The caller holds the tenant's store lock:
+   * {@code lockForAssociation(context, false)} from {@code mutateAssociations}, or the
+   * subclass's own delete lock. Each queued delete takes {@link #lockForAssociation(String)} for
+   * its subject's tenant-qualified context, the form {@code mutateAssociations} locks with, so a
+   * subclass whose lock covers the tenant makes a queued delete wait for the request that queued
+   * it. A subclass whose {@code isLeader()} stays false reports every queued delete as not run.
    */
   protected void deleteAssociationsAndQueueCascade(
       String resourceId, String resourceType, List<String> associationTypes,
@@ -3358,7 +3376,7 @@ public abstract class AbstractSchemaRegistry implements SchemaRegistry,
         results.add(new AssociationResult(req.getError(), null));
         continue;
       }
-      Lock lock = lockForAssociation(context);
+      Lock lock = lockForAssociation(context, dryRun);
       lock.lock();
       try {
         req.validate(dryRun);

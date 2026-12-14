@@ -84,6 +84,8 @@ import org.apache.avro.Schema.Parser;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * Interface for REST API integration tests.
@@ -2506,15 +2508,17 @@ public abstract class RestApiTest {
     assertTrue(v1Deleted.getDeleted());
   }
 
-  @Test
-  public void testUnderLogicalReRegisteringASoftDeletedVersionStampsTheVersion() throws Exception {
-    // Under LOGICAL, re-registering the content of a soft-deleted version stamps confluent:version
-    // into the metadata, so the new version gets a new ID and the soft-deleted version stays:
-    // provenance needs it.
+  @ParameterizedTest
+  @ValueSource(strings = {"LOGICAL", "LOGICAL_V3"})
+  public void testUnderLogicalReRegisteringASoftDeletedVersionStampsTheVersion(String policy)
+      throws Exception {
+    // Under a logical policy, re-registering the content of a soft-deleted version stamps
+    // confluent:version into the metadata, so the new version gets a new ID and the soft-deleted
+    // version stays: provenance needs it.
     String subject = "logical";
     restApp.restClient.updateCompatibility(BACKWARD.name, subject);
     ConfigUpdateRequest logical = new ConfigUpdateRequest();
-    logical.setCompatibilityPolicy("LOGICAL");
+    logical.setCompatibilityPolicy(policy);
     restApp.restClient.updateConfig(logical, subject);
 
     String v1 = "{\"type\":\"record\",\"name\":\"R\",\"namespace\":\"ns\","
@@ -3945,14 +3949,16 @@ public abstract class RestApiTest {
     assertEquals(records.get(1).timestamp(), deleted.getTimestamp().longValue());
   }
 
-  @Test
-  public void testUnderLogicalATypeChangeAcrossASoftDeletedVersionIsRejected() throws Exception {
-    // A soft-deleted version's records are still read, and its tables applied it: under LOGICAL
-    // b's change from string to int is checked against it, though it is soft-deleted.
+  @ParameterizedTest
+  @ValueSource(strings = {"LOGICAL", "LOGICAL_V3"})
+  public void testUnderLogicalATypeChangeAcrossASoftDeletedVersionIsRejected(String policy)
+      throws Exception {
+    // A soft-deleted version's records are still read, and its tables applied it: under a logical
+    // policy b's change from string to int is checked against it, though it is soft-deleted.
     String subject = "logical_soft_deleted";
     restApp.restClient.updateCompatibility(BACKWARD.name, subject);
     ConfigUpdateRequest logical = new ConfigUpdateRequest();
-    logical.setCompatibilityPolicy("LOGICAL");
+    logical.setCompatibilityPolicy(policy);
     restApp.restClient.updateConfig(logical, subject);
     restApp.restClient.registerSchema(idOnly(), subject);
     restApp.restClient.registerSchema(nullableB("\"string\""), subject);
@@ -3994,8 +4000,9 @@ public abstract class RestApiTest {
         + type + "],\"default\":null}]}";
   }
 
-  @Test
-  public void testLogicalPolicyBlocksPermanentDelete() throws Exception {
+  @ParameterizedTest
+  @ValueSource(strings = {"LOGICAL", "LOGICAL_V3"})
+  public void testLogicalPolicyBlocksPermanentDelete(String policy) throws Exception {
     String subject = "logicalSubject";
     String other = "plainSubject";
     String schema = TestUtils.getRandomCanonicalAvroString(1).get(0);
@@ -4003,7 +4010,7 @@ public abstract class RestApiTest {
     restApp.restClient.registerSchema(schema, other);
     ConfigUpdateRequest request = new ConfigUpdateRequest();
     request.setCompatibilityLevel(BACKWARD.name);
-    request.setCompatibilityPolicy("LOGICAL");
+    request.setCompatibilityPolicy(policy);
     restApp.restClient.updateConfig(request, subject);
 
     restApp.restClient.deleteSchemaVersion(RestService.DEFAULT_REQUEST_PROPERTIES, subject, "1");
@@ -4011,9 +4018,11 @@ public abstract class RestApiTest {
         restApp.restClient.deleteSchemaVersion(
             RestService.DEFAULT_REQUEST_PROPERTIES, subject, "1", true));
     assertEquals(Errors.OPERATION_NOT_PERMITTED_ERROR_CODE, e.getErrorCode());
+    assertTrue(e.getMessage().contains("compatibilityPolicy=" + policy), e.getMessage());
     e = assertThrows(RestClientException.class, () ->
         restApp.restClient.deleteSubject(RestService.DEFAULT_REQUEST_PROPERTIES, subject, true));
     assertEquals(Errors.OPERATION_NOT_PERMITTED_ERROR_CODE, e.getErrorCode());
+    assertTrue(e.getMessage().contains("compatibilityPolicy=" + policy), e.getMessage());
 
     // Other subjects are unaffected
     restApp.restClient.deleteSubject(RestService.DEFAULT_REQUEST_PROPERTIES, other);
