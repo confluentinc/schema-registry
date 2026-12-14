@@ -1333,9 +1333,10 @@
       ]
     },
     "changes": [
-      "REQUIRED_ATTRIBUTE_REMOVED #/required/foo"
+      "REQUIRED_ATTRIBUTE_REMOVED #/required/foo",
+      "REQUIRED_ATTRIBUTE_ADDED #/required/bar"
     ],
-    "compatible": true
+    "compatible": false
   },
   {
     "description": "Detect removed maxProperties",
@@ -2372,5 +2373,73 @@
       "OPTIONAL_PROPERTY_ADDED_TO_UNOPEN_CONTENT_MODEL #/properties/bar"
     ],
     "compatible": true
+  },
+  {
+    "description": "Detect required added for property not declared in either schema",
+    "original_schema": {
+      "properties": {
+        "foo": {
+          "type": "string"
+        }
+      }
+    },
+    "update_schema": {
+      "properties": {
+        "foo": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "bar"
+      ]
+    },
+    "changes": [
+      "REQUIRED_ATTRIBUTE_ADDED #/required/bar"
+    ],
+    "compatible": false
+  },
+  {
+    "description": "Detect required removed for property not declared in either schema",
+    "original_schema": {
+      "properties": {
+        "foo": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "bar"
+      ]
+    },
+    "update_schema": {
+      "properties": {
+        "foo": {
+          "type": "string"
+        }
+      }
+    },
+    "changes": [
+      "REQUIRED_ATTRIBUTE_REMOVED #/required/bar"
+    ],
+    "compatible": true
+  },
+  {
+    "description": "Detect required added for property removed from the update schema",
+    "original_schema": {
+      "properties": {
+        "foo": {
+          "type": "string"
+        }
+      }
+    },
+    "update_schema": {
+      "required": [
+        "foo"
+      ]
+    },
+    "changes": [
+      "REQUIRED_ATTRIBUTE_ADDED #/required/foo",
+      "PROPERTY_REMOVED_FROM_OPEN_CONTENT_MODEL #/properties/foo"
+    ],
+    "compatible": false
   }
 ]
