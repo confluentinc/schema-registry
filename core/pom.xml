@@ -546,7 +546,7 @@
                             <exclude>src/test/java/io/confluent/kafka/serializers/protobuf/test/*.java</exclude>
                         </excludes>
                         <licenseHeader>
-                            <file>${maven.multiModuleProjectDirectory}/config/license-headers/ccl-header.txt</file>
+                            <file>${maven.multiModuleProjectDirectory}/config/license-headers/apache-header.txt</file>
                         </licenseHeader>
                     </java>
                 </configuration>

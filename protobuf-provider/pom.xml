@@ -11,11 +11,6 @@
 
     <licenses>
         <license>
-            <name>Confluent Community License</name>
-            <url>http://www.confluent.io/confluent-community-license</url>
-            <distribution>repo</distribution>
-        </license>
-        <license>
             <name>Apache License 2.0</name>
             <url>http://www.apache.org/licenses/LICENSE-2.0.html</url>
             <distribution>repo</distribution>
@@ -107,7 +102,7 @@
                             <exclude>src/main/java/io/confluent/kafka/schemaregistry/protobuf/dynamic/*.java</exclude>
                         </excludes>
                         <licenseHeader>
-                            <file>${maven.multiModuleProjectDirectory}/config/license-headers/ccl-header.txt</file>
+                            <file>${maven.multiModuleProjectDirectory}/config/license-headers/apache-header.txt</file>
                         </licenseHeader>
                     </java>
                 </configuration>

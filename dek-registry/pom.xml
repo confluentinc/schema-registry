@@ -15,11 +15,6 @@
             <url>http://www.confluent.io/confluent-community-license</url>
             <distribution>repo</distribution>
         </license>
-        <license>
-            <name>Apache License 2.0</name>
-            <url>http://www.apache.org/licenses/LICENSE-2.0.html</url>
-            <distribution>repo</distribution>
-        </license>
     </licenses>
 
     <artifactId>dek-registry</artifactId>
