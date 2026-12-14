@@ -24,6 +24,7 @@ import org.everit.json.schema.ObjectSchema;
 import org.everit.json.schema.Schema;
 
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.Objects;
 import java.util.Set;
 
@@ -331,6 +332,29 @@ public class ObjectSchemaDiff {
                 ctx.addDifference(REQUIRED_ATTRIBUTE_ADDED);
               }
             }
+          }
+        }
+      }
+      // Validation constrains required keys even when they are not declared in "properties",
+      // so a required key missing from the update's property schemas must be compared here.
+      // Keys declared only in the update's property schemas are instead covered by the
+      // property addition logic, which accounts for their requiredness.
+      Set<String> propertyKeys = new LinkedHashSet<>(original.getRequiredProperties());
+      propertyKeys.addAll(update.getRequiredProperties());
+      for (String propertyKey : propertyKeys) {
+        if (update.getPropertySchemas().containsKey(propertyKey)) {
+          continue;
+        }
+        boolean originalRequired = original.getRequiredProperties().contains(propertyKey);
+        boolean updateRequired = update.getRequiredProperties().contains(propertyKey);
+        if (originalRequired == updateRequired) {
+          continue;
+        }
+        try (Context.PathScope pathScope2 = ctx.enterPath(propertyKey)) {
+          if (originalRequired) {
+            ctx.addDifference(REQUIRED_ATTRIBUTE_REMOVED);
+          } else {
+            ctx.addDifference(REQUIRED_ATTRIBUTE_ADDED);
           }
         }
       }
