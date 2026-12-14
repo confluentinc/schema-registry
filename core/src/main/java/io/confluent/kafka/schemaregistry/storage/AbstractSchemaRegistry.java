@@ -95,6 +95,8 @@ import io.confluent.kafka.schemaregistry.utils.JacksonMapper;
 import io.confluent.kafka.schemaregistry.utils.QualifiedSubject;
 import io.confluent.rest.NamedURI;
 import io.confluent.rest.RestConfig;
+import io.confluent.rest.exceptions.RestConstraintViolationException;
+import io.confluent.rest.exceptions.RestException;
 import io.confluent.rest.exceptions.RestServerErrorException;
 import java.util.Comparator;
 import java.util.HashSet;
@@ -3315,6 +3317,13 @@ public abstract class AbstractSchemaRegistry implements SchemaRegistry,
         ErrorMessage errMsg = new ErrorMessage(
             INCOMPATIBLE_SCHEMA_ERROR_CODE,
             e.getMessage());
+        results.add(new AssociationResult(errMsg, null));
+      } catch (RestConstraintViolationException e) {
+        // A REST exception, as a hook override may throw, keeps its own error code
+        ErrorMessage errMsg = new ErrorMessage(e.getErrorCode(), e.getMessage());
+        results.add(new AssociationResult(errMsg, null));
+      } catch (RestException e) {
+        ErrorMessage errMsg = new ErrorMessage(e.getErrorCode(), e.getMessage());
         results.add(new AssociationResult(errMsg, null));
       } catch (Exception e) {
         ErrorMessage errMsg = new ErrorMessage(
