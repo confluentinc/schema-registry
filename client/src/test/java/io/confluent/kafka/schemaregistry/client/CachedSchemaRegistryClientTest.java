@@ -472,6 +472,28 @@ public class CachedSchemaRegistryClientTest {
   }
 
   @Test
+  public void testGetGuidWithNoGuidInResponseThrows() throws Exception {
+    // A stored schema without a body comes back without a guid; nothing is cached, so the
+    // registry is asked again
+    expect(restService.lookUpSubjectVersion(anyObject(RegisterSchemaRequest.class),
+        eq(SUBJECT_0), anyBoolean(), anyBoolean()))
+        .andReturn(new Schema(SUBJECT_0, 1, ID_25))
+        .times(2);
+    replay(restService);
+
+    for (int i = 0; i < 2; i++) {
+      try {
+        client.getGuid(SUBJECT_0, AVRO_SCHEMA_0);
+        fail("Expected an IOException for a missing guid");
+      } catch (IOException e) {
+        assertTrue(e.getMessage().contains("no guid"));
+      }
+    }
+
+    verify(restService);
+  }
+
+  @Test
   public void testVersionCache() throws Exception {
     int version = 7;
 

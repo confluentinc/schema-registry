@@ -1049,6 +1049,11 @@ public class CachedSchemaRegistryClient implements SchemaRegistryClient {
         }
 
         final String retrievedGuid = getGuidFromRegistry(subject, schema, normalize);
+        // A registry omits the guid of a stored schema without a body; caches reject null
+        if (retrievedGuid == null) {
+          throw new IOException(
+              "Schema registry returned no guid for the schema under subject " + subject);
+        }
         guidMap.put(cacheKey, retrievedGuid);
         // A schema with references is the caller's, read in its subject's context; a read by
         // GUID alone reads them in the default context, so it fetches its own.
