@@ -88,9 +88,24 @@ public final class AzureKmsAead implements Aead {
     this.clientFactory = clientFactory;
   }
 
+  // The scope makes the Key Vault requests of one encrypt or decrypt share one operation timeout.
   @Override
   public byte[] encrypt(final byte[] plaintext, final byte[] associatedData)
       throws GeneralSecurityException {
+    try (DeadlineRetryPolicy.OperationScope scope = DeadlineRetryPolicy.beginOperation()) {
+      return doEncrypt(plaintext);
+    }
+  }
+
+  @Override
+  public byte[] decrypt(final byte[] ciphertext, final byte[] associatedData)
+      throws GeneralSecurityException {
+    try (DeadlineRetryPolicy.OperationScope scope = DeadlineRetryPolicy.beginOperation()) {
+      return doDecrypt(ciphertext);
+    }
+  }
+
+  private byte[] doEncrypt(final byte[] plaintext) throws GeneralSecurityException {
     if (encryptTarget == null) {
       try {
         return defaultClient.encrypt(this.algorithm, plaintext).getCipherText();
@@ -132,9 +147,7 @@ public final class AzureKmsAead implements Aead {
     }
   }
 
-  @Override
-  public byte[] decrypt(final byte[] ciphertext, final byte[] associatedData)
-      throws GeneralSecurityException {
+  private byte[] doDecrypt(final byte[] ciphertext) throws GeneralSecurityException {
     CryptographyClient client = defaultClient;
     byte[] wrapped = ciphertext;
     String version = extractVersion(ciphertext);
