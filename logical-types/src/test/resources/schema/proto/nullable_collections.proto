@@ -2,7 +2,7 @@ syntax = "proto3";
 package io.confluent.protobuf.generated;
 
 message Row {
-  nullableMapRepeatedWrapper nullableMap = 1 [(confluent.field_meta) = {
+  nullableMapRepeatedWrapper nullableMap = 1 [(.confluent.field_meta) = {
     doc: "nullableMap comment",
     params: [
       {
@@ -15,7 +15,7 @@ message Row {
       }
     ]
   }];
-  repeated arrayOfMapsElementWrapper arrayOfMaps = 2 [(confluent.field_meta) = {
+  repeated arrayOfMapsElementWrapper arrayOfMaps = 2 [(.confluent.field_meta) = {
     doc: "arrayOfMaps comment",
     params: [
       {
@@ -28,7 +28,7 @@ message Row {
       }
     ]
   }];
-  nullableArrayOfNullableMapsRepeatedWrapper nullableArrayOfNullableMaps = 3 [(confluent.field_meta) = {
+  nullableArrayOfNullableMapsRepeatedWrapper nullableArrayOfNullableMaps = 3 [(.confluent.field_meta) = {
     doc: "nullableArrayOfNullableMaps comment",
     params: [
       {
@@ -41,7 +41,7 @@ message Row {
       }
     ]
   }];
-  repeated MapofnullablearraysEntry mapOfNullableArrays = 4 [(confluent.field_meta) = {
+  repeated MapofnullablearraysEntry mapOfNullableArrays = 4 [(.confluent.field_meta) = {
     doc: "mapOfNullableArrays comment"
   }];
 
@@ -62,7 +62,7 @@ message Row {
     }
   }
   message nullableArrayOfNullableMapsRepeatedWrapper {
-    repeated valueElementWrapper value = 1 [(confluent.field_meta) = {
+    repeated valueElementWrapper value = 1 [(.confluent.field_meta) = {
       params: [
         {
           key: "flink.version",
@@ -76,7 +76,7 @@ message Row {
     }];
 
     message valueElementWrapper {
-      valueRepeatedWrapper value = 1 [(confluent.field_meta) = {
+      valueRepeatedWrapper value = 1 [(.confluent.field_meta) = {
         params: [
           {
             key: "flink.version",
@@ -101,7 +101,7 @@ message Row {
   }
   message MapofnullablearraysEntry {
     int64 key = 1;
-    valueRepeatedWrapper value = 2 [(confluent.field_meta) = {
+    valueRepeatedWrapper value = 2 [(.confluent.field_meta) = {
       params: [
         {
           key: "flink.version",

@@ -7,7 +7,7 @@ import "google/type/date.proto";
 import "google/type/timeofday.proto";
 
 message Row {
-  .google.type.Date date = 1 [(confluent.field_meta) = {
+  .google.type.Date date = 1 [(.confluent.field_meta) = {
     params: [
       {
         key: "flink.version",
@@ -19,7 +19,7 @@ message Row {
       }
     ]
   }];
-  .confluent.type.Decimal decimal = 2 [(confluent.field_meta) = {
+  .confluent.type.Decimal decimal = 2 [(.confluent.field_meta) = {
     params: [
       {
         key: "flink.version",
@@ -39,7 +39,7 @@ message Row {
       }
     ]
   }];
-  .google.protobuf.Timestamp timestamp_ltz = 3 [(confluent.field_meta) = {
+  .google.protobuf.Timestamp timestamp_ltz = 3 [(.confluent.field_meta) = {
     params: [
       {
         key: "flink.version",
@@ -51,7 +51,7 @@ message Row {
       }
     ]
   }];
-  .google.protobuf.Timestamp timestamp = 4 [(confluent.field_meta) = {
+  .google.protobuf.Timestamp timestamp = 4 [(.confluent.field_meta) = {
     params: [
       {
         key: "flink.version",
@@ -67,7 +67,7 @@ message Row {
       }
     ]
   }];
-  .google.type.TimeOfDay time = 5 [(confluent.field_meta) = {
+  .google.type.TimeOfDay time = 5 [(.confluent.field_meta) = {
     params: [
       {
         key: "flink.version",
