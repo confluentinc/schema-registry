@@ -327,14 +327,20 @@ public class SchemaValue extends SubjectValue implements Comparable<SchemaValue>
     io.confluent.kafka.schemaregistry.client.rest.entities.RuleSet ruleSet =
         getRuleSet() == null ? null : getRuleSet().toRuleSetEntity();
     byte[] bytes = getMd5Bytes();
-    MD5 md5 = bytes != null
-        ? new MD5(bytes)
-        : MD5.ofSchema(getSchema(), references, metadata, ruleSet);
+    // Without a body there is nothing to hash: MD5 of nothing is a guid no schema has
+    String guid;
+    if (bytes != null) {
+      guid = new MD5(bytes).toString();
+    } else if (getSchema() == null || getSchema().isEmpty()) {
+      guid = null;
+    } else {
+      guid = MD5.ofSchema(getSchema(), references, metadata, ruleSet).toString();
+    }
     Schema entity = new Schema(
         getSubject(),
         getVersion(),
         getId(),
-        md5.toString(),
+        guid,
         getSchemaType(),
         references,
         metadata,

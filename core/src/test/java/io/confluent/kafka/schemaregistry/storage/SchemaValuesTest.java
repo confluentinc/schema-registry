@@ -459,4 +459,17 @@ public class SchemaValuesTest {
     assertEquals("Type matches", type, schemaValue.getSchemaType());
     assertEquals("Delete Flag Matches", deleted, schemaValue.isDeleted());
   }
+
+  @Test
+  public void testToSchemaEntityWithoutBodyHasNoGuid() {
+    // MD5 of nothing (d41d8cd9-...) is a guid no registered schema has (#4859)
+    assertNull(new SchemaValue("test", 1, 1, null, false).toSchemaEntity().getGuid());
+    assertNull(new SchemaValue("test", 1, 1, "", false).toSchemaEntity().getGuid());
+  }
+
+  @Test
+  public void testToSchemaEntityWithBodyHashesIt() {
+    SchemaValue schemaValue = new SchemaValue("test", 1, 1, "\"string\"", false);
+    assertEquals(MD5.ofSchema(schemaValue).toString(), schemaValue.toSchemaEntity().getGuid());
+  }
 }

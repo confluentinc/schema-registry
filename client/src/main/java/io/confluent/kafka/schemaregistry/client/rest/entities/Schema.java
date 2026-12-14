@@ -336,7 +336,8 @@ public class Schema implements Comparable<Schema> {
       description = GUID_DESC + ". " + DESCRIPTION_CONDITION)
   @JsonProperty("guid")
   public String getGuid() {
-    if (guid == null && schema != null) {
+    // An empty body would hash to MD5(""), a guid no registered schema has
+    if (guid == null && schema != null && !schema.isEmpty()) {
       try {
         MessageDigest md = MessageDigest.getInstance("MD5");
         updateHash(md);
