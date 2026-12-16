@@ -166,6 +166,11 @@ public class RestApiProvenanceAlgorithmClusterTest {
     assertNull(answer.getVersions());
     assertErrorCode(42220, () -> client.getProvenanceByVersion(
         RestService.DEFAULT_REQUEST_PROPERTIES, "list", "latest", "latest", false));
+    // A mistake in the request keeps its error, ifEnabled or not.
+    assertErrorCode(40402, () -> client.getProvenanceByVersion(
+        RestService.DEFAULT_REQUEST_PROPERTIES, "list", "1", "7", false, null, true));
+    assertErrorCode(42202, () -> client.getProvenanceByVersion(
+        RestService.DEFAULT_REQUEST_PROPERTIES, "list", "1", "x", false, null, true));
   }
 
   @Test

@@ -886,13 +886,25 @@ public class ProvenanceProjectorTest {
     answers.failure = new ProvenanceRetriableException("down");
     assertFalse(asks(projector, 2));
     assertEquals(2, answers.asked.get());
-    // As past the TTL.
-    ticker.advance(300);
-    assertFalse(asks(projector, 1));
+    // Nor is it asked again for every record: once per back-off, whatever the pair.
+    assertFalse(asks(projector, 3));
+    assertFalse(asks(projector, 2));
+    assertEquals(2, answers.asked.get());
+    ticker.advance(ProvenanceProjector.BACKOFF_SEC);
+    assertFalse(asks(projector, 3));
     assertEquals(3, answers.asked.get());
-    // Until another TTL has passed.
-    ticker.advance(300);
+    // Until another TTL has passed since the last answer.
+    ticker.advance(600 - ProvenanceProjector.BACKOFF_SEC);
     assertThrows(SerializationException.class, () -> asks(projector, 1));
+  }
+
+  @Test
+  public void anInterruptFailsTheRecordRatherThanReadItByTheLastAnswer() {
+    Answers answers = new Answers(ProvenanceAlgorithm.DISABLED);
+    ProvenanceProjector<String> projector = registryProjector(answers, 300, new FakeTicker());
+    assertFalse(asks(projector, 1));
+    answers.failure = new ProvenanceRetriableException("stopped", new InterruptedException());
+    assertThrows(SerializationException.class, () -> asks(projector, 2));
   }
 
   @Test

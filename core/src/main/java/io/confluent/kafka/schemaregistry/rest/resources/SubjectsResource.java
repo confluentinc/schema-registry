@@ -31,6 +31,7 @@ import io.confluent.kafka.schemaregistry.type.logical.ValidationException;
 import io.confluent.kafka.schemaregistry.type.logical.provenance.RecursiveTypeException;
 import io.confluent.kafka.schemaregistry.type.logical.provenance.TooManyLocationsException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Iterator;
 import io.confluent.kafka.schemaregistry.ParsedSchema;
 import io.confluent.kafka.schemaregistry.ParsedSchemaHolder;
@@ -67,6 +68,7 @@ import io.swagger.v3.oas.annotations.responses.ApiResponse;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import io.swagger.v3.oas.annotations.tags.Tags;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashSet;
 
 import jakarta.inject.Inject;
@@ -449,15 +451,28 @@ public class SubjectsResource {
       return provenance;
     } catch (RestException | RestConstraintViolationException e) {
       // Asked with ifEnabled, an enabled subject whose provenance cannot be computed is still
-      // answered: ENABLED is what was asked. A failure of the registry itself is not an answer.
-      int status = e instanceof RestException ? ((RestException) e).getStatus()
-          : ((RestConstraintViolationException) e).getStatus();
-      if (ifEnabled && status < 500) {
+      // answered: ENABLED is what was asked. A mistake in the request is not, nor is a failure of
+      // the registry itself.
+      int errorCode = e instanceof RestException ? ((RestException) e).getErrorCode()
+          : ((RestConstraintViolationException) e).getErrorCode();
+      boolean latest = "latest".equalsIgnoreCase(fromVersion)
+          && "latest".equalsIgnoreCase(toVersion);
+      if (ifEnabled && (CANNOT_COMPUTE.contains(errorCode)
+          || latest && errorCode == Errors.VERSION_NOT_FOUND_ERROR_CODE)) {
+        log.debug("Answering subject {} as ENABLED, its provenance not computed: {}", subject,
+            e.getMessage());
         return setting(subject, algorithm);
       }
       throw e;
     }
   }
+
+  // The codes for provenance that cannot be computed: a schema with no logical form or that cannot
+  // be parsed, an ambiguous history, too many locations, a recursive schema.
+  private static final Set<Integer> CANNOT_COMPUTE = new HashSet<>(Arrays.asList(
+      Errors.INVALID_SCHEMA_ERROR_CODE, Errors.UNRESOLVABLE_REFERENCE_ERROR_CODE,
+      Errors.AMBIGUOUS_PROVENANCE_ERROR_CODE, Errors.PROVENANCE_TOO_LARGE_ERROR_CODE,
+      Errors.RECURSIVE_SCHEMA_ERROR_CODE));
 
   // Only the subject's name and its provenanceAlgorithm.
   private static SchemaProvenance setting(String subject, String algorithm) {

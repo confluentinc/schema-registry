@@ -34,6 +34,7 @@ import io.confluent.kafka.schemaregistry.utils.QualifiedSubject;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -72,6 +73,11 @@ public class ProvenanceMockSchemaRegistryClient extends MockSchemaRegistryClient
   private static final int AMBIGUOUS_PROVENANCE = 42217;
   private static final int PROVENANCE_TOO_LARGE = 42218;
   private static final int PROVENANCE_RANGE_TOO_LONG = 42219;
+  // As the registry, the codes for provenance that cannot be computed, answered ENABLED to a
+  // question asked with ifEnabled; so is no latest version, asked about as latest.
+  private static final Set<Integer> CANNOT_COMPUTE = new TreeSet<>(Arrays.asList(
+      INVALID_SCHEMA, UNRESOLVABLE_REFERENCE, AMBIGUOUS_PROVENANCE, PROVENANCE_TOO_LARGE,
+      RECURSIVE_SCHEMA));
   // The registry's default for provenance.interior.max.versions.
   private static final int INTERIOR_MAX_VERSIONS = 100;
 
@@ -287,7 +293,10 @@ public class ProvenanceMockSchemaRegistryClient extends MockSchemaRegistryClient
       return getProvenanceByVersion(subject, fromVersion, toVersion, includeInterior,
           compatibilityPolicy);
     } catch (RestClientException e) {
-      if (ifEnabled && e.getStatus() < 500) {
+      int code = e.getErrorCode();
+      boolean latest = "latest".equalsIgnoreCase(fromVersion)
+          && "latest".equalsIgnoreCase(toVersion);
+      if (ifEnabled && (CANNOT_COMPUTE.contains(code) || latest && code == VERSION_NOT_FOUND)) {
         return setting(subject, algorithm);
       }
       throw e;

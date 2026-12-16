@@ -122,6 +122,10 @@ public final class ProvenanceProjector<T> {
   private final Cache<String, Boolean> lastDisabled;
   // The TTL of both with no TTL: a subject enabled must not be read by name for ever.
   static final int NO_TTL_DISABLED_SEC = 300;
+  // The subjects whose question just failed for now, read by their last answer meanwhile, so an
+  // outage costs one failed question per subject per BACKOFF_SEC, or the TTL if shorter.
+  private final Cache<String, Boolean> backingOff;
+  static final int BACKOFF_SEC = 30;
   // One question at a time per subject, so those arriving together share its answer.
   private final Map<String, Object> questionLocks = new ConcurrentHashMap<>();
   // Schemas' logical types, by identity, as compared to find the version a schema stands for;
@@ -179,6 +183,7 @@ public final class ProvenanceProjector<T> {
     int disabledTtl = cacheTtlSec >= 0 ? cacheTtlSec : NO_TTL_DISABLED_SEC;
     this.disabledSubjects = timedCache(cacheSize, disabledTtl, ticker);
     this.lastDisabled = timedCache(cacheSize, 2 * disabledTtl, ticker);
+    this.backingOff = timedCache(cacheSize, Math.min(disabledTtl, BACKOFF_SEC), ticker);
   }
 
   /**
@@ -323,7 +328,7 @@ public final class ProvenanceProjector<T> {
             ? writerId.getId() : writerId != null ? writerId.getGuid() : null,
         writer != null ? writer.name() : null, reader, reader != null ? reader.name() : null);
     Set<List<Object>> seen = disabledSubjects.getIfPresent(subject);
-    if (seen != null && seen.contains(pair)) {
+    if (seen != null && seen.contains(pair) || readsByLastAnswer(subject)) {
       return false;
     }
     synchronized (questionLocks.computeIfAbsent(subject, s -> new Object())) {
@@ -332,7 +337,7 @@ public final class ProvenanceProjector<T> {
         return true;
       }
       seen = disabledSubjects.getIfPresent(subject);
-      if (seen != null && seen.contains(pair)) {
+      if (seen != null && seen.contains(pair) || readsByLastAnswer(subject)) {
         return false;
       }
       ProvenanceAlgorithm algorithm;
@@ -344,21 +349,24 @@ public final class ProvenanceProjector<T> {
         if (isTransient(e) && lastDisabled.getIfPresent(subject) != null) {
           log.debug("Reading subject {} as not ENABLED, as last answered: {}", subject,
               e.getMessage());
+          backingOff.put(subject, Boolean.TRUE);
           return false;
         }
         throw cannotLearn(subject, e);
       } catch (Exception e) {
-        // A checked exception, as a strategy written without the contract may let through.
+        // A checked exception, as a strategy written without the contract may let through. An
+        // interrupt is the thread's, and fails the record rather than read it.
         if (e instanceof InterruptedException) {
           Thread.currentThread().interrupt();
         }
-        boolean transientFailure = e instanceof IOException || e instanceof InterruptedException
-            || e instanceof TimeoutException;
+        boolean transientFailure = e instanceof IOException || e instanceof TimeoutException;
         if (transientFailure && lastDisabled.getIfPresent(subject) != null) {
+          backingOff.put(subject, Boolean.TRUE);
           return false;
         }
         throw cannotLearn(subject, e);
       }
+      backingOff.invalidate(subject);
       if (ProvenanceAlgorithm.isEnabled(algorithm)) {
         enabledSubjects.add(subject);
         disabledSubjects.invalidate(subject);
@@ -381,12 +389,22 @@ public final class ProvenanceProjector<T> {
     }
   }
 
-  // Failing as asking again could change: the registry or the client unreachable for now.
+  // Whether a question that just failed for now is not asked again yet, while the last answer, not
+  // ENABLED, still stands.
+  private boolean readsByLastAnswer(String subject) {
+    return backingOff.getIfPresent(subject) != null && lastDisabled.getIfPresent(subject) != null;
+  }
+
+  // Failing as asking again could change: the registry or the client unreachable for now. Not an
+  // interrupt, which is the thread's.
   private static boolean isTransient(RuntimeException e) {
+    if (e instanceof InterruptException || e.getCause() instanceof InterruptedException) {
+      return false;
+    }
     if (e instanceof ProvenanceRetriableException || e instanceof UncheckedIOException) {
       return true;
     }
-    if (e instanceof RetriableException || e instanceof InterruptException) {
+    if (e instanceof RetriableException) {
       return true;
     }
     return e instanceof SchemaRegistryOauthTokenRetrieverException
