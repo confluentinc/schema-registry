@@ -1476,10 +1476,20 @@ public abstract class AbstractSchemaRegistry implements SchemaRegistry,
   @Override
   public List<String> isLogicallyCompatibleByProvenance(String subject, int version,
       int previous) throws SchemaRegistryException {
+    return isLogicallyCompatibleByProvenance(subject, version, previous,
+        CompatibilityPolicy.LOGICAL);
+  }
+
+  @Override
+  public List<String> isLogicallyCompatibleByProvenance(String subject, int version,
+      int previous, CompatibilityPolicy policy) throws SchemaRegistryException {
+    if (!CompatibilityPolicy.isLogical(policy)) {
+      throw new IllegalArgumentException("Not a logical compatibilityPolicy: " + policy);
+    }
     // A table applies versions one at a time, so the subject's level, group and field
     // validation do not apply; its provenanceAlgorithm picks the checks, as at registration.
     Config config = new Config(CompatibilityLevel.BACKWARD.name);
-    config.setCompatibilityPolicy(CompatibilityPolicy.LOGICAL.name());
+    config.setCompatibilityPolicy(policy.name());
     config.setValidateFields(false);
     boolean provenance = ProvenanceAlgorithm.isEnabled(
         ProvenanceAlgorithm.forName(getConfigInScope(subject).getProvenanceAlgorithm()));

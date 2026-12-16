@@ -17,6 +17,7 @@ package io.confluent.kafka.schemaregistry.rest;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -27,6 +28,7 @@ import io.confluent.kafka.schemaregistry.avro.AvroSchema;
 import io.confluent.kafka.schemaregistry.client.rest.RestService;
 import io.confluent.kafka.schemaregistry.client.rest.entities.Config;
 import io.confluent.kafka.schemaregistry.client.rest.entities.ProvenanceVersion;
+import io.confluent.kafka.schemaregistry.client.rest.entities.SchemaProvenance;
 import io.confluent.kafka.schemaregistry.client.rest.entities.requests.ConfigUpdateRequest;
 import io.confluent.kafka.schemaregistry.client.rest.entities.requests.RegisterSchemaRequest;
 import io.confluent.kafka.schemaregistry.client.rest.exceptions.RestClientException;
@@ -56,6 +58,10 @@ public class RestApiProvenanceAlgorithmClusterTest {
       + "{\"name\":\"b\",\"type\":\"string\",\"aliases\":[\"a\"]}]}";
   static final String DROPPED = "{\"type\":\"record\",\"name\":\"R\",\"namespace\":\"ns\","
       + "\"fields\":[{\"name\":\"id\",\"type\":\"int\"}]}";
+  // A required field with a default: Iceberg v3 stores column defaults, v2 does not.
+  static final String DEFAULTED = "{\"type\":\"record\",\"name\":\"R\",\"namespace\":\"ns\","
+      + "\"fields\":[{\"name\":\"id\",\"type\":\"int\"},{\"name\":\"a\",\"type\":\"string\"},"
+      + "{\"name\":\"c\",\"type\":\"int\",\"default\":0}]}";
 
   private final ClusterTestHarness harness =
       new ClusterTestHarness(1, true, CompatibilityLevel.BACKWARD.name);
@@ -104,6 +110,48 @@ public class RestApiProvenanceAlgorithmClusterTest {
     assertEquals(Boolean.FALSE, step.getCompatible());
     assertTrue(String.valueOf(step.getMessages()).contains("FIELD_DELETED"),
         String.valueOf(step.getMessages()));
+  }
+
+  @Test
+  public void testTheProvenanceEndpointReportsTheSetting() throws Exception {
+    RestService client = harness.getRestApp().restClient;
+    client.registerSchema(BEFORE, AvroSchema.TYPE, Collections.emptyList(), "enabled");
+    client.updateConfig(logical("ENABLED"), "enabled");
+    client.registerSchema(BEFORE, AvroSchema.TYPE, Collections.emptyList(), "disabled");
+
+    SchemaProvenance enabled = provenance(client, "enabled", false);
+    assertEquals("ENABLED", enabled.getProvenanceAlgorithm());
+    assertEquals(enabled, provenance(client, "enabled", true));
+    SchemaProvenance disabled = provenance(client, "disabled", false);
+    assertEquals("DISABLED", disabled.getProvenanceAlgorithm());
+    assertEquals(1, disabled.getVersions().size());
+
+    // With ifEnabled, a subject that is not ENABLED gets its name and setting only.
+    SchemaProvenance stub = provenance(client, "disabled", true);
+    assertEquals("disabled", stub.getSubject());
+    assertEquals("DISABLED", stub.getProvenanceAlgorithm());
+    assertNull(stub.getVersions());
+
+    // The setting stands whatever the policy, as while hard-deleting under LENIENT.
+    ConfigUpdateRequest lenient = new ConfigUpdateRequest();
+    lenient.setCompatibilityPolicy("LENIENT");
+    client.updateConfig(lenient, "enabled");
+    assertEquals("ENABLED", provenance(client, "enabled", true).getProvenanceAlgorithm());
+  }
+
+  @Test
+  public void testTheValidityFlagFollowsTheRequestedPolicy() throws Exception {
+    RestService client = harness.getRestApp().restClient;
+    client.registerSchema(BEFORE, AvroSchema.TYPE, Collections.emptyList(), "defaulted");
+    client.registerSchema(DEFAULTED, AvroSchema.TYPE, Collections.emptyList(), "defaulted");
+    ProvenanceVersion v2 = client.getProvenanceByVersion(RestService.DEFAULT_REQUEST_PROPERTIES,
+        "defaulted", "1", "2", false, "LOGICAL").getVersions().get(1);
+    assertEquals(Boolean.FALSE, v2.getCompatible());
+    assertTrue(String.valueOf(v2.getMessages()).contains("REQUIRED_FIELD_ADDED"),
+        String.valueOf(v2.getMessages()));
+    v2 = client.getProvenanceByVersion(RestService.DEFAULT_REQUEST_PROPERTIES,
+        "defaulted", "1", "2", false, "LOGICAL_V3").getVersions().get(1);
+    assertEquals(Boolean.TRUE, v2.getCompatible(), String.valueOf(v2.getMessages()));
   }
 
   @Test
@@ -175,6 +223,12 @@ public class RestApiProvenanceAlgorithmClusterTest {
     request.setCompatibilityLevel(CompatibilityLevel.BACKWARD.name);
     request.setCompatibilityPolicy("LOGICAL");
     return request;
+  }
+
+  static SchemaProvenance provenance(RestService client, String subject, boolean ifEnabled)
+      throws Exception {
+    return client.getProvenanceByVersion(RestService.DEFAULT_REQUEST_PROPERTIES, subject, "1",
+        "1", false, null, ifEnabled);
   }
 
   static List<String> testCompatibility(RestService client, String schema, String subject)

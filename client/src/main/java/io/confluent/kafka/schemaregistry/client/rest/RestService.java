@@ -1650,17 +1650,31 @@ public class RestService implements Closeable, Configurable {
 
   /**
    * As {@link #getProvenanceByVersion(Map, String, String, String, boolean)}; with
-   * {@code compatibilityPolicy} {@code "LOGICAL"}, each version also says whether it is a valid
-   * backward step from the version just before it under that policy, columns paired by
-   * provenance, whatever the subject's config, with the errors found. A version with an earlier
-   * version's schema id never is.
+   * {@code compatibilityPolicy} {@code "LOGICAL"} or {@code "LOGICAL_V3"}, each version also says
+   * whether it is a valid backward step from the version just before it under that policy,
+   * columns paired by provenance, with the errors found; the subject's provenanceAlgorithm picks
+   * the checks, the rest of its config does not apply. A version with an earlier version's schema
+   * id never is.
    */
   public SchemaProvenance getProvenanceByVersion(Map<String, String> requestProperties,
       String subject, String fromVersion, String toVersion, boolean includeInterior,
       String compatibilityPolicy)
       throws IOException, RestClientException {
+    return getProvenanceByVersion(requestProperties, subject, fromVersion, toVersion,
+        includeInterior, compatibilityPolicy, false);
+  }
+
+  /**
+   * As {@link #getProvenanceByVersion(Map, String, String, String, boolean, String)}; with
+   * {@code ifEnabled}, a subject whose provenanceAlgorithm is not ENABLED gets only its name and
+   * provenanceAlgorithm, and no versions.
+   */
+  public SchemaProvenance getProvenanceByVersion(Map<String, String> requestProperties,
+      String subject, String fromVersion, String toVersion, boolean includeInterior,
+      String compatibilityPolicy, boolean ifEnabled)
+      throws IOException, RestClientException {
     return getProvenance(requestProperties, subject, "fromVersion", fromVersion, "toVersion",
-        toVersion, includeInterior, compatibilityPolicy);
+        toVersion, includeInterior, compatibilityPolicy, ifEnabled);
   }
 
   /**
@@ -1701,8 +1715,20 @@ public class RestService implements Closeable, Configurable {
   public SchemaProvenance getProvenanceById(Map<String, String> requestProperties,
       String subject, int fromId, int toId, boolean includeInterior, String compatibilityPolicy)
       throws IOException, RestClientException {
+    return getProvenanceById(requestProperties, subject, fromId, toId, includeInterior,
+        compatibilityPolicy, false);
+  }
+
+  /**
+   * As {@link #getProvenanceById(Map, String, int, int, boolean, String)}, with {@code ifEnabled}
+   * as for {@link #getProvenanceByVersion(Map, String, String, String, boolean, String, boolean)}.
+   */
+  public SchemaProvenance getProvenanceById(Map<String, String> requestProperties,
+      String subject, int fromId, int toId, boolean includeInterior, String compatibilityPolicy,
+      boolean ifEnabled)
+      throws IOException, RestClientException {
     return getProvenance(requestProperties, subject, "fromId", fromId, "toId", toId,
-        includeInterior, compatibilityPolicy);
+        includeInterior, compatibilityPolicy, ifEnabled);
   }
 
   /**
@@ -1729,13 +1755,26 @@ public class RestService implements Closeable, Configurable {
       String subject, int fromId, int toVersion, boolean includeInterior,
       String compatibilityPolicy)
       throws IOException, RestClientException {
+    return getProvenanceToVersion(requestProperties, subject, fromId, toVersion,
+        includeInterior, compatibilityPolicy, false);
+  }
+
+  /**
+   * As {@link #getProvenanceToVersion(Map, String, int, int, boolean, String)}, with
+   * {@code ifEnabled} as for
+   * {@link #getProvenanceByVersion(Map, String, String, String, boolean, String, boolean)}.
+   */
+  public SchemaProvenance getProvenanceToVersion(Map<String, String> requestProperties,
+      String subject, int fromId, int toVersion, boolean includeInterior,
+      String compatibilityPolicy, boolean ifEnabled)
+      throws IOException, RestClientException {
     return getProvenance(requestProperties, subject, "fromId", fromId, "toVersion", toVersion,
-        includeInterior, compatibilityPolicy);
+        includeInterior, compatibilityPolicy, ifEnabled);
   }
 
   private SchemaProvenance getProvenance(Map<String, String> requestProperties, String subject,
       String fromParam, Object from, String toParam, Object to, boolean includeInterior,
-      String compatibilityPolicy)
+      String compatibilityPolicy, boolean ifEnabled)
       throws IOException, RestClientException {
     UriBuilder builder = UriBuilder.fromPath("/subjects/{subject}/provenance");
     builder.queryParam(fromParam, String.valueOf(from));
@@ -1743,6 +1782,9 @@ public class RestService implements Closeable, Configurable {
     builder.queryParam("includeInterior", includeInterior);
     if (compatibilityPolicy != null) {
       builder.queryParam("compatibilityPolicy", compatibilityPolicy);
+    }
+    if (ifEnabled) {
+      builder.queryParam("ifEnabled", true);
     }
     String path = builder.build(subject).toString();
     return httpRequest(path, "GET", null, requestProperties, GET_PROVENANCE_RESPONSE_TYPE);

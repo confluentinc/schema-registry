@@ -28,6 +28,7 @@ import io.confluent.kafka.schemaregistry.ClusterTestHarness;
 import io.confluent.kafka.schemaregistry.CompatibilityLevel;
 import io.confluent.kafka.schemaregistry.avro.AvroSchema;
 import io.confluent.kafka.schemaregistry.client.rest.RestService;
+import io.confluent.kafka.schemaregistry.client.rest.entities.SchemaProvenance;
 import io.confluent.kafka.schemaregistry.rest.exceptions.Errors;
 import java.util.Collections;
 import java.util.List;
@@ -72,6 +73,9 @@ public class RestApiProvenanceAlgorithmDefaultClusterTest {
     client.updateConfig(logical(null), subject);
     assertEquals("ENABLED", client.getConfig(subject, true).getProvenanceAlgorithm());
     assertEquals(List.of(), testCompatibility(client, DROPPED, subject));
+    SchemaProvenance answer = provenance(client, subject, true);
+    assertEquals("ENABLED", answer.getProvenanceAlgorithm());
+    assertEquals(1, answer.getVersions().size());
 
     // Neither the subject, which has a version, nor a scope it inherits from may opt out.
     for (String scope : new String[] {subject, null, ":.__GLOBAL:"}) {

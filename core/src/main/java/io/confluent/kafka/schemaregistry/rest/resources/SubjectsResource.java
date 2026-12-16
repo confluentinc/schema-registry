@@ -20,6 +20,7 @@ import io.confluent.kafka.schemaregistry.type.logical.provenance.ProvenanceHisto
 import com.github.benmanes.caffeine.cache.AsyncCache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import io.confluent.kafka.schemaregistry.CompatibilityPolicy;
+import io.confluent.kafka.schemaregistry.ProvenanceAlgorithm;
 import io.confluent.kafka.schemaregistry.client.rest.entities.ProvenanceVersion;
 import io.confluent.kafka.schemaregistry.client.rest.entities.SchemaProvenance;
 import io.confluent.kafka.schemaregistry.exceptions.InvalidVersionException;
@@ -34,6 +35,7 @@ import java.util.Iterator;
 import io.confluent.kafka.schemaregistry.ParsedSchema;
 import io.confluent.kafka.schemaregistry.ParsedSchemaHolder;
 import io.confluent.kafka.schemaregistry.client.rest.Versions;
+import io.confluent.kafka.schemaregistry.client.rest.entities.Config;
 import io.confluent.kafka.schemaregistry.client.rest.entities.ErrorMessage;
 import io.confluent.kafka.schemaregistry.client.SchemaMetadata;
 import io.confluent.kafka.schemaregistry.client.rest.entities.Schema;
@@ -345,12 +347,16 @@ public class SubjectsResource {
           + "response, so compare them only within one. Address each end of the range either by "
           + "version (fromVersion, toVersion) or by schema id (fromId, toId), in any mix, and in "
           + "either order. Soft-deleted versions are always included, and the response names the "
-          + "subject as the registry normalizes it. With compatibilityPolicy=LOGICAL, each version "
-          + "also says whether it is a valid backward step from the version just before it under "
-          + "LOGICAL, columns paired by provenance, whatever the subject's config, with the errors "
-          + "found. A version with an earlier version's schema id never is. The version numbers "
-          + "between the ends that no version has are listed as missingVersions, whatever is "
-          + "returned: provenance across them differs from what it was before they were removed.",
+          + "subject as the registry normalizes it. With compatibilityPolicy=LOGICAL or "
+          + "LOGICAL_V3, each version also says whether it is a valid backward step from the "
+          + "version just before it under that policy, columns paired by provenance, with the "
+          + "errors found: whatever the subject's config, but for its provenanceAlgorithm, which "
+          + "picks the checks as at registration. A version with an earlier version's schema id "
+          + "never is. The version numbers between the ends that no version has are listed as "
+          + "missingVersions, whatever is returned: provenance across them differs from what it "
+          + "was before they were removed. The response gives the subject's provenanceAlgorithm, "
+          + "whatever its compatibilityPolicy; with ifEnabled, a subject that is not ENABLED gets "
+          + "only its name and provenanceAlgorithm, and no provenance is computed.",
       responses = {
           @ApiResponse(responseCode = "200", description = "The provenance.",
               content = @Content(schema = @io.swagger.v3.oas.annotations.media.Schema(
@@ -365,7 +371,8 @@ public class SubjectsResource {
               description = "Unprocessable Entity. Error code 42201 indicates a schema with no "
                   + "logical form. Error code 42202 indicates an invalid version. Error code "
                   + "42214 indicates a schema that could not be parsed. Error code 42215 "
-                  + "indicates an invalid range, or a compatibilityPolicy other than LOGICAL. "
+                  + "indicates an invalid range, or a compatibilityPolicy other than LOGICAL or "
+                  + "LOGICAL_V3. "
                   + "Error code 42217 indicates a history whose names "
                   + "and aliases do not determine one provenance. Error code 42218 indicates a "
                   + "version with too many locations to compute, or nesting its types too deep. "
@@ -396,25 +403,39 @@ public class SubjectsResource {
       @Parameter(description = "Whether to return every version in the range, not only its "
           + "ends; such a range may cover at most provenance.interior.max.versions versions")
       @DefaultValue("false") @QueryParam("includeInterior") boolean includeInterior,
-      @Parameter(description = "LOGICAL to say, for each version returned, whether it is a "
-          + "valid backward step from the version just before it under that policy, columns "
-          + "paired by provenance, whatever the subject's compatibility config, and the errors "
-          + "found. A version with an earlier version's schema id never is.")
-      @QueryParam("compatibilityPolicy") String compatibilityPolicy) {
+      @Parameter(description = "LOGICAL or LOGICAL_V3 to say, for each version returned, "
+          + "whether it is a valid backward step from the version just before it under that "
+          + "policy, columns paired by provenance, and the errors found. The subject's "
+          + "provenanceAlgorithm picks the checks; the rest of its config does not apply. A "
+          + "version with an earlier version's schema id never is.")
+      @QueryParam("compatibilityPolicy") String compatibilityPolicy,
+      @Parameter(description = "Whether a subject that is not ENABLED gets only its name and "
+          + "provenanceAlgorithm, without provenance being computed")
+      @DefaultValue("false") @QueryParam("ifEnabled") boolean ifEnabled) {
 
     subject = QualifiedSubject.normalize(schemaRegistry.tenant(), subject);
     if ((fromVersion == null) == (fromId == null) || (toVersion == null) == (toId == null)) {
       throw Errors.invalidProvenanceRequestException("Name each end of the range once: by "
           + "version (fromVersion, toVersion) or by schema id (fromId, toId).");
     }
-    if (compatibilityPolicy != null
-        && CompatibilityPolicy.forName(compatibilityPolicy) != CompatibilityPolicy.LOGICAL) {
-      throw Errors.invalidProvenanceRequestException(
-          "compatibilityPolicy may only be LOGICAL, not " + compatibilityPolicy + ".");
+    CompatibilityPolicy policy = CompatibilityPolicy.forName(compatibilityPolicy);
+    if (compatibilityPolicy != null && !CompatibilityPolicy.isLogical(policy)) {
+      throw Errors.invalidProvenanceRequestException("compatibilityPolicy may only be LOGICAL "
+          + "or LOGICAL_V3, not " + compatibilityPolicy + ".");
     }
 
     String errorMessage = "Error while computing provenance for subject " + subject;
     try {
+      // Always stated, so a reader can tell this answer from an older registry's.
+      Config config = schemaRegistry.getConfigInScope(subject);
+      String algorithm = config != null && ProvenanceAlgorithm.isEnabled(
+          ProvenanceAlgorithm.forName(config.getProvenanceAlgorithm()))
+          ? ProvenanceAlgorithm.ENABLED.name : ProvenanceAlgorithm.DISABLED.name;
+      if (ifEnabled && !ProvenanceAlgorithm.ENABLED.name.equals(algorithm)) {
+        SchemaProvenance notEnabled = new SchemaProvenance(subject, null);
+        notEnabled.setProvenanceAlgorithm(algorithm);
+        return notEnabled;
+      }
       int from = fromVersion != null ? versionNamed(subject, fromVersion)
           : versionOfId(subject, fromId);
       int to = toVersion != null ? versionNamed(subject, toVersion)
@@ -423,13 +444,14 @@ public class SubjectsResource {
           rangeOf(subject, Math.min(from, to), Math.max(from, to), includeInterior);
       SchemaProvenance provenance =
           provenanceOf(subject, range, from, to, includeInterior);
-      if (compatibilityPolicy != null) {
-        provenance = withCompatibility(subject, range, provenance);
+      if (policy != null) {
+        provenance = withCompatibility(subject, range, provenance, policy);
       }
       // Never a cached response: both of the above return a new one.
       List<Integer> missing = ProvenanceHistory.missingVersions(
           range.stream().map(Schema::getVersion).collect(Collectors.toList()));
       provenance.setMissingVersions(missing.isEmpty() ? null : missing);
+      provenance.setProvenanceAlgorithm(algorithm);
       return provenance;
     } catch (InvalidVersionException e) {
       throw Errors.invalidVersionException(e.getMessage());
@@ -521,7 +543,7 @@ public class SubjectsResource {
    * one message saying so.
    */
   private SchemaProvenance withCompatibility(String subject, List<Schema> range,
-      SchemaProvenance provenance) throws SchemaRegistryException {
+      SchemaProvenance provenance, CompatibilityPolicy policy) throws SchemaRegistryException {
     Map<Integer, Integer> previousVersions = new HashMap<>();
     int previous = versionBefore(subject, range.get(0).getVersion());
     for (Schema schema : range) {
@@ -538,8 +560,11 @@ public class SubjectsResource {
         messages = first < version.getVersion()
             ? List.of(LogicalPolicyChecker.describeRepeatedId(version.getVersion(),
                 version.getId(), first))
-            : schemaRegistry.isLogicallyCompatibleByProvenance(subject, version.getVersion(),
-                previousVersions.get(version.getVersion()));
+            : policy == CompatibilityPolicy.LOGICAL
+                ? schemaRegistry.isLogicallyCompatibleByProvenance(subject, version.getVersion(),
+                    previousVersions.get(version.getVersion()))
+                : schemaRegistry.isLogicallyCompatibleByProvenance(subject, version.getVersion(),
+                    previousVersions.get(version.getVersion()), policy);
       } catch (InvalidSchemaException e) {
         // An earlier version that no longer parses, outside the range: 42214, as when in it.
         throw Errors.unresolvableReferenceException(e.getMessage());

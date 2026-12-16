@@ -267,10 +267,22 @@ public interface SchemaRegistry extends SchemaVersionFetcher {
    * Whether {@code version} of {@code subject} is a valid backward step from
    * {@code previousVersion}, the version just before it, soft-deleted or not, or 0 if none, under
    * compatibilityPolicy=LOGICAL with members paired by provenance check id, whatever the subject's
-   * config: the errors found, empty if none.
+   * config but its provenanceAlgorithm, which picks the checks: the errors found, empty if none.
    */
   default List<String> isLogicallyCompatibleByProvenance(String subject, int version,
       int previousVersion) throws SchemaRegistryException {
+    throw new UnsupportedOperationException();
+  }
+
+  /**
+   * As {@link #isLogicallyCompatibleByProvenance(String, int, int)}, under {@code policy}, one of
+   * the logical policies.
+   */
+  default List<String> isLogicallyCompatibleByProvenance(String subject, int version,
+      int previousVersion, CompatibilityPolicy policy) throws SchemaRegistryException {
+    if (policy == CompatibilityPolicy.LOGICAL) {
+      return isLogicallyCompatibleByProvenance(subject, version, previousVersion);
+    }
     throw new UnsupportedOperationException();
   }
 
