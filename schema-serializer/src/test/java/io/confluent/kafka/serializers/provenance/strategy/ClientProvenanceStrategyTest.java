@@ -16,11 +16,13 @@
 
 package io.confluent.kafka.serializers.provenance.strategy;
 
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
+import io.confluent.kafka.schemaregistry.ProvenanceAlgorithm;
 import io.confluent.kafka.schemaregistry.client.MockSchemaRegistryClient;
 import io.confluent.kafka.schemaregistry.client.rest.entities.SchemaProvenance;
 import io.confluent.kafka.schemaregistry.client.rest.exceptions.RestClientException;
@@ -95,6 +97,53 @@ public class ClientProvenanceStrategyTest {
   }
 
   @Test
+  public void theSettingIsAskedWithIfEnabledAboutTheLatestVersion() {
+    for (ProvenanceAlgorithm expected : ProvenanceAlgorithm.values()) {
+      SchemaProvenance response = new SchemaProvenance("s", null);
+      response.setProvenanceAlgorithm(expected.name);
+      FailingClient client = new FailingClient(null, null, response);
+      assertSame(expected, new ClientProvenanceStrategy().provenanceAlgorithm(client, "s"));
+      assertEquals("latest..latest ifEnabled", client.asked);
+    }
+  }
+
+  @Test
+  public void anAnswerWithoutTheSettingComesFromAnOlderRegistryAndIsRejected() {
+    RuntimeException e = assertThrows(ProvenanceRejectedException.class,
+        () -> new ClientProvenanceStrategy().provenanceAlgorithm(
+            new FailingClient(null, null, new SchemaProvenance("s", null)), "s"));
+    assertTrue(e.getMessage(), e.getMessage().contains("may predate provenanceAlgorithm"));
+  }
+
+  @Test
+  public void anErrorSaysNothingAboutTheSubject() {
+    // A registry stating the setting answers an ENABLED subject it cannot compute with ENABLED;
+    // an error, as an older registry or a proxy gives, is no answer.
+    for (int code : new int[] {42201, 42214, 42217, 42218, 42220}) {
+      assertThrows(ProvenanceUnavailableException.class,
+          () -> askAlgorithm(new RestClientException("cannot", 422, code)));
+    }
+    for (int code : new int[] {40402, 42215}) {
+      assertThrows(ProvenanceRejectedException.class,
+          () -> askAlgorithm(new RestClientException("bad", code / 100, code)));
+    }
+    for (int status : new int[] {400, 404, 405}) {
+      assertThrows(ProvenanceUnavailableException.class,
+          () -> askAlgorithm(new RestClientException("route", status, status)));
+    }
+  }
+
+  @Test
+  public void askingForTheSettingFailsAsAProvenanceRequestDoes() {
+    assertThrows(ProvenanceRetriableException.class, () -> askAlgorithm(new IOException("down")));
+    assertThrows(AuthorizationException.class,
+        () -> askAlgorithm(new RestClientException("no", 403, 40301)));
+    // A client that cannot pass ifEnabled cannot say.
+    assertThrows(ProvenanceRejectedException.class, () -> new ClientProvenanceStrategy()
+        .provenanceAlgorithm(new MockSchemaRegistryClient(), "s"));
+  }
+
+  @Test
   public void transientStatusesAreServerErrorsTimeoutsAndThrottling() {
     assertTrue(ClientProvenanceStrategy.isTransient(500));
     assertTrue(ClientProvenanceStrategy.isTransient(408));
@@ -107,6 +156,11 @@ public class ClientProvenanceStrategyTest {
         failure instanceof IOException || failure instanceof RestClientException ? failure : null,
         failure instanceof RuntimeException ? (RuntimeException) failure : null, null)));
     assertSame(failure, e.getCause());
+  }
+
+  private static ProvenanceAlgorithm askAlgorithm(Exception checked) {
+    return new ClientProvenanceStrategy().provenanceAlgorithm(
+        new FailingClient(checked, null, null), "s");
   }
 
   private static SchemaProvenance ask(FailingClient client) {
@@ -124,6 +178,8 @@ public class ClientProvenanceStrategyTest {
     private final Exception checked;
     private final RuntimeException unchecked;
     private final SchemaProvenance response;
+    // The last provenanceAlgorithm question, as its range and flag.
+    String asked;
 
     FailingClient(Exception checked, RuntimeException unchecked, SchemaProvenance response) {
       this.checked = checked;
@@ -142,6 +198,14 @@ public class ClientProvenanceStrategyTest {
     public SchemaProvenance getProvenanceToVersion(String subject, int fromId, int toVersion,
         boolean includeInterior)
         throws IOException, RestClientException {
+      return answer();
+    }
+
+    @Override
+    public SchemaProvenance getProvenanceByVersion(String subject, String fromVersion,
+        String toVersion, boolean includeInterior, String compatibilityPolicy, boolean ifEnabled)
+        throws IOException, RestClientException {
+      asked = fromVersion + ".." + toVersion + (ifEnabled ? " ifEnabled" : "");
       return answer();
     }
 

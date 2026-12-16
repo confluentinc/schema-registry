@@ -558,7 +558,8 @@ public abstract class AbstractKafkaJsonSchemaDeserializer<T> extends AbstractKaf
         projector = provenanceProjector;
         if (projector == null) {
           projector = new ProvenanceProjector<>(schemaRegistry, provenanceCacheSize,
-              provenanceCacheTtlSec, provenanceStrategy, provenanceReaderMarks);
+              provenanceCacheTtlSec, provenanceStrategy, provenanceReaderMarks,
+              provenanceFromRegistry);
           provenanceProjector = projector;
         }
       }
