@@ -815,4 +815,15 @@ public class ProvenanceProjectorTest {
       throw new UnsupportedOperationException("no provenance here");
     }
   }
+
+  @Test
+  public void aDisabledAnswerIsKeptForAtMostAMinute() {
+    assertEquals(0, ProvenanceProjector.disabledTtlSec(0));
+    assertEquals(30, ProvenanceProjector.disabledTtlSec(30));
+    assertEquals(ProvenanceProjector.MAX_DISABLED_TTL_SEC,
+        ProvenanceProjector.disabledTtlSec(300));
+    // Even with no TTL: a subject may become enabled.
+    assertEquals(ProvenanceProjector.MAX_DISABLED_TTL_SEC,
+        ProvenanceProjector.disabledTtlSec(-1));
+  }
 }

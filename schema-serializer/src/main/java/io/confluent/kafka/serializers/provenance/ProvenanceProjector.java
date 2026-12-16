@@ -21,6 +21,7 @@ import com.google.common.cache.CacheBuilder;
 import com.google.common.util.concurrent.ExecutionError;
 import com.google.common.util.concurrent.UncheckedExecutionException;
 import io.confluent.kafka.schemaregistry.ParsedSchema;
+import io.confluent.kafka.schemaregistry.ProvenanceAlgorithm;
 import io.confluent.kafka.schemaregistry.avro.AvroSchema;
 import io.confluent.kafka.schemaregistry.client.SchemaMetadata;
 import io.confluent.kafka.schemaregistry.client.SchemaRegistryClient;
@@ -105,6 +106,14 @@ public final class ProvenanceProjector<T> {
   private final ProvenanceReaderMarks marks;
   // Where provenance comes from.
   private final ProvenanceStrategy strategy;
+  // Whether the strategy says, subject by subject, whether to read by provenance.
+  private final boolean fromRegistry;
+  // The subjects it said do: for as long as they stay cached, as the setting never goes back.
+  private final Cache<String, Boolean> enabledSubjects;
+  // The subjects it said do not, for at most MAX_DISABLED_TTL_SEC: a subject may become enabled,
+  // and until this deserializer learns it, it reads by name versions that pair by provenance.
+  private final Cache<String, Boolean> disabledSubjects;
+  static final int MAX_DISABLED_TTL_SEC = 60;
   // Schemas' logical types, by identity, as compared to find the version a schema stands for;
   // empty for one with no logical form.
   private final Cache<ParsedSchema, Optional<LogicalType>> logicalTypes =
@@ -134,11 +143,24 @@ public final class ProvenanceProjector<T> {
    */
   public ProvenanceProjector(SchemaRegistryClient client, int cacheSize, int cacheTtlSec,
       ProvenanceStrategy strategy, ProvenanceReaderMarks marks) {
+    this(client, cacheSize, cacheTtlSec, strategy, marks, false);
+  }
+
+  /**
+   * As {@link #ProvenanceProjector(SchemaRegistryClient, int, int, ProvenanceStrategy,
+   * ProvenanceReaderMarks)}; with {@code fromRegistry}, a subject is read by provenance only when
+   * the strategy says its provenanceAlgorithm is ENABLED, and as without provenance otherwise.
+   */
+  public ProvenanceProjector(SchemaRegistryClient client, int cacheSize, int cacheTtlSec,
+      ProvenanceStrategy strategy, ProvenanceReaderMarks marks, boolean fromRegistry) {
     this.client = client;
     this.marks = marks;
     this.strategy = strategy != null ? strategy : new ClientProvenanceStrategy();
     this.outcomes = cache(cacheSize, cacheTtlSec);
     this.registeredIds = cache(cacheSize, cacheTtlSec);
+    this.fromRegistry = fromRegistry;
+    this.enabledSubjects = cache(cacheSize, -1);
+    this.disabledSubjects = cache(cacheSize, disabledTtlSec(cacheTtlSec));
   }
 
   /**
@@ -227,6 +249,10 @@ public final class ProvenanceProjector<T> {
     if (subject == null || reader == null || !names(writerId)) {
       return Optional.empty();
     }
+    // Asked first, before any lookup: a subject that does not read by provenance costs no more.
+    if (!readsByProvenance(subject)) {
+      return Optional.empty();
+    }
     // A writer named by GUID alone is keyed by it; its schema id is looked up when computed. A
     // supplied reader id or version is part of the question: the same schema may stand for
     // either version.
@@ -248,6 +274,59 @@ public final class ProvenanceProjector<T> {
       throw fresh(e.getCause());
     }
     return outcome.get();
+  }
+
+  /**
+   * How long a subject's DISABLED is kept: {@code cacheTtlSec}, but never more than
+   * {@link #MAX_DISABLED_TTL_SEC}, even with no TTL.
+   */
+  static int disabledTtlSec(int cacheTtlSec) {
+    return cacheTtlSec < 0 ? MAX_DISABLED_TTL_SEC : Math.min(cacheTtlSec, MAX_DISABLED_TTL_SEC);
+  }
+
+  /**
+   * Whether {@code subject} reads by provenance: always, unless the strategy says subject by
+   * subject, as it does with {@code provenance.algorithm=registry}; then as it says, cached. A
+   * subject it cannot say about fails the record, uncached, rather than be read as usual: it may
+   * read by provenance. A deserializer asks this before a check provenance alone makes.
+   *
+   * @throws SerializationException if the strategy could not say
+   * @throws AuthenticationException if the request was not authenticated
+   * @throws AuthorizationException if it was not authorized
+   */
+  public boolean readsByProvenance(String subject) {
+    if (!fromRegistry) {
+      return true;
+    }
+    if (enabledSubjects.getIfPresent(subject) != null) {
+      return true;
+    }
+    if (disabledSubjects.getIfPresent(subject) != null) {
+      return false;
+    }
+    ProvenanceAlgorithm algorithm;
+    try {
+      algorithm = strategy.provenanceAlgorithm(client, subject);
+    } catch (AuthenticationException | AuthorizationException e) {
+      throw e;
+    } catch (Exception e) {
+      // A checked exception too, as a strategy written without the contract may let through.
+      if (e instanceof InterruptedException) {
+        Thread.currentThread().interrupt();
+      }
+      throw new SerializationException("Could not learn whether subject " + subject
+          + " reads by provenance: " + e.getMessage(), e);
+    }
+    if (ProvenanceAlgorithm.isEnabled(algorithm)) {
+      enabledSubjects.put(subject, Boolean.TRUE);
+      return true;
+    }
+    if (algorithm == null) {
+      throw new SerializationException("The provenance strategy did not say whether subject "
+          + subject + " reads by provenance");
+    }
+    disabledSubjects.put(subject, Boolean.TRUE);
+    return false;
   }
 
   /**

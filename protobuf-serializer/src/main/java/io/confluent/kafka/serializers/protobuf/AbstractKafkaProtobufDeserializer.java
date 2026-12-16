@@ -440,6 +440,11 @@ public abstract class AbstractKafkaProtobufDeserializer<T extends Message>
     if (!provenanceEnabled || reader == null || !migrations.isEmpty()) {
       return null;
     }
+    // A subject the registry says does not read by provenance reads as without it, checks and all.
+    if (provenanceFromRegistry
+        && (subject == null || !provenanceProjector().readsByProvenance(subject))) {
+      return null;
+    }
     if (!name.equals(rootOf(reader)) && reader.toDescriptor(name) == null) {
       // Read without provenance, the record would be parsed as the reader's first message.
       throw new SerializationException("The record was written as message " + name
@@ -548,7 +553,8 @@ public abstract class AbstractKafkaProtobufDeserializer<T extends Message>
         projector = provenanceProjector;
         if (projector == null) {
           projector = new ProvenanceProjector<>(schemaRegistry, provenanceCacheSize,
-              provenanceCacheTtlSec, provenanceStrategy, provenanceReaderMarks);
+              provenanceCacheTtlSec, provenanceStrategy, provenanceReaderMarks,
+              provenanceFromRegistry);
           provenanceProjector = projector;
         }
       }

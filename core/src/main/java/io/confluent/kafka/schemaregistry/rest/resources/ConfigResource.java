@@ -17,6 +17,7 @@ package io.confluent.kafka.schemaregistry.rest.resources;
 
 import io.confluent.kafka.schemaregistry.CompatibilityLevel;
 import io.confluent.kafka.schemaregistry.CompatibilityPolicy;
+import io.confluent.kafka.schemaregistry.ProvenanceAlgorithm;
 import io.confluent.kafka.schemaregistry.client.rest.Versions;
 import io.confluent.kafka.schemaregistry.client.rest.entities.Config;
 import io.confluent.kafka.schemaregistry.client.rest.entities.ErrorMessage;
@@ -126,6 +127,15 @@ public class ConfigResource {
     }
   }
 
+  // An explicit null clears the field, which the lock may refuse; any other value must be known.
+  private static void validateProvenanceAlgorithm(ConfigUpdateRequest request) {
+    String requested = request.getProvenanceAlgorithm();
+    if (requested != null && ProvenanceAlgorithm.forName(requested) == null) {
+      throw new RestInvalidCompatibilityException("Invalid provenanceAlgorithm '" + requested
+          + "'. Valid values are DISABLED and ENABLED");
+    }
+  }
+
   @Path("/{subject}")
   @PUT
   @DocumentedName("updateSubjectConfig")
@@ -173,6 +183,7 @@ public class ConfigResource {
     if (request.getCompatibilityLevel() != null && compatibilityLevel == null) {
       throw new RestInvalidCompatibilityException();
     }
+    validateProvenanceAlgorithm(request);
     if (request.getDefaultRuleSet() != null) {
       try {
         request.getDefaultRuleSet().validate();
@@ -196,6 +207,7 @@ public class ConfigResource {
     validateLogicalCompatibilityPairing(subject, request);
 
     try {
+      schemaRegistry.checkProvenanceAlgorithmUpdate(subject, request);
       Config config = schemaRegistry.updateConfigOrForward(subject, request, headerProperties);
       return new ConfigUpdateRequest(config);
     } catch (OperationNotPermittedException e) {
@@ -292,6 +304,7 @@ public class ConfigResource {
     if (request.getCompatibilityLevel() != null && compatibilityLevel == null) {
       throw new RestInvalidCompatibilityException();
     }
+    validateProvenanceAlgorithm(request);
     if (request.getDefaultRuleSet() != null) {
       try {
         request.getDefaultRuleSet().validate();
@@ -308,6 +321,7 @@ public class ConfigResource {
     }
     validateLogicalCompatibilityPairing(null, request);
     try {
+      schemaRegistry.checkProvenanceAlgorithmUpdate(null, request);
       Config config = schemaRegistry.updateConfigOrForward(null, request, headerProperties);
       return new ConfigUpdateRequest(config);
     } catch (OperationNotPermittedException e) {
@@ -373,6 +387,7 @@ public class ConfigResource {
     Config deletedConfig;
     try {
       deletedConfig = schemaRegistry.getConfig(null);
+      schemaRegistry.checkProvenanceAlgorithmDelete(null);
       Map<String, String> headerProperties = requestHeaderBuilder.buildRequestHeaders(
           headers, schemaRegistry.config().whitelistHeaders());
       schemaRegistry.deleteConfigOrForward(null, headerProperties);
@@ -428,6 +443,7 @@ public class ConfigResource {
       if (deletedConfig == null) {
         throw Errors.subjectNotFoundException(subject);
       }
+      schemaRegistry.checkProvenanceAlgorithmDelete(subject);
 
       Map<String, String> headerProperties = requestHeaderBuilder.buildRequestHeaders(
           headers, schemaRegistry.config().whitelistHeaders());

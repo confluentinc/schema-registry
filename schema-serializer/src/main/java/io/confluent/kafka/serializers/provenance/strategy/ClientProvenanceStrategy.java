@@ -16,6 +16,7 @@
 
 package io.confluent.kafka.serializers.provenance.strategy;
 
+import io.confluent.kafka.schemaregistry.ProvenanceAlgorithm;
 import io.confluent.kafka.schemaregistry.client.SchemaRegistryClient;
 import io.confluent.kafka.schemaregistry.client.rest.entities.SchemaProvenance;
 import io.confluent.kafka.schemaregistry.client.rest.exceptions.RestClientException;
@@ -33,6 +34,9 @@ import org.apache.kafka.common.errors.AuthorizationException;
  * registry's statuses and error codes into what {@link ProvenanceStrategy} says they mean.
  */
 public class ClientProvenanceStrategy implements ProvenanceStrategy {
+
+  // The registry's code for a provenance request it cannot take, from its Errors class.
+  private static final int INVALID_PROVENANCE_REQUEST = 42215;
 
   @Override
   public void configure(Map<String, ?> configs) {
@@ -68,6 +72,48 @@ public class ClientProvenanceStrategy implements ProvenanceStrategy {
       throw new ProvenanceRejectedException(
           "The Schema Registry client cannot pin a reader to a version", e);
     }
+  }
+
+  /**
+   * Asks with {@code ifEnabled} about the latest version, the cheapest question the endpoint
+   * answers: a subject that is not ENABLED costs no provenance. The registry gives that short
+   * answer before computing anything, so failing to compute the latest version's provenance, as
+   * for a recursive schema, says the subject is ENABLED: its pairing then fails alike and is read
+   * as {@code enabled} reads it. An answer that does not state the setting comes from a registry
+   * that predates it, and is refused.
+   */
+  @Override
+  public ProvenanceAlgorithm provenanceAlgorithm(SchemaRegistryClient client, String subject) {
+    SchemaProvenance answer;
+    try {
+      answer = client.getProvenanceByVersion(subject, "latest", "latest", false, null, true);
+    } catch (IOException e) {
+      throw new ProvenanceRetriableException("Could not reach Schema Registry", e);
+    } catch (RestClientException e) {
+      if (saysNothingAbout(e)) {
+        throw translate(e, "subject " + subject);
+      }
+      return ProvenanceAlgorithm.ENABLED;
+    } catch (UnsupportedOperationException e) {
+      throw new ProvenanceRejectedException(
+          "The Schema Registry client cannot say whether a subject reads by provenance", e);
+    }
+    ProvenanceAlgorithm algorithm =
+        answer != null ? ProvenanceAlgorithm.forName(answer.getProvenanceAlgorithm()) : null;
+    if (algorithm == null) {
+      throw new ProvenanceRejectedException("Schema Registry did not say whether subject "
+          + subject + " reads by provenance; it may predate provenanceAlgorithm");
+    }
+    return algorithm;
+  }
+
+  // Unreachable, unauthorized, or a request it refuses: the error says nothing about the subject.
+  private static boolean saysNothingAbout(RestClientException e) {
+    int status = e.getStatus();
+    if (status < 400 || status >= 500 || isTransient(status)) {
+      return true;
+    }
+    return status == 401 || status == 403 || e.getErrorCode() == INVALID_PROVENANCE_REQUEST;
   }
 
   /**
