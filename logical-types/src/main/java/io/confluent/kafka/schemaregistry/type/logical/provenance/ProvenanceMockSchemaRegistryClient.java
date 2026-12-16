@@ -18,9 +18,11 @@ package io.confluent.kafka.schemaregistry.type.logical.provenance;
 
 import io.confluent.kafka.schemaregistry.ParsedSchema;
 import io.confluent.kafka.schemaregistry.ParsedSchemaHolder;
+import io.confluent.kafka.schemaregistry.ProvenanceAlgorithm;
 import io.confluent.kafka.schemaregistry.SchemaProvider;
 import io.confluent.kafka.schemaregistry.client.MockSchemaRegistryClient;
 import io.confluent.kafka.schemaregistry.client.SchemaMetadata;
+import io.confluent.kafka.schemaregistry.client.rest.entities.Config;
 import io.confluent.kafka.schemaregistry.client.rest.entities.Schema;
 import io.confluent.kafka.schemaregistry.client.rest.entities.SchemaProvenance;
 import io.confluent.kafka.schemaregistry.client.rest.entities.requests.RegisterSchemaResponse;
@@ -32,6 +34,7 @@ import io.confluent.kafka.schemaregistry.utils.QualifiedSubject;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -70,6 +73,11 @@ public class ProvenanceMockSchemaRegistryClient extends MockSchemaRegistryClient
   private static final int AMBIGUOUS_PROVENANCE = 42217;
   private static final int PROVENANCE_TOO_LARGE = 42218;
   private static final int PROVENANCE_RANGE_TOO_LONG = 42219;
+  // As the registry, the codes for provenance that cannot be computed, answered ENABLED to a
+  // question asked with ifEnabled; so is no latest version or no subject, asked about as latest.
+  private static final Set<Integer> CANNOT_COMPUTE = new TreeSet<>(Arrays.asList(
+      INVALID_SCHEMA, UNRESOLVABLE_REFERENCE, AMBIGUOUS_PROVENANCE, PROVENANCE_TOO_LARGE,
+      RECURSIVE_SCHEMA));
   // The registry's default for provenance.interior.max.versions.
   private static final int INTERIOR_MAX_VERSIONS = 100;
 
@@ -253,9 +261,9 @@ public class ProvenanceMockSchemaRegistryClient extends MockSchemaRegistryClient
       boolean includeInterior) throws IOException, RestClientException {
     // As the registry: the subject as it names it.
     List<SchemaMetadata> history = historyAsNamed(subject);
-    subject = QualifiedSubject.normalize(QualifiedSubject.DEFAULT_TENANT, subject);
-    return provenance(subject, history,
-        carrying(history, fromId, subject), carrying(history, toId, subject), includeInterior);
+    String named = QualifiedSubject.normalize(QualifiedSubject.DEFAULT_TENANT, subject);
+    return withAlgorithm(provenance(named, history, carrying(history, fromId, named),
+        carrying(history, toId, named), includeInterior), subject);
   }
 
   @Override
@@ -263,9 +271,45 @@ public class ProvenanceMockSchemaRegistryClient extends MockSchemaRegistryClient
       String toVersion, boolean includeInterior) throws IOException, RestClientException {
     // As the registry: the subject as it names it.
     List<SchemaMetadata> history = historyAsNamed(subject);
-    subject = QualifiedSubject.normalize(QualifiedSubject.DEFAULT_TENANT, subject);
-    return provenance(subject, history, named(history, fromVersion), named(history, toVersion),
-        includeInterior);
+    String named = QualifiedSubject.normalize(QualifiedSubject.DEFAULT_TENANT, subject);
+    return withAlgorithm(provenance(named, history, named(history, fromVersion),
+        named(history, toVersion), includeInterior), subject);
+  }
+
+  /**
+   * As the registry answers {@code ifEnabled}: a subject whose provenanceAlgorithm, its own or the
+   * default config's, is not ENABLED gets only its name and provenanceAlgorithm, as does an ENABLED
+   * subject whose provenance cannot be computed.
+   */
+  @Override
+  public SchemaProvenance getProvenanceByVersion(String subject, String fromVersion,
+      String toVersion, boolean includeInterior, String compatibilityPolicy, boolean ifEnabled)
+      throws IOException, RestClientException {
+    String algorithm = provenanceAlgorithmOf(subject);
+    if (ifEnabled && !ProvenanceAlgorithm.ENABLED.name.equals(algorithm)) {
+      return setting(subject, algorithm);
+    }
+    try {
+      return getProvenanceByVersion(subject, fromVersion, toVersion, includeInterior,
+          compatibilityPolicy);
+    } catch (RestClientException e) {
+      int code = e.getErrorCode();
+      boolean latest = "latest".equalsIgnoreCase(fromVersion)
+          && "latest".equalsIgnoreCase(toVersion);
+      boolean noLatest = latest && (code == VERSION_NOT_FOUND || code == SUBJECT_NOT_FOUND);
+      if (ifEnabled && (CANNOT_COMPUTE.contains(code) || noLatest)) {
+        return setting(subject, algorithm);
+      }
+      throw e;
+    }
+  }
+
+  // Only the subject's name, as the registry names it, and its provenanceAlgorithm.
+  private static SchemaProvenance setting(String subject, String algorithm) throws IOException {
+    SchemaProvenance setting = new SchemaProvenance(
+        QualifiedSubject.normalize(QualifiedSubject.DEFAULT_TENANT, subject), null);
+    setting.setProvenanceAlgorithm(algorithm);
+    return onTheWire(setting);
   }
 
   @Override
@@ -273,9 +317,34 @@ public class ProvenanceMockSchemaRegistryClient extends MockSchemaRegistryClient
       boolean includeInterior) throws IOException, RestClientException {
     // As the registry: the subject as it names it.
     List<SchemaMetadata> history = historyAsNamed(subject);
-    subject = QualifiedSubject.normalize(QualifiedSubject.DEFAULT_TENANT, subject);
-    return provenance(subject, history, carrying(history, fromId, subject),
-        named(history, String.valueOf(toVersion)), includeInterior);
+    String named = QualifiedSubject.normalize(QualifiedSubject.DEFAULT_TENANT, subject);
+    return withAlgorithm(provenance(named, history, carrying(history, fromId, named),
+        named(history, String.valueOf(toVersion)), includeInterior), subject);
+  }
+
+  // As the registry states on every answer: the subject's provenanceAlgorithm.
+  private SchemaProvenance withAlgorithm(SchemaProvenance provenance, String subject) {
+    provenance.setProvenanceAlgorithm(provenanceAlgorithmOf(subject));
+    return provenance;
+  }
+
+  // ENABLED when the subject's own config, else the default config, says so; else DISABLED.
+  private String provenanceAlgorithmOf(String subject) {
+    String algorithm = null;
+    for (String scope : new String[] {subject,
+        QualifiedSubject.normalize(QualifiedSubject.DEFAULT_TENANT, subject), null}) {
+      try {
+        Config config = getConfig(scope);
+        algorithm = config != null ? config.getProvenanceAlgorithm() : null;
+      } catch (IOException | RestClientException e) {
+        // No config of its own.
+      }
+      if (algorithm != null) {
+        break;
+      }
+    }
+    return ProvenanceAlgorithm.isEnabled(ProvenanceAlgorithm.forName(algorithm))
+        ? ProvenanceAlgorithm.ENABLED.name : ProvenanceAlgorithm.DISABLED.name;
   }
 
   // The subject's history as the registry names it, without the default context's prefix; else as

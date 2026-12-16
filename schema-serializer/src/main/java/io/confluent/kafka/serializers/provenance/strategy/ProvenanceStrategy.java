@@ -16,6 +16,7 @@
 
 package io.confluent.kafka.serializers.provenance.strategy;
 
+import io.confluent.kafka.schemaregistry.ProvenanceAlgorithm;
 import io.confluent.kafka.schemaregistry.client.SchemaRegistryClient;
 import io.confluent.kafka.schemaregistry.client.rest.entities.SchemaProvenance;
 import io.confluent.kafka.schemaregistry.client.security.bearerauth.oauth.exceptions.SchemaRegistryOauthTokenRetrieverException;
@@ -99,5 +100,17 @@ public interface ProvenanceStrategy extends Configurable, Closeable {
       int fromId, int toVersion) {
     throw new ProvenanceRejectedException(
         "The provenance strategy cannot pin a reader to a version");
+  }
+
+  /**
+   * {@code subject}'s provenanceAlgorithm, which a deserializer with
+   * {@code provenance.algorithm=registry} reads it by. A strategy that cannot say leaves this as
+   * is: its records fail, rather than be read as usual on a subject that may read by provenance.
+   *
+   * @param client the deserializer's Schema Registry client
+   */
+  default ProvenanceAlgorithm provenanceAlgorithm(SchemaRegistryClient client, String subject) {
+    throw new ProvenanceRejectedException(
+        "The provenance strategy cannot say whether a subject reads by provenance");
   }
 }

@@ -139,6 +139,8 @@ public abstract class AbstractKafkaSchemaSerDe
   protected boolean useLatestVersion;
   // Whether deserializers read by provenance.
   protected boolean provenanceEnabled;
+  // Whether, reading by provenance, Schema Registry decides which subjects do.
+  protected boolean provenanceFromRegistry;
   protected int provenanceCacheSize;
   protected ProvenanceStrategy provenanceStrategy;
   private static final String LOGICAL_TYPE_CLASS =
@@ -229,6 +231,7 @@ public abstract class AbstractKafkaSchemaSerDe
     useLatestVersion = config.useLatestVersion();
     // Only a deserializer reads by provenance: a serializer sharing its config ignores it.
     provenanceEnabled = readsByProvenance() && config.isProvenanceEnabled();
+    provenanceFromRegistry = provenanceEnabled && config.isProvenanceFromRegistry();
     if (provenanceEnabled) {
       requireLogicalTypes();
     }
