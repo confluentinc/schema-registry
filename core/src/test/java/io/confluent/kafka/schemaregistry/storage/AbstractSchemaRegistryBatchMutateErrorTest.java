@@ -77,6 +77,7 @@ public class AbstractSchemaRegistryBatchMutateErrorTest extends ClusterTestHarne
     ErrorMessage error = mutateSingleItem((KafkaSchemaRegistry) restApp.schemaRegistry());
 
     assertEquals(Errors.OPERATION_NOT_PERMITTED_ERROR_CODE, error.getErrorCode());
+    assertEquals("Subject " + SUBJECT + " in context . is in read-only mode", error.getMessage());
   }
 
   @Test
