@@ -143,6 +143,9 @@ public class RestApiProvenanceAlgorithmClusterTest {
     assertEquals("disabled", stub.getSubject());
     assertEquals("DISABLED", stub.getProvenanceAlgorithm());
     assertNull(stub.getVersions());
+    // So does a subject that does not exist, asked about as latest.
+    assertEquals("DISABLED", client.getProvenanceByVersion(RestService.DEFAULT_REQUEST_PROPERTIES,
+        "missing", "latest", "latest", false, null, true).getProvenanceAlgorithm());
 
     // The setting stands whatever the policy, as while hard-deleting under LENIENT.
     ConfigUpdateRequest lenient = new ConfigUpdateRequest();

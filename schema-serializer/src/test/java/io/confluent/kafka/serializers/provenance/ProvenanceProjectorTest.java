@@ -906,6 +906,24 @@ public class ProvenanceProjectorTest {
   }
 
   @Test
+  public void aSubjectKeepsAtMostTheCacheSizeOfPairs() {
+    // provenance.cache.size bounds a subject's pairs too: an evicted pair is asked about again,
+    // and fails during an outage, as a pair never read does.
+    Answers answers = new Answers(ProvenanceAlgorithm.DISABLED);
+    ProvenanceProjector<String> projector = new ProvenanceProjector<>(
+        new MockSchemaRegistryClient(), 2, 300, answers, new ProvenanceReaderMarks(), true,
+        new FakeTicker());
+    for (int writerId = 1; writerId <= 3; writerId++) {
+      assertFalse(asks(projector, writerId));
+    }
+    assertEquals(3, answers.asked.get());
+    assertFalse(asks(projector, 3));
+    assertEquals(3, answers.asked.get());
+    answers.failure = new ProvenanceRetriableException("down");
+    assertThrows(SerializationException.class, () -> asks(projector, 1));
+  }
+
+  @Test
   public void aReaderPinnedToAnotherVersionIsANewPair() {
     // Equal schemas pinned to two versions: provenance may pair a record with each differently.
     Answers answers = new Answers(ProvenanceAlgorithm.DISABLED);

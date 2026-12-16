@@ -23,6 +23,7 @@ import static io.confluent.kafka.schemaregistry.rest.RestApiProvenanceAlgorithmC
 import static io.confluent.kafka.schemaregistry.rest.RestApiProvenanceAlgorithmClusterTest.testCompatibility;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 
 import io.confluent.kafka.schemaregistry.ClusterTestHarness;
 import io.confluent.kafka.schemaregistry.CompatibilityLevel;
@@ -76,6 +77,11 @@ public class RestApiProvenanceAlgorithmDefaultClusterTest {
     SchemaProvenance answer = provenance(client, subject, true);
     assertEquals("ENABLED", answer.getProvenanceAlgorithm());
     assertEquals(1, answer.getVersions().size());
+    // A subject that does not exist has the default's setting too, not a 404.
+    SchemaProvenance missing = client.getProvenanceByVersion(
+        RestService.DEFAULT_REQUEST_PROPERTIES, "missing", "latest", "latest", false, null, true);
+    assertEquals("ENABLED", missing.getProvenanceAlgorithm());
+    assertNull(missing.getVersions());
 
     // Neither the subject, which has a version, nor a scope it inherits from may opt out.
     for (String scope : new String[] {subject, null, ":.__GLOBAL:"}) {

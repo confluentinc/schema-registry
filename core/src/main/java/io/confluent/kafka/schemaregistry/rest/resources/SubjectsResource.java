@@ -455,10 +455,13 @@ public class SubjectsResource {
       // the registry itself.
       int errorCode = e instanceof RestException ? ((RestException) e).getErrorCode()
           : ((RestConstraintViolationException) e).getErrorCode();
+      // Asked about latest, a subject with no live version, or none at all, still has a setting:
+      // the effective one, whatever the default.
       boolean latest = "latest".equalsIgnoreCase(fromVersion)
           && "latest".equalsIgnoreCase(toVersion);
-      if (ifEnabled && (CANNOT_COMPUTE.contains(errorCode)
-          || latest && errorCode == Errors.VERSION_NOT_FOUND_ERROR_CODE)) {
+      boolean noLatest = latest && (errorCode == Errors.VERSION_NOT_FOUND_ERROR_CODE
+          || errorCode == Errors.SUBJECT_NOT_FOUND_ERROR_CODE);
+      if (ifEnabled && (CANNOT_COMPUTE.contains(errorCode) || noLatest)) {
         log.debug("Answering subject {} as ENABLED, its provenance not computed: {}", subject,
             e.getMessage());
         return setting(subject, algorithm);
@@ -510,7 +513,6 @@ public class SubjectsResource {
       throw Errors.schemaRegistryException(errorMessage, e);
     }
   }
-
 
   @DELETE
   @DocumentedName("deleteSubject")

@@ -35,7 +35,6 @@ import org.apache.kafka.common.errors.AuthorizationException;
  */
 public class ClientProvenanceStrategy implements ProvenanceStrategy {
 
-
   @Override
   public void configure(Map<String, ?> configs) {
   }

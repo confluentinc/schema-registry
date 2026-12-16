@@ -610,9 +610,6 @@ public class AbstractKafkaSchemaSerDeConfig extends AbstractConfig {
       };
 
   /**
-   * Whether deserializers read by provenance.
-   */
-  /**
    * Whether the deserializer may read by provenance: 'enabled' for every subject, 'registry' for
    * the subjects Schema Registry says.
    */

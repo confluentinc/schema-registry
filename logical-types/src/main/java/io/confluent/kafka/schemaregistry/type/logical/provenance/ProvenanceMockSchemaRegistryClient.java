@@ -74,7 +74,7 @@ public class ProvenanceMockSchemaRegistryClient extends MockSchemaRegistryClient
   private static final int PROVENANCE_TOO_LARGE = 42218;
   private static final int PROVENANCE_RANGE_TOO_LONG = 42219;
   // As the registry, the codes for provenance that cannot be computed, answered ENABLED to a
-  // question asked with ifEnabled; so is no latest version, asked about as latest.
+  // question asked with ifEnabled; so is no latest version or no subject, asked about as latest.
   private static final Set<Integer> CANNOT_COMPUTE = new TreeSet<>(Arrays.asList(
       INVALID_SCHEMA, UNRESOLVABLE_REFERENCE, AMBIGUOUS_PROVENANCE, PROVENANCE_TOO_LARGE,
       RECURSIVE_SCHEMA));
@@ -296,7 +296,8 @@ public class ProvenanceMockSchemaRegistryClient extends MockSchemaRegistryClient
       int code = e.getErrorCode();
       boolean latest = "latest".equalsIgnoreCase(fromVersion)
           && "latest".equalsIgnoreCase(toVersion);
-      if (ifEnabled && (CANNOT_COMPUTE.contains(code) || latest && code == VERSION_NOT_FOUND)) {
+      boolean noLatest = latest && (code == VERSION_NOT_FOUND || code == SUBJECT_NOT_FOUND);
+      if (ifEnabled && (CANNOT_COMPUTE.contains(code) || noLatest)) {
         return setting(subject, algorithm);
       }
       throw e;

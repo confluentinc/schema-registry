@@ -116,10 +116,12 @@ public final class ProvenanceProjector<T> {
   // The subjects it said do not, each with the writer and reader pairs read since: a subject may
   // become enabled, so a pair not seen since is asked about again, as a change only provenance
   // pairs comes with a new version. Every pair is asked about again after the TTL.
-  private final Cache<String, Set<List<Object>>> disabledSubjects;
+  private final Cache<String, Cache<List<Object>, Boolean>> disabledSubjects;
   // The same answers and the pairs read under them, kept another TTL: while the registry is down,
   // those pairs are read by them, and only those, as a new pair may be a version since enabled.
-  private final Cache<String, Set<List<Object>>> lastDisabled;
+  private final Cache<String, Cache<List<Object>, Boolean>> lastDisabled;
+  // How many pairs a subject keeps, as provenance.cache.size: an evicted pair asks again.
+  private final int pairsPerSubject;
   // The TTL of both with no TTL: a subject enabled must not be read by name for ever.
   static final int NO_TTL_DISABLED_SEC = 300;
   // The subjects whose question just failed for now, read by their last answer meanwhile, so an
@@ -180,6 +182,7 @@ public final class ProvenanceProjector<T> {
     this.marks = marks;
     this.strategy = strategy != null ? strategy : new ClientProvenanceStrategy();
     this.outcomes = cache(cacheSize, cacheTtlSec);
+    this.pairsPerSubject = cacheSize;
     this.registeredIds = cache(cacheSize, cacheTtlSec);
     this.fromRegistry = fromRegistry;
     int disabledTtl = cacheTtlSec >= 0 ? cacheTtlSec : NO_TTL_DISABLED_SEC;
@@ -331,8 +334,8 @@ public final class ProvenanceProjector<T> {
       return true;
     }
     List<Object> pair = pairOf(writerId, writer, reader);
-    Set<List<Object>> seen = disabledSubjects.getIfPresent(subject);
-    if (seen != null && seen.contains(pair)) {
+    Cache<List<Object>, Boolean> seen = disabledSubjects.getIfPresent(subject);
+    if (seen != null && seen.getIfPresent(pair) != null) {
       return false;
     }
     if (backingOff.getIfPresent(subject) != null) {
@@ -344,7 +347,7 @@ public final class ProvenanceProjector<T> {
         return true;
       }
       seen = disabledSubjects.getIfPresent(subject);
-      if (seen != null && seen.contains(pair)) {
+      if (seen != null && seen.getIfPresent(pair) != null) {
         return false;
       }
       if (backingOff.getIfPresent(subject) != null) {
@@ -374,6 +377,8 @@ public final class ProvenanceProjector<T> {
         throw cannotLearn(subject, e);
       }
       if (ProvenanceAlgorithm.isEnabled(algorithm)) {
+        log.info("Reading subject {} by provenance, as Schema Registry says its "
+            + "provenanceAlgorithm is ENABLED", subject);
         enabledSubjects.add(subject);
         disabledSubjects.invalidate(subject);
         lastDisabled.invalidate(subject);
@@ -385,11 +390,13 @@ public final class ProvenanceProjector<T> {
       }
       // Answered afresh: every pair read under an earlier answer stands too, and the TTL starts
       // again.
-      Set<List<Object>> pairs = seen != null ? seen : lastDisabled.getIfPresent(subject);
+      Cache<List<Object>, Boolean> pairs =
+          seen != null ? seen : lastDisabled.getIfPresent(subject);
       if (pairs == null) {
-        pairs = ConcurrentHashMap.newKeySet();
+        pairs = CacheBuilder.newBuilder().maximumSize(pairsPerSubject).concurrencyLevel(1)
+            .build();
       }
-      pairs.add(pair);
+      pairs.put(pair, Boolean.TRUE);
       disabledSubjects.put(subject, pairs);
       lastDisabled.put(subject, pairs);
       return false;
@@ -412,9 +419,16 @@ public final class ProvenanceProjector<T> {
    * any other fails the record, as it may be a version only provenance pairs.
    */
   private boolean lastAnswer(String subject, List<Object> pair, Exception failure) {
-    Set<List<Object>> last = lastDisabled.getIfPresent(subject);
-    if (last != null && last.contains(pair)) {
-      log.debug("Reading subject {} as not ENABLED, as last answered", subject);
+    Cache<List<Object>, Boolean> last = lastDisabled.getIfPresent(subject);
+    if (last != null && last.getIfPresent(pair) != null) {
+      if (failure != null) {
+        // Once per back-off: the question that failed starts it.
+        log.warn("Could not learn whether subject {} reads by provenance; reading the writer and "
+            + "reader versions read before by the last answer, not ENABLED, while Schema Registry "
+            + "is unreachable", subject, failure);
+      } else {
+        log.debug("Reading subject {} as not ENABLED, as last answered", subject);
+      }
       return false;
     }
     throw new SerializationException("Could not learn whether subject " + subject
