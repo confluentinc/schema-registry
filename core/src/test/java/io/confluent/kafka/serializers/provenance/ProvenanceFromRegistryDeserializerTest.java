@@ -193,6 +193,31 @@ class ProvenanceFromRegistryDeserializerTest {
   }
 
   @Test
+  void aSubjectEnabledLaterIsNoticedOnTheFirstRecordOfANewVersion() throws Exception {
+    AvroFormat avro = new AvroFormat();
+    byte[] old = avro.history(client, OFF);
+    KafkaAvroDeserializer deserializer = new KafkaAvroDeserializer(client, config());
+    assertEquals("old", avro.read(deserializer, OFF, old));
+    assertEquals("old", avro.read(deserializer, OFF, old));
+    assertEquals(1, client.questions.get());
+
+    // Enabled, then a version only provenance pairs: its first record asks again, no TTL waited.
+    Config enabled = new Config();
+    enabled.setProvenanceAlgorithm("ENABLED");
+    client.updateConfig(OFF + "-value", enabled);
+    Schema v4 = avro("{\"name\":\"note\",\"type\":\"string\",\"default\":\"none\"}",
+        "{\"name\":\"extra\",\"type\":\"int\",\"default\":0}");
+    client.register(OFF + "-value", new AvroSchema(v4));
+    byte[] fresh = new KafkaAvroSerializer(client, serializerConfig()).serialize(OFF,
+        new GenericRecordBuilder(v4).set("id", 8).set("note", "fresh").set("extra", 1).build());
+    assertEquals("fresh", avro.read(deserializer, OFF, fresh));
+    assertEquals(2, client.questions.get());
+    // From then on the subject reads by provenance, its older records too.
+    assertEquals("none", avro.read(deserializer, OFF, old));
+    assertEquals(2, client.questions.get());
+  }
+
+  @Test
   void anEnabledSubjectWhoseProvenanceCannotBeComputedReadsAsEnabledDoes() throws Exception {
     // A recursive schema has no provenance: asking about the subject fails as its pairing does,
     // which says it is ENABLED, so it falls back as provenance.algorithm=enabled does.

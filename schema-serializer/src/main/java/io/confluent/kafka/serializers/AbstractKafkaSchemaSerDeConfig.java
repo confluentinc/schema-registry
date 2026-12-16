@@ -130,9 +130,10 @@ public class AbstractKafkaSchemaSerDeConfig extends AbstractConfig {
           + "algorithm it was registered under, today v1 for every version; 'disabled' to pair "
           + "them as usual; 'registry' to read a subject by provenance exactly when Schema "
           + "Registry says its provenanceAlgorithm is ENABLED, and as usual otherwise. A record "
-          + "fails, rather than be read as usual, when the registry cannot say. A subject's answer "
-          + "is kept as provenance.cache.ttl.sec says, but a 'not ENABLED' answer for at most 60 "
-          + "seconds, as a subject may become enabled. 'enabled' and "
+          + "fails, rather than be read as usual, when the registry cannot say, unless it is "
+          + "unreachable and last said not ENABLED. ENABLED is kept for good; 'not ENABLED' is "
+          + "asked about again when a record brings a writer or reader schema not read since, as a "
+          + "subject may become enabled, and after provenance.cache.ttl.sec. 'enabled' and "
           + "'registry' require kafka-schema-registry-logical-types on the classpath, or "
           + "configuration fails; with a SchemaRegistryClient that does not implement provenance, "
           + "'enabled' reads records as without it, with a warning";

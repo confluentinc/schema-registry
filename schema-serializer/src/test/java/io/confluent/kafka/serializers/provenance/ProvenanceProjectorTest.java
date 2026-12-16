@@ -820,14 +820,24 @@ public class ProvenanceProjectorTest {
   }
 
   @Test
-  public void aDisabledAnswerIsKeptForAtMostAMinute() {
-    assertEquals(0, ProvenanceProjector.disabledTtlSec(0));
-    assertEquals(30, ProvenanceProjector.disabledTtlSec(30));
-    assertEquals(ProvenanceProjector.MAX_DISABLED_TTL_SEC,
-        ProvenanceProjector.disabledTtlSec(300));
-    // Even with no TTL: a subject may become enabled.
-    assertEquals(ProvenanceProjector.MAX_DISABLED_TTL_SEC,
-        ProvenanceProjector.disabledTtlSec(-1));
+  public void aDisabledSubjectIsAskedAgainForAPairNotReadSinceOrAfterTheTtl() {
+    Answers answers = new Answers(ProvenanceAlgorithm.DISABLED);
+    FakeTicker ticker = new FakeTicker();
+    ProvenanceProjector<String> projector = registryProjector(answers, 300, ticker);
+    for (int i = 0; i < 3; i++) {
+      assertFalse(asks(projector, 1));
+    }
+    assertEquals(1, answers.asked.get());
+    // A new version brings a pair not read since: the subject may have become enabled.
+    assertFalse(asks(projector, 2));
+    assertEquals(2, answers.asked.get());
+    assertFalse(asks(projector, 1));
+    assertFalse(asks(projector, 2));
+    assertEquals(2, answers.asked.get());
+    // After the TTL, every pair is asked about again.
+    ticker.advance(300);
+    assertFalse(asks(projector, 1));
+    assertEquals(3, answers.asked.get());
   }
 
   @Test
@@ -841,7 +851,7 @@ public class ProvenanceProjectorTest {
     for (int i = 0; i < 4; i++) {
       Thread asker = new Thread(() -> {
         try {
-          assertFalse(projector.readsByProvenance(SUBJECT));
+          assertFalse(asks(projector, 1));
         } catch (Throwable e) {
           failures.add(e);
         }
@@ -870,16 +880,19 @@ public class ProvenanceProjectorTest {
     Answers answers = new Answers(ProvenanceAlgorithm.DISABLED);
     FakeTicker ticker = new FakeTicker();
     ProvenanceProjector<String> projector = registryProjector(answers, 300, ticker);
-    assertFalse(projector.readsByProvenance(SUBJECT));
+    assertFalse(asks(projector, 1));
 
-    // Past its minute the answer is asked again; unreachable, the last one stands.
+    // A new pair is asked about; unreachable, the last answer stands.
     answers.failure = new ProvenanceRetriableException("down");
-    ticker.advance(61);
-    assertFalse(projector.readsByProvenance(SUBJECT));
+    assertFalse(asks(projector, 2));
     assertEquals(2, answers.asked.get());
+    // As past the TTL.
+    ticker.advance(300);
+    assertFalse(asks(projector, 1));
+    assertEquals(3, answers.asked.get());
     // Until another TTL has passed.
     ticker.advance(300);
-    assertThrows(SerializationException.class, () -> projector.readsByProvenance(SUBJECT));
+    assertThrows(SerializationException.class, () -> asks(projector, 1));
   }
 
   @Test
@@ -889,10 +902,9 @@ public class ProvenanceProjectorTest {
       Answers answers = new Answers(ProvenanceAlgorithm.DISABLED);
       FakeTicker ticker = new FakeTicker();
       ProvenanceProjector<String> projector = registryProjector(answers, 300, ticker);
-      assertFalse(projector.readsByProvenance(SUBJECT));
+      assertFalse(asks(projector, 1));
       answers.failure = failure;
-      ticker.advance(61);
-      assertThrows(RuntimeException.class, () -> projector.readsByProvenance(SUBJECT));
+      assertThrows(RuntimeException.class, () -> asks(projector, 2));
     }
   }
 
@@ -903,9 +915,18 @@ public class ProvenanceProjectorTest {
         new MockSchemaRegistryClient(), 1, 300, answers, new ProvenanceReaderMarks(), true,
         new FakeTicker());
     for (String subject : Arrays.asList("a", "b", "c", "a", "b")) {
-      assertTrue(projector.readsByProvenance(subject));
+      assertTrue(projector.readsByProvenance(subject, new SchemaId(AvroSchema.TYPE, 1,
+          (String) null), null, READER));
     }
     assertEquals(3, answers.asked.get());
+  }
+
+  private static final ParsedSchema READER = new AvroSchema("\"string\"");
+
+  // Whether the subject reads by provenance for a record of schema id writerId.
+  private static boolean asks(ProvenanceProjector<String> projector, int writerId) {
+    return projector.readsByProvenance(SUBJECT, new SchemaId(AvroSchema.TYPE, writerId,
+        (String) null), null, READER);
   }
 
   private static ProvenanceProjector<String> registryProjector(Answers answers, int ttlSec,

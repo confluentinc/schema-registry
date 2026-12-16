@@ -114,14 +114,14 @@ public final class ProvenanceProjector<T> {
   private final boolean fromRegistry;
   // The subjects it said do, for the projector's life, as the setting never goes back: a name each.
   private final Set<String> enabledSubjects = ConcurrentHashMap.newKeySet();
-  // The subjects it said do not, for at most MAX_DISABLED_TTL_SEC: a subject may become enabled,
-  // and until this deserializer learns it, it reads by name versions that pair by provenance.
-  private final Cache<String, Boolean> disabledSubjects;
-  static final int MAX_DISABLED_TTL_SEC = 60;
-  // The same answers, kept a while longer: what a subject reads by while the registry is down.
+  // The subjects it said do not, each with the writer and reader pairs read since: a subject may
+  // become enabled, so a pair not seen since is asked about again, as a change only provenance
+  // pairs comes with a new version. Every pair is asked about again after the TTL.
+  private final Cache<String, Set<List<Object>>> disabledSubjects;
+  // The same answers, kept another TTL: what a subject reads by while the registry is down.
   private final Cache<String, Boolean> lastDisabled;
-  // How much longer, with no TTL.
-  static final int NO_TTL_STALE_SEC = 300;
+  // The TTL of both with no TTL: a subject enabled must not be read by name for ever.
+  static final int NO_TTL_DISABLED_SEC = 300;
   // One question at a time per subject, so those arriving together share its answer.
   private final Map<String, Object> questionLocks = new ConcurrentHashMap<>();
   // Schemas' logical types, by identity, as compared to find the version a schema stands for;
@@ -176,10 +176,9 @@ public final class ProvenanceProjector<T> {
     this.outcomes = cache(cacheSize, cacheTtlSec);
     this.registeredIds = cache(cacheSize, cacheTtlSec);
     this.fromRegistry = fromRegistry;
-    int disabledTtl = disabledTtlSec(cacheTtlSec);
+    int disabledTtl = cacheTtlSec >= 0 ? cacheTtlSec : NO_TTL_DISABLED_SEC;
     this.disabledSubjects = timedCache(cacheSize, disabledTtl, ticker);
-    this.lastDisabled = timedCache(cacheSize,
-        disabledTtl + (cacheTtlSec >= 0 ? cacheTtlSec : NO_TTL_STALE_SEC), ticker);
+    this.lastDisabled = timedCache(cacheSize, 2 * disabledTtl, ticker);
   }
 
   /**
@@ -274,7 +273,7 @@ public final class ProvenanceProjector<T> {
       return Optional.empty();
     }
     // Asked first, before any lookup: a subject that does not read by provenance costs no more.
-    if (!readsByProvenance(subject)) {
+    if (!readsByProvenance(subject, writerId, writer, reader)) {
       return Optional.empty();
     }
     // A writer named by GUID alone is keyed by it; its schema id is looked up when computed. A
@@ -301,30 +300,30 @@ public final class ProvenanceProjector<T> {
   }
 
   /**
-   * How long a subject's DISABLED is kept: {@code cacheTtlSec}, but never more than
-   * {@link #MAX_DISABLED_TTL_SEC}, even with no TTL.
-   */
-  static int disabledTtlSec(int cacheTtlSec) {
-    return cacheTtlSec < 0 ? MAX_DISABLED_TTL_SEC : Math.min(cacheTtlSec, MAX_DISABLED_TTL_SEC);
-  }
-
-  /**
-   * Whether {@code subject} reads by provenance: always, unless the strategy says subject by
-   * subject, as it does with {@code provenance.algorithm=registry}; then as it says, cached, those
-   * asking at once sharing one question. A subject it cannot say about fails the record, uncached,
-   * rather than be read as usual, as it may read by provenance; but while the registry is
-   * unreachable, a subject last said not to keeps that answer for up to another TTL. A
+   * Whether {@code subject} reads by provenance, for a record of {@code writer}, schema
+   * {@code writerId}, read by {@code reader}: always, unless the strategy says subject by subject,
+   * as it does with {@code provenance.algorithm=registry}; then as it says, those asking at once
+   * sharing one question. ENABLED is kept for good. Not ENABLED is kept for the pairs read since,
+   * as a change only provenance pairs comes with a new version, a pair not seen since is asked
+   * about again, as every pair is after the TTL. A subject it cannot say about fails the record,
+   * uncached, rather than be read as usual, as it may read by provenance; but while the registry
+   * is unreachable, a subject last said not to keeps that answer for up to another TTL. A
    * deserializer asks this before a check provenance alone makes.
    *
    * @throws SerializationException if the strategy could not say
    * @throws AuthenticationException if the request was not authenticated
    * @throws AuthorizationException if it was not authorized
    */
-  public boolean readsByProvenance(String subject) {
+  public boolean readsByProvenance(String subject, SchemaId writerId, ParsedSchema writer,
+      ParsedSchema reader) {
     if (!fromRegistry || enabledSubjects.contains(subject)) {
       return true;
     }
-    if (disabledSubjects.getIfPresent(subject) != null) {
+    List<Object> pair = Arrays.asList(writerId != null && writerId.getId() != null
+            ? writerId.getId() : writerId != null ? writerId.getGuid() : null,
+        writer != null ? writer.name() : null, reader, reader != null ? reader.name() : null);
+    Set<List<Object>> seen = disabledSubjects.getIfPresent(subject);
+    if (seen != null && seen.contains(pair)) {
       return false;
     }
     synchronized (questionLocks.computeIfAbsent(subject, s -> new Object())) {
@@ -332,7 +331,8 @@ public final class ProvenanceProjector<T> {
       if (enabledSubjects.contains(subject)) {
         return true;
       }
-      if (disabledSubjects.getIfPresent(subject) != null) {
+      seen = disabledSubjects.getIfPresent(subject);
+      if (seen != null && seen.contains(pair)) {
         return false;
       }
       ProvenanceAlgorithm algorithm;
@@ -361,6 +361,7 @@ public final class ProvenanceProjector<T> {
       }
       if (ProvenanceAlgorithm.isEnabled(algorithm)) {
         enabledSubjects.add(subject);
+        disabledSubjects.invalidate(subject);
         lastDisabled.invalidate(subject);
         return true;
       }
@@ -368,7 +369,13 @@ public final class ProvenanceProjector<T> {
         throw new SerializationException("The provenance strategy did not say whether subject "
             + subject + " reads by provenance");
       }
-      disabledSubjects.put(subject, Boolean.TRUE);
+      // Answered afresh: the pairs read so far stand, and the TTL starts again.
+      Set<List<Object>> pairs = ConcurrentHashMap.newKeySet();
+      if (seen != null) {
+        pairs.addAll(seen);
+      }
+      pairs.add(pair);
+      disabledSubjects.put(subject, pairs);
       lastDisabled.put(subject, Boolean.TRUE);
       return false;
     }
