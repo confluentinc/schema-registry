@@ -122,14 +122,18 @@ public class AbstractKafkaSchemaSerDeConfig extends AbstractConfig {
   public static final String PROVENANCE_ALGORITHM = "provenance.algorithm";
   public static final String PROVENANCE_ALGORITHM_DISABLED = "disabled";
   public static final String PROVENANCE_ALGORITHM_ENABLED = "enabled";
+  public static final String PROVENANCE_ALGORITHM_REGISTRY = "registry";
   public static final String PROVENANCE_ALGORITHM_DEFAULT = PROVENANCE_ALGORITHM_DISABLED;
   public static final String PROVENANCE_ALGORITHM_DOC =
       "Whether the Deserializer pairs writer fields with reader fields by provenance rather than "
           + "by name or field number: 'enabled' to match each schema version by the provenance "
           + "algorithm it was registered under, today v1 for every version; 'disabled' to pair "
-          + "them as usual. 'enabled' requires kafka-schema-registry-logical-types on the "
-          + "classpath, or configuration fails; with a SchemaRegistryClient that does not "
-          + "implement provenance, records are read as without it, with a warning";
+          + "them as usual; 'registry' to read a subject by provenance exactly when Schema "
+          + "Registry says its provenanceAlgorithm is ENABLED, and as usual otherwise. A record "
+          + "fails, rather than be read as usual, when the registry cannot say. 'enabled' and "
+          + "'registry' require kafka-schema-registry-logical-types on the classpath, or "
+          + "configuration fails; with a SchemaRegistryClient that does not implement provenance, "
+          + "'enabled' reads records as without it, with a warning";
 
   public static final String PROVENANCE_STRATEGY = "provenance.strategy";
   public static final Class<?> PROVENANCE_STRATEGY_DEFAULT = ClientProvenanceStrategy.class;
@@ -589,24 +593,38 @@ public class AbstractKafkaSchemaSerDeConfig extends AbstractConfig {
           String algorithm = value != null ? value.toString().trim() : "";
           if (!algorithm.isEmpty()
               && !PROVENANCE_ALGORITHM_DISABLED.equalsIgnoreCase(algorithm)
-              && !PROVENANCE_ALGORITHM_ENABLED.equalsIgnoreCase(algorithm)) {
+              && !PROVENANCE_ALGORITHM_ENABLED.equalsIgnoreCase(algorithm)
+              && !PROVENANCE_ALGORITHM_REGISTRY.equalsIgnoreCase(algorithm)) {
             throw new ConfigException(name, value, "Not a provenance setting; one of " + this);
           }
         }
 
         @Override
         public String toString() {
-          return Arrays.asList(PROVENANCE_ALGORITHM_DISABLED, PROVENANCE_ALGORITHM_ENABLED)
-              .toString();
+          return Arrays.asList(PROVENANCE_ALGORITHM_DISABLED, PROVENANCE_ALGORITHM_ENABLED,
+              PROVENANCE_ALGORITHM_REGISTRY).toString();
         }
       };
 
   /**
    * Whether deserializers read by provenance.
    */
+  /**
+   * Whether the deserializer may read by provenance: 'enabled' for every subject, 'registry' for
+   * the subjects Schema Registry says.
+   */
   public boolean isProvenanceEnabled() {
     String value = this.getString(PROVENANCE_ALGORITHM);
-    return value != null && PROVENANCE_ALGORITHM_ENABLED.equalsIgnoreCase(value.trim());
+    return value != null && (PROVENANCE_ALGORITHM_ENABLED.equalsIgnoreCase(value.trim())
+        || PROVENANCE_ALGORITHM_REGISTRY.equalsIgnoreCase(value.trim()));
+  }
+
+  /**
+   * Whether Schema Registry decides, subject by subject, whether to read by provenance.
+   */
+  public boolean isProvenanceFromRegistry() {
+    String value = this.getString(PROVENANCE_ALGORITHM);
+    return value != null && PROVENANCE_ALGORITHM_REGISTRY.equalsIgnoreCase(value.trim());
   }
 
   public int getProvenanceCacheSize() {

@@ -25,6 +25,7 @@ import io.confluent.kafka.schemaregistry.ClusterTestHarness;
 import io.confluent.kafka.schemaregistry.CompatibilityLevel;
 import io.confluent.kafka.schemaregistry.RestApp;
 import io.confluent.kafka.schemaregistry.avro.AvroSchema;
+import io.confluent.kafka.schemaregistry.client.CachedSchemaRegistryClient;
 import io.confluent.kafka.schemaregistry.client.rest.RestService;
 import io.confluent.kafka.schemaregistry.client.rest.entities.Config;
 import io.confluent.kafka.schemaregistry.client.rest.entities.ProvenanceVersion;
@@ -33,9 +34,17 @@ import io.confluent.kafka.schemaregistry.client.rest.entities.requests.ConfigUpd
 import io.confluent.kafka.schemaregistry.client.rest.entities.requests.RegisterSchemaRequest;
 import io.confluent.kafka.schemaregistry.client.rest.exceptions.RestClientException;
 import io.confluent.kafka.schemaregistry.rest.exceptions.Errors;
+import io.confluent.kafka.serializers.KafkaAvroDeserializer;
+import io.confluent.kafka.serializers.KafkaAvroSerializer;
 import java.util.Collections;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.List;
 import java.util.Optional;
+import org.apache.avro.Schema;
+import org.apache.avro.generic.GenericRecord;
+import org.apache.avro.generic.GenericRecordBuilder;
+import org.apache.kafka.common.header.internals.RecordHeaders;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Tag;
@@ -58,6 +67,9 @@ public class RestApiProvenanceAlgorithmClusterTest {
       + "{\"name\":\"b\",\"type\":\"string\",\"aliases\":[\"a\"]}]}";
   static final String DROPPED = "{\"type\":\"record\",\"name\":\"R\",\"namespace\":\"ns\","
       + "\"fields\":[{\"name\":\"id\",\"type\":\"int\"}]}";
+  static final String READDED = "{\"type\":\"record\",\"name\":\"R\",\"namespace\":\"ns\","
+      + "\"fields\":[{\"name\":\"id\",\"type\":\"int\"},"
+      + "{\"name\":\"a\",\"type\":\"string\",\"default\":\"none\"}]}";
   // A required field with a default: Iceberg v3 stores column defaults, v2 does not.
   static final String DEFAULTED = "{\"type\":\"record\",\"name\":\"R\",\"namespace\":\"ns\","
       + "\"fields\":[{\"name\":\"id\",\"type\":\"int\"},{\"name\":\"a\",\"type\":\"string\"},"
@@ -152,6 +164,45 @@ public class RestApiProvenanceAlgorithmClusterTest {
     v2 = client.getProvenanceByVersion(RestService.DEFAULT_REQUEST_PROPERTIES,
         "defaulted", "1", "2", false, "LOGICAL_V3").getVersions().get(1);
     assertEquals(Boolean.TRUE, v2.getCompatible(), String.valueOf(v2.getMessages()));
+  }
+
+  @Test
+  public void testADeserializerFollowingTheRegistryReadsOnlyAnEnabledSubjectByProvenance()
+      throws Exception {
+    RestService rest = harness.getRestApp().restClient;
+    CachedSchemaRegistryClient client = new CachedSchemaRegistryClient(rest, 10);
+    Map<String, Object> config = new HashMap<>();
+    config.put("schema.registry.url", harness.getRestApp().restConnect);
+    config.put("auto.register.schemas", false);
+    byte[] on = writeDroppedAndReAdded(client, config, "on");
+    rest.updateConfig(logical("ENABLED"), "on-value");
+    byte[] off = writeDroppedAndReAdded(client, config, "off");
+
+    config.put("provenance.algorithm", "registry");
+    KafkaAvroDeserializer deserializer = new KafkaAvroDeserializer(client, config);
+    // By provenance, v3's note is a new column: it takes its default, not v1's value.
+    assertEquals("none", readNote(deserializer, "on", on));
+    assertEquals("old", readNote(deserializer, "off", off));
+  }
+
+  // v1 [id, a], v2 [id], v3 [id, a with a default]: a record of v1 with a = "old".
+  private static byte[] writeDroppedAndReAdded(CachedSchemaRegistryClient client,
+      Map<String, Object> config, String topic) throws Exception {
+    String subject = topic + "-value";
+    Schema v1 = new Schema.Parser().parse(BEFORE);
+    client.register(subject, new AvroSchema(v1));
+    byte[] bytes = new KafkaAvroSerializer(client, config).serialize(topic,
+        new GenericRecordBuilder(v1).set("id", 7).set("a", "old").build());
+    client.register(subject, new AvroSchema(DROPPED));
+    client.register(subject, new AvroSchema(READDED));
+    return bytes;
+  }
+
+  private static String readNote(KafkaAvroDeserializer deserializer, String topic, byte[] bytes) {
+    GenericRecord read = (GenericRecord) deserializer.deserializeWithSchema(topic,
+        new RecordHeaders(), bytes, new Schema.Parser().parse(READDED))
+        .getValue();
+    return read.get("a").toString();
   }
 
   @Test

@@ -16,6 +16,7 @@
 
 package io.confluent.kafka.serializers.provenance.strategy;
 
+import io.confluent.kafka.schemaregistry.ProvenanceAlgorithm;
 import io.confluent.kafka.schemaregistry.client.SchemaRegistryClient;
 import io.confluent.kafka.schemaregistry.client.rest.entities.SchemaProvenance;
 import io.confluent.kafka.schemaregistry.client.rest.exceptions.RestClientException;
@@ -68,6 +69,33 @@ public class ClientProvenanceStrategy implements ProvenanceStrategy {
       throw new ProvenanceRejectedException(
           "The Schema Registry client cannot pin a reader to a version", e);
     }
+  }
+
+  /**
+   * Asks with {@code ifEnabled} about the latest version, the cheapest question the endpoint
+   * answers: a subject that is not ENABLED costs no provenance. An answer that does not state the
+   * setting comes from a registry that predates it, and is refused.
+   */
+  @Override
+  public ProvenanceAlgorithm provenanceAlgorithm(SchemaRegistryClient client, String subject) {
+    SchemaProvenance answer;
+    try {
+      answer = client.getProvenanceByVersion(subject, "latest", "latest", false, null, true);
+    } catch (IOException e) {
+      throw new ProvenanceRetriableException("Could not reach Schema Registry", e);
+    } catch (RestClientException e) {
+      throw translate(e, "subject " + subject);
+    } catch (UnsupportedOperationException e) {
+      throw new ProvenanceRejectedException(
+          "The Schema Registry client cannot say whether a subject reads by provenance", e);
+    }
+    ProvenanceAlgorithm algorithm =
+        answer != null ? ProvenanceAlgorithm.forName(answer.getProvenanceAlgorithm()) : null;
+    if (algorithm == null) {
+      throw new ProvenanceRejectedException("Schema Registry did not say whether subject "
+          + subject + " reads by provenance; it may predate provenanceAlgorithm");
+    }
+    return algorithm;
   }
 
   /**
