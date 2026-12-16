@@ -45,6 +45,7 @@ public class ConfigUpdateRequest {
   private Optional<String> compatibilityLevel;
   private Optional<String> compatibilityPolicy;
   private Optional<String> compatibilityGroup;
+  private Optional<String> provenanceAlgorithm;
   private Optional<Metadata> defaultMetadata;
   private Optional<Metadata> overrideMetadata;
   private Optional<RuleSet> defaultRuleSet;
@@ -63,6 +64,7 @@ public class ConfigUpdateRequest {
     setCompatibilityLevel(config.getCompatibilityLevel());
     setCompatibilityPolicy(config.getCompatibilityPolicy());
     setCompatibilityGroup(config.getCompatibilityGroup());
+    setProvenanceAlgorithm(config.getProvenanceAlgorithm());
     setDefaultMetadata(config.getDefaultMetadata());
     setOverrideMetadata(config.getOverrideMetadata());
     setDefaultRuleSet(config.getDefaultRuleSet());
@@ -259,6 +261,34 @@ public class ConfigUpdateRequest {
     this.compatibilityGroup = compatibilityGroup != null ? Optional.of(compatibilityGroup) : null;
   }
 
+  @Schema(description = "Whether the subject's columns are tracked by provenance. Under a "
+      + "logical compatibilityPolicy, ENABLED pairs fields by provenance check id and allows "
+      + "deleting, renaming and reordering them. ENABLED may be set only on a subject, and once "
+      + "a subject with versions is ENABLED, it cannot be disabled.",
+      allowableValues = {"DISABLED", "ENABLED"},
+      example = "ENABLED")
+  @JsonProperty("provenanceAlgorithm")
+  public Optional<String> getOptionalProvenanceAlgorithm() {
+    return this.provenanceAlgorithm;
+  }
+
+  @JsonIgnore
+  public String getProvenanceAlgorithm() {
+    return provenanceAlgorithm != null ? provenanceAlgorithm.orElse(null) : null;
+  }
+
+  @JsonProperty("provenanceAlgorithm")
+  public void setProvenanceAlgorithm(Optional<String> provenanceAlgorithm) {
+    this.provenanceAlgorithm = provenanceAlgorithm;
+  }
+
+  @JsonIgnore
+  public void setProvenanceAlgorithm(String provenanceAlgorithm) {
+    this.provenanceAlgorithm = provenanceAlgorithm != null
+        ? Optional.of(provenanceAlgorithm)
+        : null;
+  }
+
   @JsonProperty("defaultMetadata")
   public Optional<Metadata> getOptionalDefaultMetadata() {
     return this.defaultMetadata;
@@ -361,6 +391,7 @@ public class ConfigUpdateRequest {
         && Objects.equals(compatibilityLevel, that.compatibilityLevel)
         && Objects.equals(compatibilityPolicy, that.compatibilityPolicy)
         && Objects.equals(compatibilityGroup, that.compatibilityGroup)
+        && Objects.equals(provenanceAlgorithm, that.provenanceAlgorithm)
         && Objects.equals(defaultMetadata, that.defaultMetadata)
         && Objects.equals(overrideMetadata, that.overrideMetadata)
         && Objects.equals(defaultRuleSet, that.defaultRuleSet)
@@ -371,6 +402,6 @@ public class ConfigUpdateRequest {
   public int hashCode() {
     return Objects.hash(alias, aliasForDeks, normalize, validateFields, validateNewSchemas,
         validateRules, compatibilityLevel, compatibilityPolicy, compatibilityGroup,
-        defaultMetadata, overrideMetadata, defaultRuleSet, overrideRuleSet);
+        provenanceAlgorithm, defaultMetadata, overrideMetadata, defaultRuleSet, overrideRuleSet);
   }
 }

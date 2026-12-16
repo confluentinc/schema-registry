@@ -16,6 +16,7 @@
 package io.confluent.kafka.schemaregistry.storage;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.mock;
@@ -26,11 +27,8 @@ import io.confluent.kafka.schemaregistry.SimpleParsedSchemaHolder;
 import io.confluent.kafka.schemaregistry.avro.AvroSchema;
 import io.confluent.kafka.schemaregistry.client.rest.entities.Config;
 import io.confluent.kafka.schemaregistry.json.JsonSchema;
-import io.confluent.kafka.schemaregistry.type.logical.policy.Incompatibility.Rule;
-import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Set;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -72,17 +70,16 @@ class AbstractSchemaRegistryLogicalPolicyTest {
 
   private static List<String> check(String level, String policy, ParsedSchema newSchema,
       List<ParsedSchemaHolder> previous) {
-    return check(level, policy, Rule.defaults(), newSchema, previous);
+    return check(level, policy, null, newSchema, previous);
   }
 
-  private static List<String> check(String level, String policy, Set<Rule> logicalChecks,
+  private static List<String> check(String level, String policy, String provenanceAlgorithm,
       ParsedSchema newSchema, List<ParsedSchemaHolder> previous) {
     AbstractSchemaRegistry registry = mock(AbstractSchemaRegistry.class, CALLS_REAL_METHODS);
-    // The mock skips the constructor, which is what normally resolves schema.logical.checks.
-    setField(registry, "logicalChecks", logicalChecks);
     Config config = new Config();
     config.setCompatibilityLevel(level);
     config.setCompatibilityPolicy(policy);
+    config.setProvenanceAlgorithm(provenanceAlgorithm);
     return registry.isCompatibleWithPrevious(config, newSchema, previous);
   }
 
@@ -214,22 +211,25 @@ class AbstractSchemaRegistryLogicalPolicyTest {
     assertTrue(errors.isEmpty(), errors.toString());
   }
 
-  @Test
-  void logicalPolicyHonorsADisabledCheck() {
-    List<String> errors = check(
-        "BACKWARD", "LOGICAL", LogicalPolicyChecker.parseChecks(List.of("-FIELD_DELETED")),
+  @ParameterizedTest
+  @ValueSource(strings = {"LOGICAL", "LOGICAL_V3"})
+  void provenanceAllowsDeletingAFieldUnderALogicalPolicy(String policy) {
+    List<String> errors = check("BACKWARD", policy, "ENABLED",
         new AvroSchema(RECORD_A),
         List.of(new SimpleParsedSchemaHolder(new AvroSchema(RECORD_A_B))));
     assertTrue(errors.isEmpty(), errors.toString());
   }
 
-  private static void setField(Object target, String name, Object value) {
-    try {
-      Field field = AbstractSchemaRegistry.class.getDeclaredField(name);
-      field.setAccessible(true);
-      field.set(target, value);
-    } catch (ReflectiveOperationException e) {
-      throw new AssertionError(e);
-    }
+  @Test
+  void provenanceDoesNotChangeANonLogicalPolicy() {
+    // Under STRICT, OPEN_OBJECT_A_B after OPEN_OBJECT_A is incompatible, provenance or not.
+    List<ParsedSchemaHolder> previous =
+        List.of(new SimpleParsedSchemaHolder(new JsonSchema(OPEN_OBJECT_A)));
+    List<String> without = check("BACKWARD", "STRICT", null, new JsonSchema(OPEN_OBJECT_A_B),
+        previous);
+    List<String> with = check("BACKWARD", "STRICT", "ENABLED", new JsonSchema(OPEN_OBJECT_A_B),
+        previous);
+    assertFalse(without.isEmpty());
+    assertEquals(without, with);
   }
 }

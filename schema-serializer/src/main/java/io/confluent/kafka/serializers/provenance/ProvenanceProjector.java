@@ -16,11 +16,13 @@
 
 package io.confluent.kafka.serializers.provenance;
 
+import com.google.common.base.Ticker;
 import com.google.common.cache.Cache;
 import com.google.common.cache.CacheBuilder;
 import com.google.common.util.concurrent.ExecutionError;
 import com.google.common.util.concurrent.UncheckedExecutionException;
 import io.confluent.kafka.schemaregistry.ParsedSchema;
+import io.confluent.kafka.schemaregistry.ProvenanceAlgorithm;
 import io.confluent.kafka.schemaregistry.avro.AvroSchema;
 import io.confluent.kafka.schemaregistry.client.SchemaMetadata;
 import io.confluent.kafka.schemaregistry.client.SchemaRegistryClient;
@@ -38,8 +40,11 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -105,6 +110,24 @@ public final class ProvenanceProjector<T> {
   private final ProvenanceReaderMarks marks;
   // Where provenance comes from.
   private final ProvenanceStrategy strategy;
+  // Whether the strategy says, subject by subject, whether to read by provenance.
+  private final boolean fromRegistry;
+  // The subjects it said do, for the projector's life, as the setting never goes back: a name each.
+  private final Set<String> enabledSubjects = ConcurrentHashMap.newKeySet();
+  // The subjects it said do not, each with the writer and reader pairs read since: a subject may
+  // become enabled, so a pair not seen since is asked about again, as a change only provenance
+  // pairs comes with a new version. Every pair is asked about again after the TTL.
+  private final Cache<String, Set<List<Object>>> disabledSubjects;
+  // The same answers, kept another TTL: what a subject reads by while the registry is down.
+  private final Cache<String, Boolean> lastDisabled;
+  // The TTL of both with no TTL: a subject enabled must not be read by name for ever.
+  static final int NO_TTL_DISABLED_SEC = 300;
+  // The subjects whose question just failed for now, read by their last answer meanwhile, so an
+  // outage costs one failed question per subject per BACKOFF_SEC, or the TTL if shorter.
+  private final Cache<String, Boolean> backingOff;
+  static final int BACKOFF_SEC = 30;
+  // One question at a time per subject, so those arriving together share its answer.
+  private final Map<String, Object> questionLocks = new ConcurrentHashMap<>();
   // Schemas' logical types, by identity, as compared to find the version a schema stands for;
   // empty for one with no logical form.
   private final Cache<ParsedSchema, Optional<LogicalType>> logicalTypes =
@@ -134,11 +157,33 @@ public final class ProvenanceProjector<T> {
    */
   public ProvenanceProjector(SchemaRegistryClient client, int cacheSize, int cacheTtlSec,
       ProvenanceStrategy strategy, ProvenanceReaderMarks marks) {
+    this(client, cacheSize, cacheTtlSec, strategy, marks, false);
+  }
+
+  /**
+   * As {@link #ProvenanceProjector(SchemaRegistryClient, int, int, ProvenanceStrategy,
+   * ProvenanceReaderMarks)}; with {@code fromRegistry}, a subject is read by provenance only when
+   * the strategy says its provenanceAlgorithm is ENABLED, and as without provenance otherwise.
+   */
+  public ProvenanceProjector(SchemaRegistryClient client, int cacheSize, int cacheTtlSec,
+      ProvenanceStrategy strategy, ProvenanceReaderMarks marks, boolean fromRegistry) {
+    this(client, cacheSize, cacheTtlSec, strategy, marks, fromRegistry, Ticker.systemTicker());
+  }
+
+  // As above, its subjects' answers timed by ticker.
+  ProvenanceProjector(SchemaRegistryClient client, int cacheSize, int cacheTtlSec,
+      ProvenanceStrategy strategy, ProvenanceReaderMarks marks, boolean fromRegistry,
+      Ticker ticker) {
     this.client = client;
     this.marks = marks;
     this.strategy = strategy != null ? strategy : new ClientProvenanceStrategy();
     this.outcomes = cache(cacheSize, cacheTtlSec);
     this.registeredIds = cache(cacheSize, cacheTtlSec);
+    this.fromRegistry = fromRegistry;
+    int disabledTtl = cacheTtlSec >= 0 ? cacheTtlSec : NO_TTL_DISABLED_SEC;
+    this.disabledSubjects = timedCache(cacheSize, disabledTtl, ticker);
+    this.lastDisabled = timedCache(cacheSize, 2 * disabledTtl, ticker);
+    this.backingOff = timedCache(cacheSize, Math.min(disabledTtl, BACKOFF_SEC), ticker);
   }
 
   /**
@@ -195,6 +240,11 @@ public final class ProvenanceProjector<T> {
     return reader;
   }
 
+  private static <K, V> Cache<K, V> timedCache(int size, int ttlSec, Ticker ticker) {
+    return CacheBuilder.newBuilder().maximumSize(size).ticker(ticker)
+        .expireAfterWrite(ttlSec, TimeUnit.SECONDS).build();
+  }
+
   private static <K, V> Cache<K, V> cache(int size, int ttlSec) {
     CacheBuilder<Object, Object> builder = CacheBuilder.newBuilder().maximumSize(size);
     if (ttlSec >= 0) {
@@ -227,6 +277,10 @@ public final class ProvenanceProjector<T> {
     if (subject == null || reader == null || !names(writerId)) {
       return Optional.empty();
     }
+    // Asked first, before any lookup: a subject that does not read by provenance costs no more.
+    if (!readsByProvenance(subject, writerId, writer, reader)) {
+      return Optional.empty();
+    }
     // A writer named by GUID alone is keyed by it; its schema id is looked up when computed. A
     // supplied reader id or version is part of the question: the same schema may stand for
     // either version.
@@ -249,6 +303,119 @@ public final class ProvenanceProjector<T> {
     }
     return outcome.get();
   }
+
+  /**
+   * Whether {@code subject} reads by provenance, for a record of {@code writer}, schema
+   * {@code writerId}, read by {@code reader}: always, unless the strategy says subject by subject,
+   * as it does with {@code provenance.algorithm=registry}; then as it says, those asking at once
+   * sharing one question. ENABLED is kept for good. Not ENABLED is kept for the pairs read since,
+   * as a change only provenance pairs comes with a new version, a pair not seen since is asked
+   * about again, as every pair is after the TTL. A subject it cannot say about fails the record,
+   * uncached, rather than be read as usual, as it may read by provenance; but while the registry
+   * is unreachable, a subject last said not to keeps that answer for up to another TTL. A
+   * deserializer asks this before a check provenance alone makes.
+   *
+   * @throws SerializationException if the strategy could not say
+   * @throws AuthenticationException if the request was not authenticated
+   * @throws AuthorizationException if it was not authorized
+   */
+  public boolean readsByProvenance(String subject, SchemaId writerId, ParsedSchema writer,
+      ParsedSchema reader) {
+    if (!fromRegistry || enabledSubjects.contains(subject)) {
+      return true;
+    }
+    List<Object> pair = Arrays.asList(writerId != null && writerId.getId() != null
+            ? writerId.getId() : writerId != null ? writerId.getGuid() : null,
+        writer != null ? writer.name() : null, reader, reader != null ? reader.name() : null);
+    Set<List<Object>> seen = disabledSubjects.getIfPresent(subject);
+    if (seen != null && seen.contains(pair) || readsByLastAnswer(subject)) {
+      return false;
+    }
+    synchronized (questionLocks.computeIfAbsent(subject, s -> new Object())) {
+      // Answered while this one waited.
+      if (enabledSubjects.contains(subject)) {
+        return true;
+      }
+      seen = disabledSubjects.getIfPresent(subject);
+      if (seen != null && seen.contains(pair) || readsByLastAnswer(subject)) {
+        return false;
+      }
+      ProvenanceAlgorithm algorithm;
+      try {
+        algorithm = strategy.provenanceAlgorithm(client, subject);
+      } catch (AuthenticationException | AuthorizationException e) {
+        throw e;
+      } catch (RuntimeException e) {
+        if (isTransient(e) && lastDisabled.getIfPresent(subject) != null) {
+          log.debug("Reading subject {} as not ENABLED, as last answered: {}", subject,
+              e.getMessage());
+          backingOff.put(subject, Boolean.TRUE);
+          return false;
+        }
+        throw cannotLearn(subject, e);
+      } catch (Exception e) {
+        // A checked exception, as a strategy written without the contract may let through. An
+        // interrupt is the thread's, and fails the record rather than read it.
+        if (e instanceof InterruptedException) {
+          Thread.currentThread().interrupt();
+        }
+        boolean transientFailure = e instanceof IOException || e instanceof TimeoutException;
+        if (transientFailure && lastDisabled.getIfPresent(subject) != null) {
+          backingOff.put(subject, Boolean.TRUE);
+          return false;
+        }
+        throw cannotLearn(subject, e);
+      }
+      backingOff.invalidate(subject);
+      if (ProvenanceAlgorithm.isEnabled(algorithm)) {
+        enabledSubjects.add(subject);
+        disabledSubjects.invalidate(subject);
+        lastDisabled.invalidate(subject);
+        return true;
+      }
+      if (algorithm == null) {
+        throw new SerializationException("The provenance strategy did not say whether subject "
+            + subject + " reads by provenance");
+      }
+      // Answered afresh: the pairs read so far stand, and the TTL starts again.
+      Set<List<Object>> pairs = ConcurrentHashMap.newKeySet();
+      if (seen != null) {
+        pairs.addAll(seen);
+      }
+      pairs.add(pair);
+      disabledSubjects.put(subject, pairs);
+      lastDisabled.put(subject, Boolean.TRUE);
+      return false;
+    }
+  }
+
+  // Whether a question that just failed for now is not asked again yet, while the last answer, not
+  // ENABLED, still stands.
+  private boolean readsByLastAnswer(String subject) {
+    return backingOff.getIfPresent(subject) != null && lastDisabled.getIfPresent(subject) != null;
+  }
+
+  // Failing as asking again could change: the registry or the client unreachable for now. Not an
+  // interrupt, which is the thread's.
+  private static boolean isTransient(RuntimeException e) {
+    if (e instanceof InterruptException || e.getCause() instanceof InterruptedException) {
+      return false;
+    }
+    if (e instanceof ProvenanceRetriableException || e instanceof UncheckedIOException) {
+      return true;
+    }
+    if (e instanceof RetriableException) {
+      return true;
+    }
+    return e instanceof SchemaRegistryOauthTokenRetrieverException
+        || e.getClass() == KafkaException.class;
+  }
+
+  private static SerializationException cannotLearn(String subject, Exception e) {
+    return new SerializationException("Could not learn whether subject " + subject
+        + " reads by provenance: " + e.getMessage(), e);
+  }
+
 
   /**
    * The schema registered under {@code id}, for a build to read a version as its own schema does.

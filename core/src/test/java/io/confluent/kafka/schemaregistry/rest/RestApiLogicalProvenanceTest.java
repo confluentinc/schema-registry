@@ -266,7 +266,8 @@ public abstract class RestApiLogicalProvenanceTest {
   // --- The request ----------------------------------------------------------------------------
 
   @Test
-  public void testFlagsAreAbsentUnlessAskedForAndOnlyLogicalIsAccepted() throws Exception {
+  public void testFlagsAreAbsentUnlessAskedForAndOnlyLogicalPoliciesAreAccepted()
+      throws Exception {
     String subject = "flags_request";
     history(subject, AvroSchema.TYPE, avro(field("a", "\"string\"")));
     SchemaProvenance plain = restApp.restClient.getProvenanceByVersion(
@@ -279,8 +280,10 @@ public abstract class RestApiLogicalProvenanceTest {
               subject, "1", "1", true, policy), policy);
       assertEquals(Errors.INVALID_PROVENANCE_REQUEST_ERROR_CODE, e.getErrorCode(), policy);
     }
-    assertTrue(restApp.restClient.getProvenanceByVersion(RestService.DEFAULT_REQUEST_PROPERTIES,
-        subject, "1", "1", true, "logical").getVersions().get(0).getCompatible());
+    for (String policy : new String[] {"logical", "logical_v3"}) {
+      assertTrue(restApp.restClient.getProvenanceByVersion(RestService.DEFAULT_REQUEST_PROPERTIES,
+          subject, "1", "1", true, policy).getVersions().get(0).getCompatible(), policy);
+    }
   }
 
   // --- The subject's config ------------------------------------------------------------------
