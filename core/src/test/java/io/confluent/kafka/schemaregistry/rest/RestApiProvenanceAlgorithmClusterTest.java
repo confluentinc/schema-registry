@@ -1,0 +1,192 @@
+/*
+ * Copyright 2026 Confluent Inc.
+ *
+ * Licensed under the Confluent Community License (the "License"); you may not use
+ * this file except in compliance with the License.  You may obtain a copy of the
+ * License at
+ *
+ * http://www.confluent.io/confluent-community-license
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+ * WARRANTIES OF ANY KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations under the License.
+ */
+
+package io.confluent.kafka.schemaregistry.rest;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import io.confluent.kafka.schemaregistry.ClusterTestHarness;
+import io.confluent.kafka.schemaregistry.CompatibilityLevel;
+import io.confluent.kafka.schemaregistry.RestApp;
+import io.confluent.kafka.schemaregistry.avro.AvroSchema;
+import io.confluent.kafka.schemaregistry.client.rest.RestService;
+import io.confluent.kafka.schemaregistry.client.rest.entities.Config;
+import io.confluent.kafka.schemaregistry.client.rest.entities.ProvenanceVersion;
+import io.confluent.kafka.schemaregistry.client.rest.entities.requests.ConfigUpdateRequest;
+import io.confluent.kafka.schemaregistry.client.rest.entities.requests.RegisterSchemaRequest;
+import io.confluent.kafka.schemaregistry.client.rest.exceptions.RestClientException;
+import io.confluent.kafka.schemaregistry.rest.exceptions.Errors;
+import java.util.Collections;
+import java.util.List;
+import java.util.Optional;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Tag;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestInfo;
+import org.junit.jupiter.api.function.Executable;
+
+/**
+ * A subject's provenanceAlgorithm over REST: under LOGICAL, ENABLED pairs fields by provenance
+ * check id and allows deleting them; it may be ENABLED only on a subject, and a subject with
+ * versions cannot turn it off.
+ */
+@Tag("IntegrationTest")
+public class RestApiProvenanceAlgorithmClusterTest {
+
+  static final String BEFORE = "{\"type\":\"record\",\"name\":\"R\",\"namespace\":\"ns\","
+      + "\"fields\":[{\"name\":\"id\",\"type\":\"int\"},{\"name\":\"a\",\"type\":\"string\"}]}";
+  static final String RENAMED = "{\"type\":\"record\",\"name\":\"R\",\"namespace\":\"ns\","
+      + "\"fields\":[{\"name\":\"id\",\"type\":\"int\"},"
+      + "{\"name\":\"b\",\"type\":\"string\",\"aliases\":[\"a\"]}]}";
+  static final String DROPPED = "{\"type\":\"record\",\"name\":\"R\",\"namespace\":\"ns\","
+      + "\"fields\":[{\"name\":\"id\",\"type\":\"int\"}]}";
+
+  private final ClusterTestHarness harness =
+      new ClusterTestHarness(1, true, CompatibilityLevel.BACKWARD.name);
+
+  @BeforeEach
+  public void setUpTest(TestInfo testInfo) throws Exception {
+    harness.setUpTest(testInfo);
+  }
+
+  @AfterEach
+  public void tearDown() throws Exception {
+    harness.tearDown();
+  }
+
+  @Test
+  public void testAnEnabledSubjectPairsFieldsByCheckIdAndMayDeleteOne() throws Exception {
+    RestService client = harness.getRestApp().restClient;
+    client.registerSchema(BEFORE, AvroSchema.TYPE, Collections.emptyList(), "enabled");
+    client.updateConfig(logical("ENABLED"), "enabled");
+    assertEquals(List.of(), testCompatibility(client, RENAMED, "enabled"));
+    client.registerSchema(RENAMED, AvroSchema.TYPE, Collections.emptyList(), "enabled");
+    client.registerSchema(DROPPED, AvroSchema.TYPE, Collections.emptyList(), "enabled");
+    assertEquals("ENABLED", client.getConfig("enabled").getProvenanceAlgorithm());
+
+    // Without provenance, the same deletion is a logical incompatibility.
+    client.registerSchema(BEFORE, AvroSchema.TYPE, Collections.emptyList(), "disabled");
+    client.updateConfig(logical(null), "disabled");
+    assertFalse(testCompatibility(client, DROPPED, "disabled").isEmpty());
+  }
+
+  @Test
+  public void testTheProvenanceValidityFlagUsesTheSubjectsChecks() throws Exception {
+    RestService client = harness.getRestApp().restClient;
+    client.registerSchema(BEFORE, AvroSchema.TYPE, Collections.emptyList(), "enabled");
+    client.updateConfig(logical("ENABLED"), "enabled");
+    client.registerSchema(DROPPED, AvroSchema.TYPE, Collections.emptyList(), "enabled");
+    ProvenanceVersion step = client.getProvenanceByVersion(RestService.DEFAULT_REQUEST_PROPERTIES,
+        "enabled", "1", "2", false, "LOGICAL").getVersions().get(1);
+    assertEquals(Boolean.TRUE, step.getCompatible(), String.valueOf(step.getMessages()));
+
+    // Native BACKWARD accepts the same deletion; the flag, paired by check id, does not.
+    client.registerSchema(BEFORE, AvroSchema.TYPE, Collections.emptyList(), "disabled");
+    client.registerSchema(DROPPED, AvroSchema.TYPE, Collections.emptyList(), "disabled");
+    step = client.getProvenanceByVersion(RestService.DEFAULT_REQUEST_PROPERTIES,
+        "disabled", "1", "2", false, "LOGICAL").getVersions().get(1);
+    assertEquals(Boolean.FALSE, step.getCompatible());
+    assertTrue(String.valueOf(step.getMessages()).contains("FIELD_DELETED"),
+        String.valueOf(step.getMessages()));
+  }
+
+  @Test
+  public void testEnabledIsOnlyForASubject() throws Exception {
+    RestService client = harness.getRestApp().restClient;
+    for (String scope : new String[] {null, ":.ctx:", ":.__GLOBAL:"}) {
+      assertErrorCode(Errors.OPERATION_NOT_PERMITTED_ERROR_CODE,
+          () -> client.updateConfig(provenance("ENABLED"), scope));
+      client.updateConfig(provenance("DISABLED"), scope);
+    }
+    client.updateConfig(provenance("ENABLED"), ":.ctx:s");
+    assertEquals("ENABLED", client.getConfig(":.ctx:s").getProvenanceAlgorithm());
+    assertErrorCode(Errors.INVALID_COMPATIBILITY_LEVEL_ERROR_CODE,
+        () -> client.updateConfig(provenance("on"), "s"));
+  }
+
+  @Test
+  public void testAnEnabledSubjectWithVersionsStaysEnabled() throws Exception {
+    RestService client = harness.getRestApp().restClient;
+    String subject = "locked";
+    client.registerSchema(BEFORE, AvroSchema.TYPE, Collections.emptyList(), subject);
+    client.updateConfig(logical("ENABLED"), subject);
+    client.registerSchema(RENAMED, AvroSchema.TYPE, Collections.emptyList(), subject);
+
+    assertErrorCode(Errors.OPERATION_NOT_PERMITTED_ERROR_CODE,
+        () -> client.updateConfig(provenance("DISABLED"), subject));
+    ConfigUpdateRequest clear = new ConfigUpdateRequest();
+    clear.setProvenanceAlgorithm(Optional.empty());
+    assertErrorCode(Errors.OPERATION_NOT_PERMITTED_ERROR_CODE,
+        () -> client.updateConfig(clear, subject));
+    assertErrorCode(Errors.OPERATION_NOT_PERMITTED_ERROR_CODE,
+        () -> client.deleteConfig(subject));
+
+    // To hard-delete a version, the policy leaves LOGICAL for a while; provenance stays.
+    ConfigUpdateRequest lenient = new ConfigUpdateRequest();
+    lenient.setCompatibilityPolicy("LENIENT");
+    client.updateConfig(lenient, subject);
+    client.deleteSchemaVersion(RestService.DEFAULT_REQUEST_PROPERTIES, subject, "2");
+    client.deleteSchemaVersion(RestService.DEFAULT_REQUEST_PROPERTIES, subject, "2", true);
+    Config config = client.getConfig(subject);
+    assertEquals("LENIENT", config.getCompatibilityPolicy());
+    assertEquals("ENABLED", config.getProvenanceAlgorithm());
+
+    // A soft-deleted version is still a version.
+    client.deleteSubject(RestService.DEFAULT_REQUEST_PROPERTIES, subject);
+    assertErrorCode(Errors.OPERATION_NOT_PERMITTED_ERROR_CODE,
+        () -> client.updateConfig(provenance("DISABLED"), subject));
+  }
+
+  @Test
+  public void testASubjectWithoutVersionsMayBeTurnedOff() throws Exception {
+    RestService client = harness.getRestApp().restClient;
+    String subject = "new";
+    client.updateConfig(provenance("ENABLED"), subject);
+    client.updateConfig(provenance("DISABLED"), subject);
+    assertEquals("DISABLED", client.getConfig(subject).getProvenanceAlgorithm());
+    client.updateConfig(provenance("ENABLED"), subject);
+    client.deleteConfig(subject);
+  }
+
+  static ConfigUpdateRequest provenance(String provenanceAlgorithm) {
+    ConfigUpdateRequest request = new ConfigUpdateRequest();
+    request.setProvenanceAlgorithm(provenanceAlgorithm);
+    return request;
+  }
+
+  static ConfigUpdateRequest logical(String provenanceAlgorithm) {
+    ConfigUpdateRequest request = provenance(provenanceAlgorithm);
+    request.setCompatibilityLevel(CompatibilityLevel.BACKWARD.name);
+    request.setCompatibilityPolicy("LOGICAL");
+    return request;
+  }
+
+  static List<String> testCompatibility(RestService client, String schema, String subject)
+      throws Exception {
+    RegisterSchemaRequest request = new RegisterSchemaRequest();
+    request.setSchema(schema);
+    request.setSchemaType(AvroSchema.TYPE);
+    return client.testCompatibility(request, subject, null, false, true);
+  }
+
+  static void assertErrorCode(int errorCode, Executable executable) {
+    RestClientException e = assertThrows(RestClientException.class, executable);
+    assertEquals(errorCode, e.getErrorCode(), e.getMessage());
+  }
+}

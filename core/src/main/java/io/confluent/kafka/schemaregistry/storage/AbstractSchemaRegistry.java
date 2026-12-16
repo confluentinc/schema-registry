@@ -23,6 +23,7 @@ import io.confluent.kafka.schemaregistry.CompatibilityPolicy;
 import io.confluent.kafka.schemaregistry.storage.ProvenancePolicyChecker.PairBy;
 import io.confluent.kafka.schemaregistry.ParsedSchema;
 import io.confluent.kafka.schemaregistry.ParsedSchemaHolder;
+import io.confluent.kafka.schemaregistry.ProvenanceAlgorithm;
 import io.confluent.kafka.schemaregistry.SchemaProvider;
 import io.confluent.kafka.schemaregistry.avro.AvroSchema;
 import io.confluent.kafka.schemaregistry.avro.AvroSchemaProvider;
@@ -209,8 +210,23 @@ public abstract class AbstractSchemaRegistry implements SchemaRegistry,
   protected final LoadingCache<RawSchema, ParsedSchema> oldSchemaCache;
   protected final CompatibilityLevel defaultCompatibilityLevel;
   protected final boolean defaultValidateFields;
-  protected final Set<Incompatibility.Rule> logicalChecks;
-  protected final PairBy provenancePairBy;
+  /**
+   * The logical checks for a subject without provenance: every check.
+   */
+  static final Set<Incompatibility.Rule> LOGICAL_CHECKS =
+      Collections.unmodifiableSet(Incompatibility.Rule.defaults());
+  /**
+   * The logical checks for a subject with provenanceAlgorithm=ENABLED: fields may be deleted,
+   * renamed and reordered, as provenance pairs them by check id.
+   */
+  static final Set<Incompatibility.Rule> PROVENANCE_CHECKS = Collections.unmodifiableSet(
+      LogicalPolicyChecker.parseChecks(
+          Arrays.asList("-FIELD_DELETED", "-FIELD_RENAMED", "-FIELD_REORDERED")));
+
+  /**
+   * The provenanceAlgorithm of a subject that sets none, or null for DISABLED.
+   */
+  protected final ProvenanceAlgorithm defaultProvenanceAlgorithm;
   protected final boolean defaultValidateNewSchemas;
   protected final Mode defaultMode;
   protected final int schemaSearchDefaultLimit;
@@ -269,10 +285,9 @@ public abstract class AbstractSchemaRegistry implements SchemaRegistry,
         config.getBoolean(SchemaRegistryConfig.SCHEMA_VALIDATE_FIELDS_CONFIG);
     this.defaultValidateNewSchemas =
         config.getBoolean(SchemaRegistryConfig.SCHEMA_VALIDATE_NEW_SCHEMAS_CONFIG);
-    this.logicalChecks = LogicalPolicyChecker.parseChecks(
-        config.getList(SchemaRegistryConfig.SCHEMA_LOGICAL_CHECKS_CONFIG));
-    this.provenancePairBy = PairBy.valueOf(config.getString(
-        SchemaRegistryConfig.PROVENANCE_FIELD_PAIRING_CONFIG).toUpperCase(Locale.ROOT));
+    this.defaultProvenanceAlgorithm =
+        ProvenanceAlgorithm.isEnabled(config.provenanceAlgorithm())
+            ? ProvenanceAlgorithm.ENABLED : null;
     this.defaultMode = Mode.READWRITE;
     this.schemaSearchDefaultLimit =
         config.getInt(SchemaRegistryConfig.SCHEMA_SEARCH_DEFAULT_LIMIT_CONFIG);
@@ -1393,9 +1408,9 @@ public abstract class AbstractSchemaRegistry implements SchemaRegistry,
    */
   private List<String> logicalFindings(ParsedSchema parsedSchema,
       List<ParsedSchemaHolder> previousSchemas, CompatibilityLevel level, int beforeVersion,
-      CompatibilityPolicy policy) {
+      Set<Incompatibility.Rule> checks, CompatibilityPolicy policy) {
     if (previousSchemas.isEmpty() || level == null || level == CompatibilityLevel.NONE) {
-      return LogicalPolicyChecker.check(parsedSchema, previousSchemas, level, logicalChecks,
+      return LogicalPolicyChecker.check(parsedSchema, previousSchemas, level, checks,
               policy);
     }
     try {
@@ -1403,7 +1418,7 @@ public abstract class AbstractSchemaRegistry implements SchemaRegistry,
       Map<Integer, ParsedSchemaHolder> passed = new HashMap<>();
       for (ParsedSchemaHolder holder : previousSchemas) {
         if (!(holder instanceof SchemaValueHolder)) {
-          return LogicalPolicyChecker.check(parsedSchema, previousSchemas, level, logicalChecks,
+          return LogicalPolicyChecker.check(parsedSchema, previousSchemas, level, checks,
               policy);
         }
         SchemaValue value = ((SchemaValueHolder) holder).schemaValue();
@@ -1431,7 +1446,7 @@ public abstract class AbstractSchemaRegistry implements SchemaRegistry,
       if (!numbers.containsAll(passed.keySet().stream()
           .filter(version -> version >= oldest).collect(Collectors.toList()))) {
         // The caller's versions are not the subject's, as they are for every caller today.
-        return LogicalPolicyChecker.check(parsedSchema, previousSchemas, level, logicalChecks,
+        return LogicalPolicyChecker.check(parsedSchema, previousSchemas, level, checks,
               policy);
       }
       List<ParsedSchemaHolder> range = new ArrayList<>(numbers.size());
@@ -1450,7 +1465,7 @@ public abstract class AbstractSchemaRegistry implements SchemaRegistry,
       int candidateNumber = beforeVersion != AFTER_LATEST ? beforeVersion
           : numbers.get(numbers.size() - 1) + 1;
       return ProvenancePolicyChecker.check(subject, parsedSchema, range, numbers, compared,
-          level, PairBy.CHECK_ID, candidateNumber, beforeVersion == AFTER_LATEST, logicalChecks,
+          level, PairBy.CHECK_ID, candidateNumber, beforeVersion == AFTER_LATEST, checks,
           policy);
     } catch (SchemaRegistryException e) {
       // As a lazy holder reports a version it cannot read.
@@ -1462,10 +1477,12 @@ public abstract class AbstractSchemaRegistry implements SchemaRegistry,
   public List<String> isLogicallyCompatibleByProvenance(String subject, int version,
       int previous) throws SchemaRegistryException {
     // A table applies versions one at a time, so the subject's level, group and field
-    // validation do not apply.
+    // validation do not apply; its provenanceAlgorithm picks the checks, as at registration.
     Config config = new Config(CompatibilityLevel.BACKWARD.name);
     config.setCompatibilityPolicy(CompatibilityPolicy.LOGICAL.name());
     config.setValidateFields(false);
+    boolean provenance = ProvenanceAlgorithm.isEnabled(
+        ProvenanceAlgorithm.forName(getConfigInScope(subject).getProvenanceAlgorithm()));
     ParsedSchema parsedSchema = parseSchema(get(subject, version, true));
     List<ParsedSchemaHolder> previousSchemas = previous == 0
         ? Collections.emptyList()
@@ -1473,7 +1490,7 @@ public abstract class AbstractSchemaRegistry implements SchemaRegistry,
             new LazyParsedSchemaHolder(this, new SchemaKey(subject, previous)));
     try {
       return isCompatibleWithPrevious(config, parsedSchema, previousSchemas, PairBy.CHECK_ID,
-          version);
+          provenance ? PROVENANCE_CHECKS : LOGICAL_CHECKS, version);
     } catch (IllegalStateException e) {
       if (e.getCause() instanceof SchemaRegistryException) {
         throw (SchemaRegistryException) e.getCause();
@@ -1485,21 +1502,26 @@ public abstract class AbstractSchemaRegistry implements SchemaRegistry,
   protected List<String> isCompatibleWithPrevious(Config config,
                                         ParsedSchema parsedSchema,
                                         List<ParsedSchemaHolder> previousSchemas) {
-    // LOGICAL pairs as provenance.field.pairing says. By check id, the endpoint's flag still
-    // checks at BACKWARD against the version just before, so for transitive, grouped or
-    // validateFields subjects the two will still differ.
-    return isCompatibleWithPrevious(config, parsedSchema, previousSchemas, provenancePairBy,
-        AFTER_LATEST);
+    // With provenance, fields pair by check id and may be deleted, renamed and reordered;
+    // without it, they pair by name under every check. The endpoint's flag still checks at
+    // BACKWARD against the version just before, so for transitive, grouped or validateFields
+    // subjects the two will still differ.
+    boolean provenance = ProvenanceAlgorithm.isEnabled(
+        ProvenanceAlgorithm.forName(config.getProvenanceAlgorithm()));
+    return isCompatibleWithPrevious(config, parsedSchema, previousSchemas,
+        provenance ? PairBy.CHECK_ID : PairBy.NAME,
+        provenance ? PROVENANCE_CHECKS : LOGICAL_CHECKS, AFTER_LATEST);
   }
 
   /**
    * As registration checks {@code parsedSchema} after {@code previousSchemas}, LOGICAL's members
-   * paired by {@code pairBy}. By check id, provenance covers only the versions below
-   * {@code beforeVersion}: the stored version being judged, or {@link #AFTER_LATEST} for a
-   * candidate after every stored one, as at registration.
+   * paired by {@code pairBy} under {@code checks}. By check id, provenance covers only the
+   * versions below {@code beforeVersion}: the stored version being judged, or
+   * {@link #AFTER_LATEST} for a candidate after every stored one, as at registration.
    */
   private List<String> isCompatibleWithPrevious(Config config, ParsedSchema parsedSchema,
-      List<ParsedSchemaHolder> previousSchemas, PairBy pairBy, int beforeVersion) {
+      List<ParsedSchemaHolder> previousSchemas, PairBy pairBy, Set<Incompatibility.Rule> checks,
+      int beforeVersion) {
     List<String> errorMessages = new ArrayList<>();
     ParsedSchemaHolder previousSchemaHolder = !previousSchemas.isEmpty()
             ? previousSchemas.get(previousSchemas.size() - 1)
@@ -1535,9 +1557,9 @@ public abstract class AbstractSchemaRegistry implements SchemaRegistry,
       // A group selects the versions compared; provenance, as the endpoint's ids, ignores groups.
       errorMessages.addAll(pairBy == PairBy.CHECK_ID
               ? logicalFindings(parsedSchema, previousSchemas, compatibility, beforeVersion,
-                  compatibilityPolicy)
+                  checks, compatibilityPolicy)
               : LogicalPolicyChecker.check(parsedSchema, previousSchemas, compatibility,
-                  logicalChecks, compatibilityPolicy));
+                  checks, compatibilityPolicy));
     }
     errorMessages.addAll(
             parsedSchema.isCompatible(compatibility, compatibilityPolicy, previousSchemas));
@@ -1737,7 +1759,15 @@ public abstract class AbstractSchemaRegistry implements SchemaRegistry,
       if (subject != null && (qs == null || !qs.getSubject().isEmpty())) {
         resolved = Config.mergeConfigs(resolved, lookupCache.config(midScopeOf(qs), false, null));
       }
-      return Config.mergeConfigs(resolved, lookupCache.config(subject, false, null));
+      resolved = Config.mergeConfigs(resolved, lookupCache.config(subject, false, null));
+      // The deployment's provenanceAlgorithm sits at the top of the chain. Only ENABLED is
+      // filled in: DISABLED reads as unset, as before the field.
+      if (defaultProvenanceAlgorithm != null && resolved.getProvenanceAlgorithm() == null) {
+        Config provenanceDefault = new Config();
+        provenanceDefault.setProvenanceAlgorithm(defaultProvenanceAlgorithm.name);
+        resolved = Config.mergeConfigs(provenanceDefault, resolved);
+      }
+      return resolved;
     } catch (StoreException e) {
       throw new SchemaRegistryStoreException(
           "Failed to get config in scope for " + subject, e);
