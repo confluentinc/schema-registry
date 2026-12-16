@@ -110,8 +110,10 @@ public final class ProvenanceProjector<T> {
   private final boolean fromRegistry;
   // The subjects it said do: for as long as they stay cached, as the setting never goes back.
   private final Cache<String, Boolean> enabledSubjects;
-  // The subjects it said do not, until the TTL: a subject may become enabled.
+  // The subjects it said do not, for at most MAX_DISABLED_TTL_SEC: a subject may become enabled,
+  // and until this deserializer learns it, it reads by name versions that pair by provenance.
   private final Cache<String, Boolean> disabledSubjects;
+  static final int MAX_DISABLED_TTL_SEC = 60;
   // Schemas' logical types, by identity, as compared to find the version a schema stands for;
   // empty for one with no logical form.
   private final Cache<ParsedSchema, Optional<LogicalType>> logicalTypes =
@@ -158,7 +160,7 @@ public final class ProvenanceProjector<T> {
     this.registeredIds = cache(cacheSize, cacheTtlSec);
     this.fromRegistry = fromRegistry;
     this.enabledSubjects = cache(cacheSize, -1);
-    this.disabledSubjects = cache(cacheSize, cacheTtlSec);
+    this.disabledSubjects = cache(cacheSize, disabledTtlSec(cacheTtlSec));
   }
 
   /**
@@ -272,6 +274,14 @@ public final class ProvenanceProjector<T> {
       throw fresh(e.getCause());
     }
     return outcome.get();
+  }
+
+  /**
+   * How long a subject's DISABLED is kept: {@code cacheTtlSec}, but never more than
+   * {@link #MAX_DISABLED_TTL_SEC}, even with no TTL.
+   */
+  static int disabledTtlSec(int cacheTtlSec) {
+    return cacheTtlSec < 0 ? MAX_DISABLED_TTL_SEC : Math.min(cacheTtlSec, MAX_DISABLED_TTL_SEC);
   }
 
   /**

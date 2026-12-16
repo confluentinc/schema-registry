@@ -174,6 +174,41 @@ class ProvenanceFromRegistryDeserializerTest {
         .contains("cannot say whether a subject reads by provenance"));
   }
 
+  @Test
+  void anEnabledSubjectWhoseProvenanceCannotBeComputedReadsAsEnabledDoes() throws Exception {
+    // A recursive schema has no provenance: asking about the subject fails as its pairing does,
+    // which says it is ENABLED, so it falls back as provenance.algorithm=enabled does.
+    Config enabled = new Config();
+    enabled.setProvenanceAlgorithm("ENABLED");
+    client.updateConfig("list-value", enabled);
+    Schema v1 = node();
+    client.register("list-value", new AvroSchema(v1));
+    byte[] bytes = new KafkaAvroSerializer(client, serializerConfig()).serialize("list",
+        new GenericRecordBuilder(v1).set("value", 1).set("next", null).build());
+    Schema v2 = node("{\"name\":\"note\",\"type\":\"string\",\"default\":\"x\"}");
+    client.register("list-value", new AvroSchema(v2));
+    assertEquals(42220, assertThrows(RestClientException.class,
+        () -> client.getProvenanceByVersion("list-value", "1", "2", false)).getErrorCode());
+
+    Map<String, Object> asEnabled = serializerConfig();
+    asEnabled.put("provenance.algorithm", "enabled");
+    Object expected = new KafkaAvroDeserializer(client, asEnabled)
+        .deserializeWithSchema("list", new RecordHeaders(), bytes, v2).getValue();
+    KafkaAvroDeserializer deserializer = new KafkaAvroDeserializer(client, config());
+    for (int i = 0; i < 2; i++) {
+      assertEquals(expected, deserializer.deserializeWithSchema(
+          "list", new RecordHeaders(), bytes, v2).getValue());
+    }
+    assertEquals(1, client.questions.get());
+  }
+
+  private static Schema node(String... more) {
+    return new Schema.Parser().parse("{\"type\":\"record\",\"name\":\"Node\",\"namespace\":\"p\","
+        + "\"fields\":[{\"name\":\"value\",\"type\":\"int\"},"
+        + "{\"name\":\"next\",\"type\":[\"null\",\"Node\"],\"default\":null}"
+        + (more.length > 0 ? "," + String.join(",", more) : "") + "]}");
+  }
+
   /**
    * A format's history dropping a column and re-adding one at its name or number, a record written
    * before the drop, and what reading it with the latest version gives for the re-added column.

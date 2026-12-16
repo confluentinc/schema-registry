@@ -116,6 +116,18 @@ public class ClientProvenanceStrategyTest {
   }
 
   @Test
+  public void failingToComputeTheLatestVersionSaysTheSubjectIsEnabled() {
+    // The registry answers a subject that is not ENABLED before computing anything.
+    for (int code : new int[] {42201, 42214, 42217, 42218, 42220, 40402}) {
+      assertSame(ProvenanceAlgorithm.ENABLED,
+          askAlgorithm(new RestClientException("cannot", code / 100, code)));
+    }
+    // A request it refuses says nothing about the subject.
+    assertThrows(ProvenanceRejectedException.class,
+        () -> askAlgorithm(new RestClientException("bad", 422, 42215)));
+  }
+
+  @Test
   public void askingForTheSettingFailsAsAProvenanceRequestDoes() {
     assertThrows(ProvenanceRetriableException.class, () -> askAlgorithm(new IOException("down")));
     assertThrows(AuthorizationException.class,
