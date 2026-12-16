@@ -16,7 +16,6 @@
 package io.confluent.kafka.serializers.provenance;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -47,6 +46,7 @@ import java.io.StringWriter;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.Stream;
 import org.apache.avro.Schema;
 import org.apache.avro.generic.GenericRecord;
 import org.apache.avro.generic.GenericRecordBuilder;
@@ -54,6 +54,8 @@ import org.apache.kafka.common.errors.AuthorizationException;
 import org.apache.kafka.common.header.internals.RecordHeaders;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.MethodSource;
 
 /**
  * {@code provenance.algorithm=registry}: one deserializer reads a subject the registry says is
@@ -79,100 +81,168 @@ class ProvenanceFromRegistryDeserializerTest {
     client.updateConfig(ON + "-value", enabled);
   }
 
-  // --- Avro --------------------------------------------------------------------------------------
+  // --- Every format ------------------------------------------------------------------------------
 
-  @Test
-  void avroReadsOnlyTheEnabledSubjectByProvenance() throws Exception {
-    KafkaAvroDeserializer deserializer = new KafkaAvroDeserializer(client, config());
-    assertEquals("none", avroNote(deserializer, ON, avroHistory(ON)));
-    assertEquals("old", avroNote(deserializer, OFF, avroHistory(OFF)));
+  static Stream<Format> formats() {
+    return Stream.of(new AvroFormat(), new ProtobufFormat(), new JsonFormat());
   }
 
-  @Test
-  void eachSubjectIsAskedOnceAndADisabledOneCostsNothingMore() throws Exception {
-    byte[] on = avroHistory(ON);
-    byte[] off = avroHistory(OFF);
-    KafkaAvroDeserializer deserializer = new KafkaAvroDeserializer(client, config());
+  @ParameterizedTest
+  @MethodSource("formats")
+  void onlyTheEnabledSubjectIsReadByProvenance(Format format) throws Exception {
+    Object deserializer = format.deserializer(client, config());
+    assertEquals(format.byProvenance(), format.read(deserializer, ON, format.history(client, ON)));
+    assertEquals(format.byName(), format.read(deserializer, OFF, format.history(client, OFF)));
+  }
+
+  @ParameterizedTest
+  @MethodSource("formats")
+  void eachSubjectIsAskedOnceAndADisabledOneCostsNothingMore(Format format) throws Exception {
+    byte[] on = format.history(client, ON);
+    byte[] off = format.history(client, OFF);
+    Object deserializer = format.deserializer(client, config());
     for (int i = 0; i < 3; i++) {
-      assertEquals("old", avroNote(deserializer, OFF, off));
+      assertEquals(format.byName(), format.read(deserializer, OFF, off));
     }
     assertEquals(1, client.questions.get());
     assertEquals(0, client.pairs.get());
 
-    for (int i = 0; i < 3; i++) {
-      assertEquals("none", avroNote(deserializer, ON, on));
+    // An enabled subject: one more question, then pairing as with provenance.algorithm=enabled.
+    assertEquals(format.byProvenance(), format.read(deserializer, ON, on));
+    int pairs = client.pairs.get();
+    assertTrue(pairs >= 1);
+    for (int i = 0; i < 2; i++) {
+      assertEquals(format.byProvenance(), format.read(deserializer, ON, on));
     }
     assertEquals(2, client.questions.get());
-    assertEquals(1, client.pairs.get());
+    assertEquals(pairs, client.pairs.get());
 
     // A record read without a reader schema needs no provenance, so asks nothing.
-    byte[] plain = avroHistory("plain");
-    deserializer.deserialize("plain", plain);
+    format.readWithoutReader(deserializer, "plain", format.history(client, "plain"));
     assertEquals(2, client.questions.get());
   }
 
-  @Test
-  void aSubjectEnabledLaterIsReadByProvenanceOnceItsAnswerExpires() throws Exception {
-    byte[] off = avroHistory(OFF);
+  @ParameterizedTest
+  @MethodSource("formats")
+  void aSubjectEnabledLaterIsReadByProvenanceOnceItsAnswerExpires(Format format)
+      throws Exception {
+    byte[] off = format.history(client, OFF);
     Map<String, Object> config = config();
     config.put("provenance.cache.ttl.sec", 0);
-    KafkaAvroDeserializer deserializer = new KafkaAvroDeserializer(client, config);
-    assertEquals("old", avroNote(deserializer, OFF, off));
+    Object deserializer = format.deserializer(client, config);
+    assertEquals(format.byName(), format.read(deserializer, OFF, off));
 
     Config enabled = new Config();
     enabled.setProvenanceAlgorithm("ENABLED");
     client.updateConfig(OFF + "-value", enabled);
-    assertEquals("none", avroNote(deserializer, OFF, off));
+    assertEquals(format.byProvenance(), format.read(deserializer, OFF, off));
   }
 
-  @Test
-  void aRecordFailsWhenTheRegistryCannotSayAndAsksAgainNextTime() throws Exception {
-    byte[] off = avroHistory(OFF);
-    KafkaAvroDeserializer deserializer = new KafkaAvroDeserializer(client, config());
+  @ParameterizedTest
+  @MethodSource("formats")
+  void aRecordFailsWhenTheRegistryCannotSayAndAsksAgainNextTime(Format format)
+      throws Exception {
+    byte[] off = format.history(client, OFF);
+    Object deserializer = format.deserializer(client, config());
 
     client.failure = Failure.UNREACHABLE;
-    assertTrue(trace(assertThrows(Exception.class, () -> avroNote(deserializer, OFF, off)))
+    assertTrue(trace(assertThrows(Exception.class, () -> format.read(deserializer, OFF, off)))
         .contains("Could not learn whether subject off-value reads by provenance"));
-    assertThrows(Exception.class, () -> avroNote(deserializer, OFF, off));
+    assertThrows(Exception.class, () -> format.read(deserializer, OFF, off));
     assertEquals(2, client.questions.get());
 
     client.failure = Failure.FORBIDDEN;
-    assertTrue(causedBy(assertThrows(Exception.class, () -> avroNote(deserializer, OFF, off)),
+    assertTrue(causedBy(assertThrows(Exception.class, () -> format.read(deserializer, OFF, off)),
         AuthorizationException.class));
 
     client.failure = Failure.OLDER_REGISTRY;
-    assertTrue(trace(assertThrows(Exception.class, () -> avroNote(deserializer, OFF, off)))
+    assertTrue(trace(assertThrows(Exception.class, () -> format.read(deserializer, OFF, off)))
         .contains("may predate provenanceAlgorithm"));
 
     client.failure = Failure.NONE;
-    assertEquals("old", avroNote(deserializer, OFF, off));
+    assertEquals(format.byName(), format.read(deserializer, OFF, off));
   }
 
-  @Test
-  void aStrategyThatCannotSayFailsTheRecord() throws Exception {
-    byte[] off = avroHistory(OFF);
+  @ParameterizedTest
+  @MethodSource("formats")
+  void aStrategyThatCannotSayFailsTheRecord(Format format) throws Exception {
+    byte[] off = format.history(client, OFF);
     Map<String, Object> config = config();
     config.put("provenance.strategy", PairsOnly.class);
-    KafkaAvroDeserializer deserializer = new KafkaAvroDeserializer(client, config);
-    assertTrue(trace(assertThrows(Exception.class, () -> avroNote(deserializer, OFF, off)))
+    Object deserializer = format.deserializer(client, config);
+    assertTrue(trace(assertThrows(Exception.class, () -> format.read(deserializer, OFF, off)))
         .contains("cannot say whether a subject reads by provenance"));
   }
 
-  // v1 [id, note], v2 [id], v3 [id, note]: a record of v1 with note "old".
-  private byte[] avroHistory(String topic) throws Exception {
-    Schema v1 = avro("{\"name\":\"note\",\"type\":\"string\"}");
-    client.register(topic + "-value", new AvroSchema(v1));
-    byte[] bytes = new KafkaAvroSerializer(client, serializerConfig()).serialize(topic,
-        new GenericRecordBuilder(v1).set("id", 7).set("note", "old").build());
-    client.register(topic + "-value", new AvroSchema(avro()));
-    client.register(topic + "-value", new AvroSchema(avroV3()));
-    return bytes;
+  /**
+   * A format's history dropping a column and re-adding one at its name or number, a record written
+   * before the drop, and what reading it with the latest version gives for the re-added column.
+   */
+  abstract static class Format {
+    abstract byte[] history(CountingClient client, String topic) throws Exception;
+
+    abstract Object deserializer(CountingClient client, Map<String, Object> config);
+
+    // The re-added column as read with the latest version, or ABSENT.
+    abstract String read(Object deserializer, String topic, byte[] bytes);
+
+    abstract void readWithoutReader(Object deserializer, String topic, byte[] bytes);
+
+    // What provenance reads: the re-added column is new.
+    abstract String byProvenance();
+
+    // What a read by name or number gives: the old value.
+    abstract String byName();
+
+    @Override
+    public String toString() {
+      return getClass().getSimpleName();
+    }
   }
 
-  private static String avroNote(KafkaAvroDeserializer deserializer, String topic, byte[] bytes) {
-    GenericRecord read = (GenericRecord) deserializer.deserializeWithSchema(
-        topic, new RecordHeaders(), bytes, avroV3()).getValue();
-    return read.get("note").toString();
+  static final String ABSENT = "<absent>";
+
+  // --- Avro --------------------------------------------------------------------------------------
+
+  // v1 [id, note], v2 [id], v3 [id, note]: a record of v1 with note "old".
+  static final class AvroFormat extends Format {
+    @Override
+    byte[] history(CountingClient client, String topic) throws Exception {
+      Schema v1 = avro("{\"name\":\"note\",\"type\":\"string\"}");
+      client.register(topic + "-value", new AvroSchema(v1));
+      byte[] bytes = new KafkaAvroSerializer(client, serializerConfig()).serialize(topic,
+          new GenericRecordBuilder(v1).set("id", 7).set("note", "old").build());
+      client.register(topic + "-value", new AvroSchema(avro()));
+      client.register(topic + "-value", new AvroSchema(avroV3()));
+      return bytes;
+    }
+
+    @Override
+    Object deserializer(CountingClient client, Map<String, Object> config) {
+      return new KafkaAvroDeserializer(client, config);
+    }
+
+    @Override
+    String read(Object deserializer, String topic, byte[] bytes) {
+      GenericRecord read = (GenericRecord) ((KafkaAvroDeserializer) deserializer)
+          .deserializeWithSchema(topic, new RecordHeaders(), bytes, avroV3()).getValue();
+      return read.get("note").toString();
+    }
+
+    @Override
+    void readWithoutReader(Object deserializer, String topic, byte[] bytes) {
+      ((KafkaAvroDeserializer) deserializer).deserialize(topic, bytes);
+    }
+
+    @Override
+    String byProvenance() {
+      return "none";
+    }
+
+    @Override
+    String byName() {
+      return "old";
+    }
   }
 
   private static Schema avroV3() {
@@ -186,14 +256,6 @@ class ProvenanceFromRegistryDeserializerTest {
   }
 
   // --- Protobuf ----------------------------------------------------------------------------------
-
-  @Test
-  void protobufReadsOnlyTheEnabledSubjectByProvenance() throws Exception {
-    KafkaProtobufDeserializer<DynamicMessage> deserializer =
-        new KafkaProtobufDeserializer<>(client, config());
-    assertEquals("", protobufMemo(deserializer, ON, protobufHistory(ON)));
-    assertEquals("ada", protobufMemo(deserializer, OFF, protobufHistory(OFF)));
-  }
 
   @Test
   void aMessageTheReaderDoesNotDeclareFailsOnlyTheEnabledSubject() throws Exception {
@@ -211,25 +273,51 @@ class ProvenanceFromRegistryDeserializerTest {
   }
 
   // v1 [id = 1, note = 2], v2 [id = 1], v3 [id = 1, memo = 2]: a record of v1 with note "ada".
-  private byte[] protobufHistory(String topic) throws Exception {
-    ProtobufSchema v1 = row("int32 id = 1;", "string note = 2;");
-    client.register(topic + "-value", v1);
-    Descriptor row = v1.toDescriptor();
-    byte[] bytes = new KafkaProtobufSerializer<DynamicMessage>(client, serializerConfig())
-        .serialize(topic, DynamicMessage.newBuilder(row)
-            .setField(row.findFieldByName("id"), 7)
-            .setField(row.findFieldByName("note"), "ada").build());
-    client.register(topic + "-value", row("int32 id = 1;"));
-    client.register(topic + "-value", protobufV3());
-    return bytes;
-  }
+  static final class ProtobufFormat extends Format {
+    @Override
+    byte[] history(CountingClient client, String topic) throws Exception {
+      ProtobufSchema v1 = row("int32 id = 1;", "string note = 2;");
+      client.register(topic + "-value", v1);
+      Descriptor row = v1.toDescriptor();
+      byte[] bytes = new KafkaProtobufSerializer<DynamicMessage>(client, serializerConfig())
+          .serialize(topic, DynamicMessage.newBuilder(row)
+              .setField(row.findFieldByName("id"), 7)
+              .setField(row.findFieldByName("note"), "ada").build());
+      client.register(topic + "-value", row("int32 id = 1;"));
+      client.register(topic + "-value", protobufV3());
+      return bytes;
+    }
 
-  private static Object protobufMemo(KafkaProtobufDeserializer<DynamicMessage> deserializer,
-      String topic, byte[] bytes) {
-    ProtobufSchema v3 = protobufV3();
-    DynamicMessage read = (DynamicMessage) deserializer.deserializeWithSchema(
-        topic, new RecordHeaders(), bytes, writer -> v3).getValue();
-    return read.getField(read.getDescriptorForType().findFieldByName("memo"));
+    @Override
+    Object deserializer(CountingClient client, Map<String, Object> config) {
+      return new KafkaProtobufDeserializer<DynamicMessage>(client, config);
+    }
+
+    @Override
+    @SuppressWarnings("unchecked")
+    String read(Object deserializer, String topic, byte[] bytes) {
+      ProtobufSchema v3 = protobufV3();
+      DynamicMessage read = (DynamicMessage) ((KafkaProtobufDeserializer<DynamicMessage>)
+          deserializer).deserializeWithSchema(topic, new RecordHeaders(), bytes, writer -> v3)
+          .getValue();
+      return (String) read.getField(read.getDescriptorForType().findFieldByName("memo"));
+    }
+
+    @Override
+    @SuppressWarnings("unchecked")
+    void readWithoutReader(Object deserializer, String topic, byte[] bytes) {
+      ((KafkaProtobufDeserializer<DynamicMessage>) deserializer).deserialize(topic, bytes);
+    }
+
+    @Override
+    String byProvenance() {
+      return "";
+    }
+
+    @Override
+    String byName() {
+      return "ada";
+    }
   }
 
   // A refund, written by a file declaring an order and a refund, read by an order-only reader.
@@ -261,30 +349,48 @@ class ProvenanceFromRegistryDeserializerTest {
 
   // --- JSON Schema -------------------------------------------------------------------------------
 
-  @Test
-  void jsonSchemaReadsOnlyTheEnabledSubjectByProvenance() throws Exception {
-    KafkaJsonSchemaDeserializer<JsonNode> deserializer =
-        new KafkaJsonSchemaDeserializer<>(client, config());
-    assertFalse(json(deserializer, ON, jsonHistory(ON)).has("note"));
-    assertEquals("ada", json(deserializer, OFF, jsonHistory(OFF)).get("note").asText());
-  }
-
   // v1 [id, note], v2 [id], v3 [id, note]: a record of v1 with note "ada".
-  private byte[] jsonHistory(String topic) throws Exception {
-    JsonSchema v1 = object("\"note\": {\"type\": \"string\"}");
-    client.register(topic + "-value", v1);
-    byte[] bytes = new KafkaJsonSchemaSerializer<Object>(client, serializerConfig()).serialize(
-        topic, JsonSchemaUtils.envelope(v1, MAPPER.readTree("{\"id\": 7, \"note\": \"ada\"}")));
-    client.register(topic + "-value", object());
-    client.register(topic + "-value", jsonV3());
-    return bytes;
-  }
+  static final class JsonFormat extends Format {
+    @Override
+    byte[] history(CountingClient client, String topic) throws Exception {
+      JsonSchema v1 = object("\"note\": {\"type\": \"string\"}");
+      client.register(topic + "-value", v1);
+      byte[] bytes = new KafkaJsonSchemaSerializer<Object>(client, serializerConfig()).serialize(
+          topic, JsonSchemaUtils.envelope(v1, MAPPER.readTree("{\"id\": 7, \"note\": \"ada\"}")));
+      client.register(topic + "-value", object());
+      client.register(topic + "-value", jsonV3());
+      return bytes;
+    }
 
-  private static JsonNode json(KafkaJsonSchemaDeserializer<JsonNode> deserializer, String topic,
-      byte[] bytes) {
-    JsonSchema v3 = jsonV3();
-    return (JsonNode) deserializer.deserializeWithSchema(
-        topic, new RecordHeaders(), bytes, writer -> v3).getValue();
+    @Override
+    Object deserializer(CountingClient client, Map<String, Object> config) {
+      return new KafkaJsonSchemaDeserializer<JsonNode>(client, config);
+    }
+
+    @Override
+    @SuppressWarnings("unchecked")
+    String read(Object deserializer, String topic, byte[] bytes) {
+      JsonSchema v3 = jsonV3();
+      JsonNode read = (JsonNode) ((KafkaJsonSchemaDeserializer<JsonNode>) deserializer)
+          .deserializeWithSchema(topic, new RecordHeaders(), bytes, writer -> v3).getValue();
+      return read.has("note") ? read.get("note").asText() : ABSENT;
+    }
+
+    @Override
+    @SuppressWarnings("unchecked")
+    void readWithoutReader(Object deserializer, String topic, byte[] bytes) {
+      ((KafkaJsonSchemaDeserializer<JsonNode>) deserializer).deserialize(topic, bytes);
+    }
+
+    @Override
+    String byProvenance() {
+      return ABSENT;
+    }
+
+    @Override
+    String byName() {
+      return "ada";
+    }
   }
 
   // The description only keeps v3 from being deduplicated into v1, which it otherwise equals.
