@@ -35,8 +35,6 @@ import org.apache.kafka.common.errors.AuthorizationException;
  */
 public class ClientProvenanceStrategy implements ProvenanceStrategy {
 
-  // The registry's code for a provenance request it cannot take, from its Errors class.
-  private static final int INVALID_PROVENANCE_REQUEST = 42215;
 
   @Override
   public void configure(Map<String, ?> configs) {
@@ -76,11 +74,10 @@ public class ClientProvenanceStrategy implements ProvenanceStrategy {
 
   /**
    * Asks with {@code ifEnabled} about the latest version, the cheapest question the endpoint
-   * answers: a subject that is not ENABLED costs no provenance. The registry gives that short
-   * answer before computing anything, so failing to compute the latest version's provenance, as
-   * for a recursive schema, says the subject is ENABLED: its pairing then fails alike and is read
-   * as {@code enabled} reads it. An answer that does not state the setting comes from a registry
-   * that predates it, and is refused.
+   * answers: a subject that is not ENABLED costs no provenance, and an ENABLED one whose
+   * provenance cannot be computed, as for a recursive schema, is answered ENABLED rather than with
+   * an error. Only an answer stating the setting counts: an error, or an answer without it, as a
+   * registry that predates it gives, says nothing about the subject.
    */
   @Override
   public ProvenanceAlgorithm provenanceAlgorithm(SchemaRegistryClient client, String subject) {
@@ -90,10 +87,7 @@ public class ClientProvenanceStrategy implements ProvenanceStrategy {
     } catch (IOException e) {
       throw new ProvenanceRetriableException("Could not reach Schema Registry", e);
     } catch (RestClientException e) {
-      if (saysNothingAbout(e)) {
-        throw translate(e, "subject " + subject);
-      }
-      return ProvenanceAlgorithm.ENABLED;
+      throw translate(e, "subject " + subject);
     } catch (UnsupportedOperationException e) {
       throw new ProvenanceRejectedException(
           "The Schema Registry client cannot say whether a subject reads by provenance", e);
@@ -105,15 +99,6 @@ public class ClientProvenanceStrategy implements ProvenanceStrategy {
           + subject + " reads by provenance; it may predate provenanceAlgorithm");
     }
     return algorithm;
-  }
-
-  // Unreachable, unauthorized, or a request it refuses: the error says nothing about the subject.
-  private static boolean saysNothingAbout(RestClientException e) {
-    int status = e.getStatus();
-    if (status < 400 || status >= 500 || isTransient(status)) {
-      return true;
-    }
-    return status == 401 || status == 403 || e.getErrorCode() == INVALID_PROVENANCE_REQUEST;
   }
 
   /**

@@ -272,7 +272,8 @@ public class ProvenanceMockSchemaRegistryClient extends MockSchemaRegistryClient
 
   /**
    * As the registry answers {@code ifEnabled}: a subject whose provenanceAlgorithm, its own or the
-   * default config's, is not ENABLED gets only its name and provenanceAlgorithm.
+   * default config's, is not ENABLED gets only its name and provenanceAlgorithm, as does an ENABLED
+   * subject whose provenance cannot be computed.
    */
   @Override
   public SchemaProvenance getProvenanceByVersion(String subject, String fromVersion,
@@ -280,13 +281,25 @@ public class ProvenanceMockSchemaRegistryClient extends MockSchemaRegistryClient
       throws IOException, RestClientException {
     String algorithm = provenanceAlgorithmOf(subject);
     if (ifEnabled && !ProvenanceAlgorithm.ENABLED.name.equals(algorithm)) {
-      SchemaProvenance notEnabled = new SchemaProvenance(
-          QualifiedSubject.normalize(QualifiedSubject.DEFAULT_TENANT, subject), null);
-      notEnabled.setProvenanceAlgorithm(algorithm);
-      return onTheWire(notEnabled);
+      return setting(subject, algorithm);
     }
-    return getProvenanceByVersion(subject, fromVersion, toVersion, includeInterior,
-        compatibilityPolicy);
+    try {
+      return getProvenanceByVersion(subject, fromVersion, toVersion, includeInterior,
+          compatibilityPolicy);
+    } catch (RestClientException e) {
+      if (ifEnabled && e.getStatus() < 500) {
+        return setting(subject, algorithm);
+      }
+      throw e;
+    }
+  }
+
+  // Only the subject's name, as the registry names it, and its provenanceAlgorithm.
+  private static SchemaProvenance setting(String subject, String algorithm) throws IOException {
+    SchemaProvenance setting = new SchemaProvenance(
+        QualifiedSubject.normalize(QualifiedSubject.DEFAULT_TENANT, subject), null);
+    setting.setProvenanceAlgorithm(algorithm);
+    return onTheWire(setting);
   }
 
   @Override

@@ -58,6 +58,7 @@ import io.confluent.kafka.schemaregistry.storage.SchemaRegistry;
 import io.confluent.kafka.schemaregistry.utils.QualifiedSubject;
 import io.confluent.rest.annotations.PerformanceMetric;
 import io.confluent.rest.exceptions.RestConstraintViolationException;
+import io.confluent.rest.exceptions.RestException;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.Parameter;
 import io.swagger.v3.oas.annotations.media.ArraySchema;
@@ -356,7 +357,8 @@ public class SubjectsResource {
           + "missingVersions, whatever is returned: provenance across them differs from what it "
           + "was before they were removed. The response gives the subject's provenanceAlgorithm, "
           + "whatever its compatibilityPolicy; with ifEnabled, a subject that is not ENABLED gets "
-          + "only its name and provenanceAlgorithm, and no provenance is computed.",
+          + "only its name and provenanceAlgorithm, and no provenance is computed, as does an "
+          + "ENABLED subject whose provenance cannot be computed or whose versions are missing.",
       responses = {
           @ApiResponse(responseCode = "200", description = "The provenance.",
               content = @Content(schema = @io.swagger.v3.oas.annotations.media.Schema(
@@ -410,7 +412,8 @@ public class SubjectsResource {
           + "version with an earlier version's schema id never is.")
       @QueryParam("compatibilityPolicy") String compatibilityPolicy,
       @Parameter(description = "Whether a subject that is not ENABLED gets only its name and "
-          + "provenanceAlgorithm, without provenance being computed")
+          + "provenanceAlgorithm, without provenance being computed; an ENABLED subject whose "
+          + "provenance cannot be computed gets the same rather than an error")
       @DefaultValue("false") @QueryParam("ifEnabled") boolean ifEnabled) {
 
     subject = QualifiedSubject.normalize(schemaRegistry.tenant(), subject);
@@ -425,17 +428,48 @@ public class SubjectsResource {
     }
 
     String errorMessage = "Error while computing provenance for subject " + subject;
+    String algorithm;
     try {
       // Always stated, so a reader can tell this answer from an older registry's.
       Config config = schemaRegistry.getConfigInScope(subject);
-      String algorithm = config != null && ProvenanceAlgorithm.isEnabled(
+      algorithm = config != null && ProvenanceAlgorithm.isEnabled(
           ProvenanceAlgorithm.forName(config.getProvenanceAlgorithm()))
           ? ProvenanceAlgorithm.ENABLED.name : ProvenanceAlgorithm.DISABLED.name;
-      if (ifEnabled && !ProvenanceAlgorithm.ENABLED.name.equals(algorithm)) {
-        SchemaProvenance notEnabled = new SchemaProvenance(subject, null);
-        notEnabled.setProvenanceAlgorithm(algorithm);
-        return notEnabled;
+    } catch (SchemaRegistryStoreException e) {
+      log.debug(errorMessage, e);
+      throw Errors.storeException(errorMessage, e);
+    }
+    if (ifEnabled && !ProvenanceAlgorithm.ENABLED.name.equals(algorithm)) {
+      return setting(subject, algorithm);
+    }
+    try {
+      SchemaProvenance provenance = provenanceBetween(subject, fromVersion, toVersion, fromId,
+          toId, includeInterior, policy, errorMessage);
+      provenance.setProvenanceAlgorithm(algorithm);
+      return provenance;
+    } catch (RestException | RestConstraintViolationException e) {
+      // Asked with ifEnabled, an enabled subject whose provenance cannot be computed is still
+      // answered: ENABLED is what was asked. A failure of the registry itself is not an answer.
+      int status = e instanceof RestException ? ((RestException) e).getStatus()
+          : ((RestConstraintViolationException) e).getStatus();
+      if (ifEnabled && status < 500) {
+        return setting(subject, algorithm);
       }
+      throw e;
+    }
+  }
+
+  // Only the subject's name and its provenanceAlgorithm.
+  private static SchemaProvenance setting(String subject, String algorithm) {
+    SchemaProvenance setting = new SchemaProvenance(subject, null);
+    setting.setProvenanceAlgorithm(algorithm);
+    return setting;
+  }
+
+  private SchemaProvenance provenanceBetween(String subject, String fromVersion, String toVersion,
+      Integer fromId, Integer toId, boolean includeInterior, CompatibilityPolicy policy,
+      String errorMessage) {
+    try {
       int from = fromVersion != null ? versionNamed(subject, fromVersion)
           : versionOfId(subject, fromId);
       int to = toVersion != null ? versionNamed(subject, toVersion)
@@ -451,7 +485,6 @@ public class SubjectsResource {
       List<Integer> missing = ProvenanceHistory.missingVersions(
           range.stream().map(Schema::getVersion).collect(Collectors.toList()));
       provenance.setMissingVersions(missing.isEmpty() ? null : missing);
-      provenance.setProvenanceAlgorithm(algorithm);
       return provenance;
     } catch (InvalidVersionException e) {
       throw Errors.invalidVersionException(e.getMessage());
@@ -462,6 +495,7 @@ public class SubjectsResource {
       throw Errors.schemaRegistryException(errorMessage, e);
     }
   }
+
 
   @DELETE
   @DocumentedName("deleteSubject")

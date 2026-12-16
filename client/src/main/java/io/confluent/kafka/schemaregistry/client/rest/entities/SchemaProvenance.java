@@ -90,7 +90,8 @@ public class SchemaProvenance {
 
   @io.swagger.v3.oas.annotations.media.Schema(description = "The subject's effective "
       + "provenanceAlgorithm, DISABLED or ENABLED, whatever its compatibilityPolicy. With "
-      + "ifEnabled, a subject that is not ENABLED gets only its name and this",
+      + "ifEnabled, a subject that is not ENABLED gets only its name and this, as does an ENABLED "
+      + "subject whose provenance cannot be computed",
       allowableValues = {"DISABLED", "ENABLED"},
       example = "ENABLED")
   @JsonProperty("provenanceAlgorithm")

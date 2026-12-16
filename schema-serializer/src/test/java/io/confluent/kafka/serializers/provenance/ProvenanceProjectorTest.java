@@ -22,7 +22,9 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
+import com.google.common.base.Ticker;
 import io.confluent.kafka.schemaregistry.ParsedSchema;
+import io.confluent.kafka.schemaregistry.ProvenanceAlgorithm;
 import io.confluent.kafka.schemaregistry.avro.AvroSchema;
 import io.confluent.kafka.schemaregistry.client.MockSchemaRegistryClient;
 import io.confluent.kafka.schemaregistry.client.SchemaRegistryClient;
@@ -44,6 +46,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import org.apache.kafka.common.errors.AuthenticationException;
 import org.apache.kafka.common.errors.AuthorizationException;
@@ -825,5 +828,145 @@ public class ProvenanceProjectorTest {
     // Even with no TTL: a subject may become enabled.
     assertEquals(ProvenanceProjector.MAX_DISABLED_TTL_SEC,
         ProvenanceProjector.disabledTtlSec(-1));
+  }
+
+  @Test
+  public void subjectsAskedAboutAtOnceAreAskedAboutOnce() throws Exception {
+    // The first records of a subject, arriving together, share one question.
+    Answers answers = new Answers(ProvenanceAlgorithm.DISABLED);
+    answers.gate = new CountDownLatch(1);
+    ProvenanceProjector<String> projector = registryProjector(answers, 300, new FakeTicker());
+    List<Throwable> failures = new CopyOnWriteArrayList<>();
+    List<Thread> askers = new ArrayList<>();
+    for (int i = 0; i < 4; i++) {
+      Thread asker = new Thread(() -> {
+        try {
+          assertFalse(projector.readsByProvenance(SUBJECT));
+        } catch (Throwable e) {
+          failures.add(e);
+        }
+      });
+      askers.add(asker);
+      asker.start();
+    }
+    // Released only once all four wait, one on the question and three on it.
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+    while (!askers.stream().allMatch(ProvenanceProjectorTest::waiting)
+        && System.nanoTime() < deadline) {
+      Thread.onSpinWait();
+    }
+    assertTrue("not every asker waited", askers.stream().allMatch(ProvenanceProjectorTest::waiting));
+    answers.gate.countDown();
+    for (Thread asker : askers) {
+      asker.join(10_000);
+      assertFalse("an asker did not finish", asker.isAlive());
+    }
+    assertTrue(failures.toString(), failures.isEmpty());
+    assertEquals(1, answers.asked.get());
+  }
+
+  @Test
+  public void aDisabledSubjectRidesThroughARegistryOutageForAnotherTtl() {
+    Answers answers = new Answers(ProvenanceAlgorithm.DISABLED);
+    FakeTicker ticker = new FakeTicker();
+    ProvenanceProjector<String> projector = registryProjector(answers, 300, ticker);
+    assertFalse(projector.readsByProvenance(SUBJECT));
+
+    // Past its minute the answer is asked again; unreachable, the last one stands.
+    answers.failure = new ProvenanceRetriableException("down");
+    ticker.advance(61);
+    assertFalse(projector.readsByProvenance(SUBJECT));
+    assertEquals(2, answers.asked.get());
+    // Until another TTL has passed.
+    ticker.advance(300);
+    assertThrows(SerializationException.class, () -> projector.readsByProvenance(SUBJECT));
+  }
+
+  @Test
+  public void anAuthFailureOrARefusalIsNeverAnsweredFromTheLastAnswer() {
+    for (RuntimeException failure : new RuntimeException[] {
+        new AuthorizationException("no"), new ProvenanceRejectedException("predates")}) {
+      Answers answers = new Answers(ProvenanceAlgorithm.DISABLED);
+      FakeTicker ticker = new FakeTicker();
+      ProvenanceProjector<String> projector = registryProjector(answers, 300, ticker);
+      assertFalse(projector.readsByProvenance(SUBJECT));
+      answers.failure = failure;
+      ticker.advance(61);
+      assertThrows(RuntimeException.class, () -> projector.readsByProvenance(SUBJECT));
+    }
+  }
+
+  @Test
+  public void anEnabledSubjectIsNeverAskedAgainHoweverSmallTheCache() {
+    Answers answers = new Answers(ProvenanceAlgorithm.ENABLED);
+    ProvenanceProjector<String> projector = new ProvenanceProjector<>(
+        new MockSchemaRegistryClient(), 1, 300, answers, new ProvenanceReaderMarks(), true,
+        new FakeTicker());
+    for (String subject : Arrays.asList("a", "b", "c", "a", "b")) {
+      assertTrue(projector.readsByProvenance(subject));
+    }
+    assertEquals(3, answers.asked.get());
+  }
+
+  private static ProvenanceProjector<String> registryProjector(Answers answers, int ttlSec,
+      FakeTicker ticker) {
+    return new ProvenanceProjector<>(new MockSchemaRegistryClient(), 10, ttlSec, answers,
+        new ProvenanceReaderMarks(), true, ticker);
+  }
+
+  private static boolean waiting(Thread thread) {
+    return parked(thread) || thread.getState() == Thread.State.BLOCKED;
+  }
+
+  // Says what it is set to, counting questions, after a gate if set, or fails as set.
+  private static final class Answers implements ProvenanceStrategy {
+    final AtomicInteger asked = new AtomicInteger();
+    final ProvenanceAlgorithm answer;
+    volatile CountDownLatch gate;
+    volatile RuntimeException failure;
+
+    Answers(ProvenanceAlgorithm answer) {
+      this.answer = answer;
+    }
+
+    @Override
+    public void configure(Map<String, ?> configs) {
+    }
+
+    @Override
+    public SchemaProvenance provenance(SchemaRegistryClient client, String subject, int fromId,
+        int toId) {
+      throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public ProvenanceAlgorithm provenanceAlgorithm(SchemaRegistryClient client, String subject) {
+      asked.incrementAndGet();
+      if (gate != null) {
+        try {
+          gate.await(10, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+        }
+      }
+      if (failure != null) {
+        throw failure;
+      }
+      return answer;
+    }
+  }
+
+  // A clock that moves only when told to.
+  private static final class FakeTicker extends Ticker {
+    private final AtomicLong nanos = new AtomicLong();
+
+    void advance(long seconds) {
+      nanos.addAndGet(TimeUnit.SECONDS.toNanos(seconds));
+    }
+
+    @Override
+    public long read() {
+      return nanos.get();
+    }
   }
 }

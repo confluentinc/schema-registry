@@ -152,6 +152,23 @@ public class RestApiProvenanceAlgorithmClusterTest {
   }
 
   @Test
+  public void testAnEnabledSubjectWhoseProvenanceCannotBeComputedIsStillAnswered()
+      throws Exception {
+    RestService client = harness.getRestApp().restClient;
+    String recursive = "{\"type\":\"record\",\"name\":\"Node\",\"namespace\":\"ns\","
+        + "\"fields\":[{\"name\":\"next\",\"type\":[\"null\",\"Node\"],\"default\":null}]}";
+    client.registerSchema(recursive, AvroSchema.TYPE, Collections.emptyList(), "list");
+    client.updateConfig(logical("ENABLED"), "list");
+    // Asked with ifEnabled, it says ENABLED, which is what was asked; without, the error stands.
+    SchemaProvenance answer = client.getProvenanceByVersion(RestService.DEFAULT_REQUEST_PROPERTIES,
+        "list", "latest", "latest", false, null, true);
+    assertEquals("ENABLED", answer.getProvenanceAlgorithm());
+    assertNull(answer.getVersions());
+    assertErrorCode(42220, () -> client.getProvenanceByVersion(
+        RestService.DEFAULT_REQUEST_PROPERTIES, "list", "latest", "latest", false));
+  }
+
+  @Test
   public void testTheValidityFlagFollowsTheRequestedPolicy() throws Exception {
     RestService client = harness.getRestApp().restClient;
     client.registerSchema(BEFORE, AvroSchema.TYPE, Collections.emptyList(), "defaulted");

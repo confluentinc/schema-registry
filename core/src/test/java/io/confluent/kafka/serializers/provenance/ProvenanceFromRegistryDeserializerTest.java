@@ -159,8 +159,26 @@ class ProvenanceFromRegistryDeserializerTest {
     assertTrue(trace(assertThrows(Exception.class, () -> format.read(deserializer, OFF, off)))
         .contains("may predate provenanceAlgorithm"));
 
+    client.failure = Failure.OLDER_REGISTRY_ERROR;
+    assertTrue(trace(assertThrows(Exception.class, () -> format.read(deserializer, OFF, off)))
+        .contains("Could not learn whether subject off-value reads by provenance"));
+
     client.failure = Failure.NONE;
     assertEquals(format.byName(), format.read(deserializer, OFF, off));
+  }
+
+  @ParameterizedTest
+  @MethodSource("formats")
+  void anEnabledSubjectWhoseLatestVersionCannotBeComputedStillReplaysByProvenance(Format format)
+      throws Exception {
+    // The latest version has no logical form, or there is no live latest version: the registry
+    // answers the question with ENABLED rather than the error, and older pairs still pair.
+    byte[] on = format.history(client, ON);
+    for (Failure failure : new Failure[] {Failure.NO_LOGICAL_FORM, Failure.NO_LATEST}) {
+      client.failure = failure;
+      Object deserializer = format.deserializer(client, config());
+      assertEquals(format.byProvenance(), format.read(deserializer, ON, on), failure.name());
+    }
   }
 
   @ParameterizedTest
@@ -470,7 +488,9 @@ class ProvenanceFromRegistryDeserializerTest {
     return trace.toString();
   }
 
-  enum Failure { NONE, UNREACHABLE, FORBIDDEN, OLDER_REGISTRY }
+  enum Failure {
+    NONE, UNREACHABLE, FORBIDDEN, OLDER_REGISTRY, OLDER_REGISTRY_ERROR, NO_LOGICAL_FORM, NO_LATEST
+  }
 
   // Counts the questions about a subject's setting and the provenance pairings asked for, and
   // fails the questions as set.
@@ -490,6 +510,9 @@ class ProvenanceFromRegistryDeserializerTest {
             throw new IOException("down");
           case FORBIDDEN:
             throw new RestClientException("no", 403, 40301);
+          case OLDER_REGISTRY_ERROR:
+            // A registry that ignores ifEnabled, failing to compute a subject it cannot know.
+            throw new RestClientException("recursive", 422, 42220);
           case OLDER_REGISTRY:
             SchemaProvenance answer = super.getProvenanceByVersion(subject, fromVersion,
                 toVersion, includeInterior, compatibilityPolicy, false);
@@ -501,6 +524,19 @@ class ProvenanceFromRegistryDeserializerTest {
       }
       return super.getProvenanceByVersion(subject, fromVersion, toVersion, includeInterior,
           compatibilityPolicy, ifEnabled);
+    }
+
+    // The latest version, as the registry computes it for an ENABLED subject's question.
+    @Override
+    public SchemaProvenance getProvenanceByVersion(String subject, String fromVersion,
+        String toVersion, boolean includeInterior) throws IOException, RestClientException {
+      if ("latest".equals(toVersion) && failure == Failure.NO_LOGICAL_FORM) {
+        throw new RestClientException("no logical form", 422, 42201);
+      }
+      if ("latest".equals(toVersion) && failure == Failure.NO_LATEST) {
+        throw new RestClientException("no live version", 404, 40402);
+      }
+      return super.getProvenanceByVersion(subject, fromVersion, toVersion, includeInterior);
     }
 
     @Override
