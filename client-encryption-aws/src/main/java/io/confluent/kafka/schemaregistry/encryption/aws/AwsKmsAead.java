@@ -25,6 +25,7 @@ import java.util.List;
 import java.util.Map;
 import software.amazon.awssdk.awscore.exception.AwsServiceException;
 import software.amazon.awssdk.core.SdkBytes;
+import software.amazon.awssdk.core.exception.SdkClientException;
 import software.amazon.awssdk.services.kms.KmsClient;
 import software.amazon.awssdk.services.kms.model.DecryptRequest;
 import software.amazon.awssdk.services.kms.model.DecryptResponse;
@@ -63,7 +64,8 @@ public final class AwsKmsAead implements Aead {
         req = req.encryptionContext(context);
       }
       return kmsClient.encrypt(req.build()).ciphertextBlob().asByteArray();
-    } catch (AwsServiceException e) {
+    } catch (AwsServiceException | SdkClientException e) {
+      // SdkClientException covers timeouts and connection failures.
       throw new GeneralSecurityException("encryption failed", e);
     }
   }
@@ -91,7 +93,7 @@ public final class AwsKmsAead implements Aead {
         throw new GeneralSecurityException("decryption failed: wrong key id");
       }
       return result.plaintext().asByteArray();
-    } catch (AwsServiceException e) {
+    } catch (AwsServiceException | SdkClientException e) {
       throw new GeneralSecurityException("decryption failed", e);
     }
   }
