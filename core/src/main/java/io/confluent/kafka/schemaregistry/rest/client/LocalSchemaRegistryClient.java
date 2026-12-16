@@ -542,7 +542,9 @@ public class LocalSchemaRegistryClient implements SchemaRegistryClient {
       throw new RestInvalidCompatibilityException();
     }
     try {
-      return schemaRegistry.updateConfig(subject, new ConfigUpdateRequest(config));
+      ConfigUpdateRequest request = new ConfigUpdateRequest(config);
+      schemaRegistry.checkProvenanceAlgorithmUpdate(subject, request);
+      return schemaRegistry.updateConfig(subject, request);
     } catch (OperationNotPermittedException e) {
       throw Errors.operationNotPermittedException(e.getMessage());
     } catch (SchemaRegistryStoreException e) {
@@ -575,6 +577,7 @@ public class LocalSchemaRegistryClient implements SchemaRegistryClient {
       subject = schemaRegistry.tenant() + TENANT_DELIMITER + subject;
     }
     try {
+      schemaRegistry.checkProvenanceAlgorithmDelete(subject);
       schemaRegistry.deleteSubjectConfig(subject);
     } catch (OperationNotPermittedException e) {
       throw Errors.operationNotPermittedException(e.getMessage());
