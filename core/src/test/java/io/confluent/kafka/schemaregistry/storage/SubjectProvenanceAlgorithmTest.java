@@ -91,6 +91,27 @@ class SubjectProvenanceAlgorithmTest {
   }
 
   @Test
+  void anUnknownNameIsNeverStoredAsUnset() {
+    ConfigValue old = new ConfigValue(SUBJECT, config(null, "ENABLED"));
+    assertThrows(IllegalArgumentException.class,
+        () -> ConfigValue.update(SUBJECT, old, set("on"), null));
+    assertThrows(IllegalArgumentException.class,
+        () -> ConfigValue.update(SUBJECT, null, set("on"), null));
+    assertThrows(IllegalArgumentException.class,
+        () -> new ConfigValue(SUBJECT, config(null, "on")));
+  }
+
+  @Test
+  void aTenantsWildcardIsNotASubject() throws Exception {
+    SchemaRegistry registry = registry(null, null, false);
+    doReturn("tenant1").when(registry).tenant();
+    assertThrows(OperationNotPermittedException.class,
+        () -> registry.checkProvenanceAlgorithmUpdate("tenant1_*", set("ENABLED")));
+    assertDoesNotThrow(
+        () -> registry.checkProvenanceAlgorithmUpdate("tenant1_s", set("ENABLED")));
+  }
+
+  @Test
   void enabledIsOnlyForASubject() throws Exception {
     SchemaRegistry registry = registry(null, null, false);
     assertDoesNotThrow(() -> registry.checkProvenanceAlgorithmUpdate(SUBJECT, set("ENABLED")));

@@ -111,7 +111,7 @@ public class ConfigValue extends SubjectValue {
     this.compatibilityLevel = CompatibilityLevel.forName(configEntity.getCompatibilityLevel());
     this.compatibilityPolicy = CompatibilityPolicy.forName(configEntity.getCompatibilityPolicy());
     this.compatibilityGroup = configEntity.getCompatibilityGroup();
-    this.provenanceAlgorithm = ProvenanceAlgorithm.forName(configEntity.getProvenanceAlgorithm());
+    this.provenanceAlgorithm = provenanceAlgorithmNamed(configEntity.getProvenanceAlgorithm());
     io.confluent.kafka.schemaregistry.client.rest.entities.Metadata defaultMetadata =
         configEntity.getDefaultMetadata();
     this.defaultMetadata = defaultMetadata != null ? new Metadata(defaultMetadata) : null;
@@ -137,7 +137,7 @@ public class ConfigValue extends SubjectValue {
     this.compatibilityLevel = CompatibilityLevel.forName(configEntity.getCompatibilityLevel());
     this.compatibilityPolicy = CompatibilityPolicy.forName(configEntity.getCompatibilityPolicy());
     this.compatibilityGroup = configEntity.getCompatibilityGroup();
-    this.provenanceAlgorithm = ProvenanceAlgorithm.forName(configEntity.getProvenanceAlgorithm());
+    this.provenanceAlgorithm = provenanceAlgorithmNamed(configEntity.getProvenanceAlgorithm());
     io.confluent.kafka.schemaregistry.client.rest.entities.Metadata defaultMetadata =
         configEntity.getDefaultMetadata();
     this.defaultMetadata = defaultMetadata != null ? new Metadata(defaultMetadata) : null;
@@ -374,6 +374,15 @@ public class ConfigValue extends SubjectValue {
     );
   }
 
+  // Null for null, which clears the field; an unknown name must not clear it, as null would.
+  private static ProvenanceAlgorithm provenanceAlgorithmNamed(String name) {
+    ProvenanceAlgorithm algorithm = ProvenanceAlgorithm.forName(name);
+    if (name != null && algorithm == null) {
+      throw new IllegalArgumentException("Invalid provenanceAlgorithm '" + name + "'");
+    }
+    return algorithm;
+  }
+
   public static ConfigValue update(
       String subject, ConfigValue oldConfig,
       ConfigUpdateRequest newConfig, RuleSetHandler ruleSetHandler
@@ -426,7 +435,7 @@ public class ConfigValue extends SubjectValue {
           newConfig.getOptionalCompatibilityGroup() != null
               ? newConfig.getCompatibilityGroup() : oldConfig.getCompatibilityGroup(),
           newConfig.getOptionalProvenanceAlgorithm() != null
-              ? ProvenanceAlgorithm.forName(newConfig.getProvenanceAlgorithm())
+              ? provenanceAlgorithmNamed(newConfig.getProvenanceAlgorithm())
               : oldConfig.getProvenanceAlgorithm(),
           defaultMetadata,
           overrideMetadata,

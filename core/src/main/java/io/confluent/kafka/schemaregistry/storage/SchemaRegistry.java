@@ -236,13 +236,10 @@ public interface SchemaRegistry extends SchemaVersionFetcher {
     }
   }
 
-  // A subject's own config, as opposed to a context's, the global context's or the top level's.
+  // A subject's own config, as opposed to a context's, the global context's, a tenant's
+  // wildcard or the top level's.
   private boolean isSubjectScope(String subject) {
-    if (subject == null) {
-      return false;
-    }
-    QualifiedSubject qs = QualifiedSubject.create(tenant(), subject);
-    return qs != null && !qs.getSubject().isEmpty();
+    return subject != null && !QualifiedSubject.isContext(tenant(), subject);
   }
 
   private boolean hasAnyVersion(String subject) throws SchemaRegistryStoreException {

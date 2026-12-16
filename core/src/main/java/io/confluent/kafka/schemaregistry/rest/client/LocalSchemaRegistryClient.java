@@ -20,6 +20,7 @@ import static io.confluent.kafka.schemaregistry.utils.QualifiedSubject.TENANT_DE
 
 import io.confluent.kafka.schemaregistry.CompatibilityLevel;
 import io.confluent.kafka.schemaregistry.ParsedSchema;
+import io.confluent.kafka.schemaregistry.ProvenanceAlgorithm;
 import io.confluent.kafka.schemaregistry.SchemaProvider;
 import io.confluent.kafka.schemaregistry.avro.AvroSchema;
 import io.confluent.kafka.schemaregistry.type.logical.LogicalAvroSchemaProvider;
@@ -540,6 +541,11 @@ public class LocalSchemaRegistryClient implements SchemaRegistryClient {
         CompatibilityLevel.forName(config.getCompatibilityLevel());
     if (config.getCompatibilityLevel() != null && compatibilityLevel == null) {
       throw new RestInvalidCompatibilityException();
+    }
+    String provenanceAlgorithm = config.getProvenanceAlgorithm();
+    if (provenanceAlgorithm != null && ProvenanceAlgorithm.forName(provenanceAlgorithm) == null) {
+      throw new RestInvalidCompatibilityException("Invalid provenanceAlgorithm '"
+          + provenanceAlgorithm + "'. Valid values are DISABLED and ENABLED");
     }
     try {
       ConfigUpdateRequest request = new ConfigUpdateRequest(config);

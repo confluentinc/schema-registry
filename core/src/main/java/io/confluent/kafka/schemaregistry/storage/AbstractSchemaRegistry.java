@@ -1516,9 +1516,8 @@ public abstract class AbstractSchemaRegistry implements SchemaRegistry,
   /**
    * As registration checks {@code parsedSchema} after {@code previousSchemas}, LOGICAL's members
    * paired by {@code pairBy} under {@code checks}. By check id, provenance covers only the
-   * versions below
-   * {@code beforeVersion}: the stored version being judged, or {@link #AFTER_LATEST} for a
-   * candidate after every stored one, as at registration.
+   * versions below {@code beforeVersion}: the stored version being judged, or
+   * {@link #AFTER_LATEST} for a candidate after every stored one, as at registration.
    */
   private List<String> isCompatibleWithPrevious(Config config, ParsedSchema parsedSchema,
       List<ParsedSchemaHolder> previousSchemas, PairBy pairBy, Set<Incompatibility.Rule> checks,

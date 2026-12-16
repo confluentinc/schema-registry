@@ -18,6 +18,7 @@ package io.confluent.kafka.schemaregistry.rest;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.confluent.kafka.schemaregistry.ClusterTestHarness;
 import io.confluent.kafka.schemaregistry.CompatibilityLevel;
@@ -25,6 +26,7 @@ import io.confluent.kafka.schemaregistry.RestApp;
 import io.confluent.kafka.schemaregistry.avro.AvroSchema;
 import io.confluent.kafka.schemaregistry.client.rest.RestService;
 import io.confluent.kafka.schemaregistry.client.rest.entities.Config;
+import io.confluent.kafka.schemaregistry.client.rest.entities.ProvenanceVersion;
 import io.confluent.kafka.schemaregistry.client.rest.entities.requests.ConfigUpdateRequest;
 import io.confluent.kafka.schemaregistry.client.rest.entities.requests.RegisterSchemaRequest;
 import io.confluent.kafka.schemaregistry.client.rest.exceptions.RestClientException;
@@ -82,6 +84,26 @@ public class RestApiProvenanceAlgorithmClusterTest {
     client.registerSchema(BEFORE, AvroSchema.TYPE, Collections.emptyList(), "disabled");
     client.updateConfig(logical(null), "disabled");
     assertFalse(testCompatibility(client, DROPPED, "disabled").isEmpty());
+  }
+
+  @Test
+  public void testTheProvenanceValidityFlagUsesTheSubjectsChecks() throws Exception {
+    RestService client = harness.getRestApp().restClient;
+    client.registerSchema(BEFORE, AvroSchema.TYPE, Collections.emptyList(), "enabled");
+    client.updateConfig(logical("ENABLED"), "enabled");
+    client.registerSchema(DROPPED, AvroSchema.TYPE, Collections.emptyList(), "enabled");
+    ProvenanceVersion step = client.getProvenanceByVersion(RestService.DEFAULT_REQUEST_PROPERTIES,
+        "enabled", "1", "2", false, "LOGICAL").getVersions().get(1);
+    assertEquals(Boolean.TRUE, step.getCompatible(), String.valueOf(step.getMessages()));
+
+    // Native BACKWARD accepts the same deletion; the flag, paired by check id, does not.
+    client.registerSchema(BEFORE, AvroSchema.TYPE, Collections.emptyList(), "disabled");
+    client.registerSchema(DROPPED, AvroSchema.TYPE, Collections.emptyList(), "disabled");
+    step = client.getProvenanceByVersion(RestService.DEFAULT_REQUEST_PROPERTIES,
+        "disabled", "1", "2", false, "LOGICAL").getVersions().get(1);
+    assertEquals(Boolean.FALSE, step.getCompatible());
+    assertTrue(String.valueOf(step.getMessages()).contains("FIELD_DELETED"),
+        String.valueOf(step.getMessages()));
   }
 
   @Test
