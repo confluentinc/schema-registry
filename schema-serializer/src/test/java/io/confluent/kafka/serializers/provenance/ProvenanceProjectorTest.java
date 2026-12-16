@@ -876,26 +876,47 @@ public class ProvenanceProjectorTest {
   }
 
   @Test
-  public void aDisabledSubjectRidesThroughARegistryOutageForAnotherTtl() {
+  public void aDisabledSubjectRidesThroughARegistryOutageForThePairsItRead() {
     Answers answers = new Answers(ProvenanceAlgorithm.DISABLED);
     FakeTicker ticker = new FakeTicker();
     ProvenanceProjector<String> projector = registryProjector(answers, 300, ticker);
     assertFalse(asks(projector, 1));
 
-    // A new pair is asked about; unreachable, the last answer stands.
+    // Unreachable: a new pair may be a version since enabled, so it fails rather than be read.
     answers.failure = new ProvenanceRetriableException("down");
-    assertFalse(asks(projector, 2));
+    assertThrows(SerializationException.class, () -> asks(projector, 2));
     assertEquals(2, answers.asked.get());
-    // Nor is it asked again for every record: once per back-off, whatever the pair.
-    assertFalse(asks(projector, 3));
-    assertFalse(asks(projector, 2));
+    // Within the back-off nothing is asked: a pair read before reads by the last answer, another
+    // fails at once.
+    assertFalse(asks(projector, 1));
+    assertThrows(SerializationException.class, () -> asks(projector, 2));
     assertEquals(2, answers.asked.get());
-    ticker.advance(ProvenanceProjector.BACKOFF_SEC);
-    assertFalse(asks(projector, 3));
+
+    // Past the TTL, a pair read before is asked about again, once per back-off, and still read.
+    ticker.advance(300);
+    assertFalse(asks(projector, 1));
+    assertFalse(asks(projector, 1));
     assertEquals(3, answers.asked.get());
+    ticker.advance(ProvenanceProjector.BACKOFF_SEC);
+    assertFalse(asks(projector, 1));
+    assertEquals(4, answers.asked.get());
     // Until another TTL has passed since the last answer.
-    ticker.advance(600 - ProvenanceProjector.BACKOFF_SEC);
+    ticker.advance(300 - ProvenanceProjector.BACKOFF_SEC);
     assertThrows(SerializationException.class, () -> asks(projector, 1));
+  }
+
+  @Test
+  public void aReaderPinnedToAnotherVersionIsANewPair() {
+    // Equal schemas pinned to two versions: provenance may pair a record with each differently.
+    Answers answers = new Answers(ProvenanceAlgorithm.DISABLED);
+    ProvenanceProjector<String> projector = registryProjector(answers, 300, new FakeTicker());
+    SchemaId writer = new SchemaId(AvroSchema.TYPE, 1, (String) null);
+    for (int version : new int[] {1, 3, 1, 3}) {
+      ParsedSchema pinned = projector.readerSchemas(
+          w -> ReaderSchema.of(READER, SUBJECT, version)).apply(READER);
+      assertFalse(projector.readsByProvenance(SUBJECT, writer, null, pinned));
+    }
+    assertEquals(2, answers.asked.get());
   }
 
   @Test

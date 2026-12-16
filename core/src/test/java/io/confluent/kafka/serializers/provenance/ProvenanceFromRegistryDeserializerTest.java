@@ -143,7 +143,10 @@ class ProvenanceFromRegistryDeserializerTest {
   void aRecordFailsWhenTheRegistryCannotSayAndAsksAgainNextTime(Format format)
       throws Exception {
     byte[] off = format.history(client, OFF);
-    Object deserializer = format.deserializer(client, config());
+    // A TTL of 0, so no back-off: each record asks, as each failure here is a different one.
+    Map<String, Object> config = config();
+    config.put("provenance.cache.ttl.sec", 0);
+    Object deserializer = format.deserializer(client, config);
 
     client.failure = Failure.UNREACHABLE;
     assertTrue(trace(assertThrows(Exception.class, () -> format.read(deserializer, OFF, off)))
