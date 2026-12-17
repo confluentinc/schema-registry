@@ -22,7 +22,9 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
+import com.google.common.base.Ticker;
 import io.confluent.kafka.schemaregistry.ParsedSchema;
+import io.confluent.kafka.schemaregistry.ProvenanceAlgorithm;
 import io.confluent.kafka.schemaregistry.avro.AvroSchema;
 import io.confluent.kafka.schemaregistry.client.MockSchemaRegistryClient;
 import io.confluent.kafka.schemaregistry.client.SchemaRegistryClient;
@@ -44,6 +46,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import org.apache.kafka.common.errors.AuthenticationException;
 import org.apache.kafka.common.errors.AuthorizationException;
@@ -813,6 +816,229 @@ public class ProvenanceProjectorTest {
         return provenance;
       }
       throw new UnsupportedOperationException("no provenance here");
+    }
+  }
+
+  @Test
+  public void aDisabledSubjectIsAskedAgainForAPairNotReadSinceOrAfterTheTtl() {
+    Answers answers = new Answers(ProvenanceAlgorithm.DISABLED);
+    FakeTicker ticker = new FakeTicker();
+    ProvenanceProjector<String> projector = registryProjector(answers, 300, ticker);
+    for (int i = 0; i < 3; i++) {
+      assertFalse(asks(projector, 1));
+    }
+    assertEquals(1, answers.asked.get());
+    // A new version brings a pair not read since: the subject may have become enabled.
+    assertFalse(asks(projector, 2));
+    assertEquals(2, answers.asked.get());
+    assertFalse(asks(projector, 1));
+    assertFalse(asks(projector, 2));
+    assertEquals(2, answers.asked.get());
+    // After the TTL, every pair is asked about again.
+    ticker.advance(300);
+    assertFalse(asks(projector, 1));
+    assertEquals(3, answers.asked.get());
+  }
+
+  @Test
+  public void subjectsAskedAboutAtOnceAreAskedAboutOnce() throws Exception {
+    // The first records of a subject, arriving together, share one question.
+    Answers answers = new Answers(ProvenanceAlgorithm.DISABLED);
+    answers.gate = new CountDownLatch(1);
+    ProvenanceProjector<String> projector = registryProjector(answers, 300, new FakeTicker());
+    List<Throwable> failures = new CopyOnWriteArrayList<>();
+    List<Thread> askers = new ArrayList<>();
+    for (int i = 0; i < 4; i++) {
+      Thread asker = new Thread(() -> {
+        try {
+          assertFalse(asks(projector, 1));
+        } catch (Throwable e) {
+          failures.add(e);
+        }
+      });
+      askers.add(asker);
+      asker.start();
+    }
+    // Released only once all four wait, one on the question and three on it.
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+    while (!askers.stream().allMatch(ProvenanceProjectorTest::waiting)
+        && System.nanoTime() < deadline) {
+      Thread.onSpinWait();
+    }
+    assertTrue("not every asker waited", askers.stream().allMatch(ProvenanceProjectorTest::waiting));
+    answers.gate.countDown();
+    for (Thread asker : askers) {
+      asker.join(10_000);
+      assertFalse("an asker did not finish", asker.isAlive());
+    }
+    assertTrue(failures.toString(), failures.isEmpty());
+    assertEquals(1, answers.asked.get());
+  }
+
+  @Test
+  public void aDisabledSubjectRidesThroughARegistryOutageForThePairsItRead() {
+    Answers answers = new Answers(ProvenanceAlgorithm.DISABLED);
+    FakeTicker ticker = new FakeTicker();
+    ProvenanceProjector<String> projector = registryProjector(answers, 300, ticker);
+    assertFalse(asks(projector, 1));
+
+    // Unreachable: a new pair may be a version since enabled, so it fails rather than be read.
+    answers.failure = new ProvenanceRetriableException("down");
+    assertThrows(SerializationException.class, () -> asks(projector, 2));
+    assertEquals(2, answers.asked.get());
+    // Within the back-off nothing is asked: a pair read before reads by the last answer, another
+    // fails at once.
+    assertFalse(asks(projector, 1));
+    assertThrows(SerializationException.class, () -> asks(projector, 2));
+    assertEquals(2, answers.asked.get());
+
+    // Past the TTL, a pair read before is asked about again, once per back-off, and still read.
+    ticker.advance(300);
+    assertFalse(asks(projector, 1));
+    assertFalse(asks(projector, 1));
+    assertEquals(3, answers.asked.get());
+    ticker.advance(ProvenanceProjector.BACKOFF_SEC);
+    assertFalse(asks(projector, 1));
+    assertEquals(4, answers.asked.get());
+    // Until another TTL has passed since the last answer.
+    ticker.advance(300 - ProvenanceProjector.BACKOFF_SEC);
+    assertThrows(SerializationException.class, () -> asks(projector, 1));
+  }
+
+  @Test
+  public void aSubjectKeepsAtMostTheCacheSizeOfPairs() {
+    // provenance.cache.size bounds a subject's pairs too: an evicted pair is asked about again,
+    // and fails during an outage, as a pair never read does.
+    Answers answers = new Answers(ProvenanceAlgorithm.DISABLED);
+    ProvenanceProjector<String> projector = new ProvenanceProjector<>(
+        new MockSchemaRegistryClient(), 2, 300, answers, new ProvenanceReaderMarks(), true,
+        new FakeTicker());
+    for (int writerId = 1; writerId <= 3; writerId++) {
+      assertFalse(asks(projector, writerId));
+    }
+    assertEquals(3, answers.asked.get());
+    assertFalse(asks(projector, 3));
+    assertEquals(3, answers.asked.get());
+    answers.failure = new ProvenanceRetriableException("down");
+    assertThrows(SerializationException.class, () -> asks(projector, 1));
+  }
+
+  @Test
+  public void aReaderPinnedToAnotherVersionIsANewPair() {
+    // Equal schemas pinned to two versions: provenance may pair a record with each differently.
+    Answers answers = new Answers(ProvenanceAlgorithm.DISABLED);
+    ProvenanceProjector<String> projector = registryProjector(answers, 300, new FakeTicker());
+    SchemaId writer = new SchemaId(AvroSchema.TYPE, 1, (String) null);
+    for (int version : new int[] {1, 3, 1, 3}) {
+      ParsedSchema pinned = projector.readerSchemas(
+          w -> ReaderSchema.of(READER, SUBJECT, version)).apply(READER);
+      assertFalse(projector.readsByProvenance(SUBJECT, writer, null, pinned));
+    }
+    assertEquals(2, answers.asked.get());
+  }
+
+  @Test
+  public void anInterruptFailsTheRecordRatherThanReadItByTheLastAnswer() {
+    Answers answers = new Answers(ProvenanceAlgorithm.DISABLED);
+    ProvenanceProjector<String> projector = registryProjector(answers, 300, new FakeTicker());
+    assertFalse(asks(projector, 1));
+    answers.failure = new ProvenanceRetriableException("stopped", new InterruptedException());
+    assertThrows(SerializationException.class, () -> asks(projector, 2));
+  }
+
+  @Test
+  public void anAuthFailureOrARefusalIsNeverAnsweredFromTheLastAnswer() {
+    for (RuntimeException failure : new RuntimeException[] {
+        new AuthorizationException("no"), new ProvenanceRejectedException("predates")}) {
+      Answers answers = new Answers(ProvenanceAlgorithm.DISABLED);
+      FakeTicker ticker = new FakeTicker();
+      ProvenanceProjector<String> projector = registryProjector(answers, 300, ticker);
+      assertFalse(asks(projector, 1));
+      answers.failure = failure;
+      assertThrows(RuntimeException.class, () -> asks(projector, 2));
+    }
+  }
+
+  @Test
+  public void anEnabledSubjectIsNeverAskedAgainHoweverSmallTheCache() {
+    Answers answers = new Answers(ProvenanceAlgorithm.ENABLED);
+    ProvenanceProjector<String> projector = new ProvenanceProjector<>(
+        new MockSchemaRegistryClient(), 1, 300, answers, new ProvenanceReaderMarks(), true,
+        new FakeTicker());
+    for (String subject : Arrays.asList("a", "b", "c", "a", "b")) {
+      assertTrue(projector.readsByProvenance(subject, new SchemaId(AvroSchema.TYPE, 1,
+          (String) null), null, READER));
+    }
+    assertEquals(3, answers.asked.get());
+  }
+
+  private static final ParsedSchema READER = new AvroSchema("\"string\"");
+
+  // Whether the subject reads by provenance for a record of schema id writerId.
+  private static boolean asks(ProvenanceProjector<String> projector, int writerId) {
+    return projector.readsByProvenance(SUBJECT, new SchemaId(AvroSchema.TYPE, writerId,
+        (String) null), null, READER);
+  }
+
+  private static ProvenanceProjector<String> registryProjector(Answers answers, int ttlSec,
+      FakeTicker ticker) {
+    return new ProvenanceProjector<>(new MockSchemaRegistryClient(), 10, ttlSec, answers,
+        new ProvenanceReaderMarks(), true, ticker);
+  }
+
+  private static boolean waiting(Thread thread) {
+    return parked(thread) || thread.getState() == Thread.State.BLOCKED;
+  }
+
+  // Says what it is set to, counting questions, after a gate if set, or fails as set.
+  private static final class Answers implements ProvenanceStrategy {
+    final AtomicInteger asked = new AtomicInteger();
+    final ProvenanceAlgorithm answer;
+    volatile CountDownLatch gate;
+    volatile RuntimeException failure;
+
+    Answers(ProvenanceAlgorithm answer) {
+      this.answer = answer;
+    }
+
+    @Override
+    public void configure(Map<String, ?> configs) {
+    }
+
+    @Override
+    public SchemaProvenance provenance(SchemaRegistryClient client, String subject, int fromId,
+        int toId) {
+      throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public ProvenanceAlgorithm provenanceAlgorithm(SchemaRegistryClient client, String subject) {
+      asked.incrementAndGet();
+      if (gate != null) {
+        try {
+          gate.await(10, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+        }
+      }
+      if (failure != null) {
+        throw failure;
+      }
+      return answer;
+    }
+  }
+
+  // A clock that moves only when told to.
+  private static final class FakeTicker extends Ticker {
+    private final AtomicLong nanos = new AtomicLong();
+
+    void advance(long seconds) {
+      nanos.addAndGet(TimeUnit.SECONDS.toNanos(seconds));
+    }
+
+    @Override
+    public long read() {
+      return nanos.get();
     }
   }
 }
