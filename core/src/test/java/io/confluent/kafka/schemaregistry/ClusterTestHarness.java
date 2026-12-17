@@ -33,6 +33,7 @@ import java.util.stream.IntStream;
 import kafka.server.KafkaBroker;
 import kafka.server.QuorumTestHarness;
 import org.apache.kafka.common.network.ConnectionMode;
+import org.apache.kafka.common.network.ListenerName;
 import org.apache.kafka.common.security.auth.SecurityProtocol;
 import org.apache.kafka.common.utils.Java;
 import org.apache.kafka.common.utils.Time;
@@ -142,8 +143,9 @@ public class ClusterTestHarness implements SchemaRegistryTestHarness {
     startBrokersConcurrently(numBrokers);
 
     brokerList =
-        TestUtils.getBrokerListStrFromServers(
-            JavaConverters.asScalaBuffer(servers), getBrokerSecurityProtocol());
+        TestUtils.bootstrapServers(
+            JavaConverters.asScalaBuffer(servers),
+            ListenerName.forSecurityProtocol(getBrokerSecurityProtocol()));
 
     setupAcls();
 
