@@ -114,15 +114,16 @@ public final class ProvenanceProjector<T> {
   private final boolean fromRegistry;
   // The subjects it said do, for the projector's life, as the setting never goes back: a name each.
   private final Set<String> enabledSubjects = ConcurrentHashMap.newKeySet();
-  // The subjects it said do not, each with the writer and reader pairs read since: a subject may
-  // become enabled, so a pair not seen since is asked about again, as a change only provenance
-  // pairs comes with a new version. Every pair is asked about again after the TTL.
-  private final Cache<String, Cache<List<Object>, Boolean>> disabledSubjects;
-  // The same answers and the pairs read under them, kept another TTL: while the registry is down,
-  // those pairs are read by them, and only those, as a new pair may be a version since enabled.
-  private final Cache<String, Cache<List<Object>, Boolean>> lastDisabled;
-  // How many pairs a subject keeps, as provenance.cache.size: an evicted pair asks again.
-  private final int pairsPerSubject;
+  // The subjects it said do not, for the TTL: a subject may become enabled, so a pair not read
+  // under such an answer is asked about again, as a change only provenance pairs comes with a new
+  // version. Every pair is asked about again after the TTL.
+  private final Cache<String, Boolean> disabledSubjects;
+  // The same answers, kept another TTL: while the registry is down, the pairs read under them are
+  // read by them, and only those, as a new pair may be a version since enabled.
+  private final Cache<String, Boolean> lastDisabled;
+  // The subject, writer and reader of each pair read under those answers, provenance.cache.size
+  // of them in all, each kept until unread for as long: an evicted pair asks again.
+  private final Cache<List<Object>, Boolean> readPairs;
   // The TTL of both with no TTL: a subject enabled must not be read by name for ever.
   static final int NO_TTL_DISABLED_SEC = 300;
   // The subjects whose question just failed, not asked again for BACKOFF_SEC, or the TTL if
@@ -183,13 +184,14 @@ public final class ProvenanceProjector<T> {
     this.marks = marks;
     this.strategy = strategy != null ? strategy : new ClientProvenanceStrategy();
     this.outcomes = cache(cacheSize, cacheTtlSec);
-    this.pairsPerSubject = cacheSize;
     this.registeredIds = cache(cacheSize, cacheTtlSec);
     this.fromRegistry = fromRegistry;
     int disabledTtl = cacheTtlSec >= 0 ? cacheTtlSec : NO_TTL_DISABLED_SEC;
     this.disabledSubjects = timedCache(cacheSize, disabledTtl, ticker);
     // In long arithmetic: a TTL near Integer.MAX_VALUE doubled must not overflow.
     this.lastDisabled = timedCache(cacheSize, 2L * disabledTtl, ticker);
+    this.readPairs = CacheBuilder.newBuilder().maximumSize(cacheSize).ticker(ticker)
+        .expireAfterAccess(2L * disabledTtl, TimeUnit.SECONDS).build();
     this.backingOff = timedCache(cacheSize, Math.min(disabledTtl, BACKOFF_SEC), ticker);
   }
 
@@ -333,9 +335,8 @@ public final class ProvenanceProjector<T> {
     if (!fromRegistry || enabledSubjects.contains(subject)) {
       return true;
     }
-    List<Object> pair = pairOf(writerId, writer, reader);
-    Cache<List<Object>, Boolean> seen = disabledSubjects.getIfPresent(subject);
-    if (seen != null && seen.getIfPresent(pair) != null) {
+    List<Object> pair = pairOf(subject, writerId, writer, reader);
+    if (readUnderFreshAnswer(subject, pair)) {
       return false;
     }
     BackOff backOff = backingOff.getIfPresent(subject);
@@ -348,8 +349,7 @@ public final class ProvenanceProjector<T> {
       if (enabledSubjects.contains(subject)) {
         return true;
       }
-      seen = disabledSubjects.getIfPresent(subject);
-      if (seen != null && seen.getIfPresent(pair) != null) {
+      if (readUnderFreshAnswer(subject, pair)) {
         return false;
       }
       backOff = backingOff.getIfPresent(subject);
@@ -404,27 +404,29 @@ public final class ProvenanceProjector<T> {
       }
       // Answered afresh: every pair read under an earlier answer stands too, and the TTL starts
       // again.
-      Cache<List<Object>, Boolean> pairs =
-          seen != null ? seen : lastDisabled.getIfPresent(subject);
-      if (pairs == null) {
-        pairs = CacheBuilder.newBuilder().maximumSize(pairsPerSubject).concurrencyLevel(1)
-            .build();
-      }
-      pairs.put(pair, Boolean.TRUE);
-      disabledSubjects.put(subject, pairs);
-      lastDisabled.put(subject, pairs);
+      readPairs.put(pair, Boolean.TRUE);
+      disabledSubjects.put(subject, Boolean.TRUE);
+      lastDisabled.put(subject, Boolean.TRUE);
       return false;
     }
   }
 
-  // A record's writer and reader, as a projection keys them: the writer's schema id or GUID and
-  // name, and the reader with its name, its pin and whether a class derived it.
-  private List<Object> pairOf(SchemaId writerId, ParsedSchema writer, ParsedSchema reader) {
+  // Whether the subject's answer is fresh and not ENABLED, and the pair was read under it or an
+  // earlier one.
+  private boolean readUnderFreshAnswer(String subject, List<Object> pair) {
+    return disabledSubjects.getIfPresent(subject) != null && readPairs.getIfPresent(pair) != null;
+  }
+
+  // A record's subject, writer and reader, the latter two as a projection keys them: the writer's
+  // schema id or GUID and name, and the reader with its name, its pin and whether a class derived
+  // it.
+  private List<Object> pairOf(String subject, SchemaId writerId, ParsedSchema writer,
+      ParsedSchema reader) {
     boolean derived = reader != null && marks.isDerived(reader);
     Pin pin = derived || reader == null ? null : pinOf(reader);
     Object written = writerId == null ? null
         : writerId.getId() != null ? writerId.getId() : writerId.getGuid();
-    return Arrays.asList(written, writer != null ? writer.name() : null, reader,
+    return Arrays.asList(subject, written, writer != null ? writer.name() : null, reader,
         reader != null ? reader.name() : null, pin, derived);
   }
 
@@ -467,8 +469,7 @@ public final class ProvenanceProjector<T> {
    */
   private boolean lastAnswer(String subject, List<Object> pair, BackOff backOff,
       Exception failure) {
-    Cache<List<Object>, Boolean> last = lastDisabled.getIfPresent(subject);
-    if (last != null && last.getIfPresent(pair) != null) {
+    if (lastDisabled.getIfPresent(subject) != null && readPairs.getIfPresent(pair) != null) {
       // Once per back-off: its first read by the last answer, whether or not the failed question
       // was for such a pair.
       if (backOff.warned.compareAndSet(false, true)) {

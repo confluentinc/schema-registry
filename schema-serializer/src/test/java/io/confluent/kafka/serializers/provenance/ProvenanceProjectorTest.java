@@ -965,6 +965,24 @@ public class ProvenanceProjectorTest {
   }
 
   @Test
+  public void allSubjectsPairsShareTheCacheSize() {
+    // provenance.cache.size bounds the pairs of every subject together, not each subject's.
+    Answers answers = new Answers(ProvenanceAlgorithm.DISABLED);
+    ProvenanceProjector<String> projector = new ProvenanceProjector<>(
+        new MockSchemaRegistryClient(), 2, 300, answers, new ProvenanceReaderMarks(), true,
+        new FakeTicker());
+    assertFalse(asks(projector, "a", 1));
+    assertFalse(asks(projector, "a", 2));
+    assertFalse(asks(projector, "b", 1));
+    assertEquals(3, answers.asked.get());
+    // Both subjects' answers are still fresh, but a's first pair was evicted.
+    assertFalse(asks(projector, "b", 1));
+    assertEquals(3, answers.asked.get());
+    assertFalse(asks(projector, "a", 1));
+    assertEquals(4, answers.asked.get());
+  }
+
+  @Test
   public void aFailureNotForNowIsAskedAboutOncePerBackOffAndNeverAnsweredStale() {
     Answers answers = new Answers(ProvenanceAlgorithm.DISABLED);
     FakeTicker ticker = new FakeTicker();
@@ -1073,6 +1091,12 @@ public class ProvenanceProjectorTest {
   // Whether the subject reads by provenance for a record of schema id writerId.
   private static boolean asks(ProvenanceProjector<String> projector, int writerId) {
     return projector.readsByProvenance(SUBJECT, new SchemaId(AvroSchema.TYPE, writerId,
+        (String) null), null, READER);
+  }
+
+  private static boolean asks(ProvenanceProjector<String> projector, String subject,
+      int writerId) {
+    return projector.readsByProvenance(subject, new SchemaId(AvroSchema.TYPE, writerId,
         (String) null), null, READER);
   }
 
