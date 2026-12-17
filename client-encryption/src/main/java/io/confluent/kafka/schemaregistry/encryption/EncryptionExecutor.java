@@ -82,6 +82,11 @@ public class EncryptionExecutor implements RuleExecutor {
   public static final String META_KEK_NAME = "kekName";
   /** Per-field metadata key for the DEK version that decrypted the field. */
   public static final String META_DEK_VERSION = "dekVersion";
+  /**
+   * Per-field metadata key for the rule's DEK algorithm, a {@link DekFormat} name such as
+   * {@code "AES256_SIV"}; recorded with every status.
+   */
+  public static final String META_DEK_ALGORITHM = "dekAlgorithm";
   /** Per-field metadata key for the failure message when status is FAILED. */
   public static final String META_ERROR_MESSAGE = "errorMessage";
 
@@ -690,6 +695,8 @@ public class EncryptionExecutor implements RuleExecutor {
       String path = field.getFullName();
       ctx.putFieldMetadata(path, META_STATUS, status.name());
       ctx.putFieldMetadata(path, META_KEK_NAME, kekName);
+      // Set in init before the kek lookup, so known even when that lookup failed.
+      ctx.putFieldMetadata(path, META_DEK_ALGORITHM, cryptor.getDekFormat().name());
       if (dekVersion != null) {
         ctx.putFieldMetadata(path, META_DEK_VERSION, String.valueOf(dekVersion));
       }
