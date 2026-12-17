@@ -209,7 +209,7 @@ public interface SchemaRegistry extends SchemaVersionFetcher {
       }
       return;
     }
-    if (isSubject && !hasAnyVersion(subject)) {
+    if (isSubject && !hasAnyVersionForProvenanceLock(subject)) {
       return;
     }
     Config scoped = algorithm != null ? getConfigInScope(subject) : getConfig(subject);
@@ -226,7 +226,7 @@ public interface SchemaRegistry extends SchemaVersionFetcher {
   default void checkProvenanceAlgorithmDelete(String subject)
       throws SchemaRegistryStoreException, OperationNotPermittedException {
     boolean isSubject = isSubjectScope(subject);
-    if (isSubject && !hasAnyVersion(subject)) {
+    if (isSubject && !hasAnyVersionForProvenanceLock(subject)) {
       return;
     }
     Config own = getConfig(subject);
@@ -242,7 +242,13 @@ public interface SchemaRegistry extends SchemaVersionFetcher {
     return subject != null && !QualifiedSubject.isContext(tenant(), subject);
   }
 
-  private boolean hasAnyVersion(String subject) throws SchemaRegistryStoreException {
+  /**
+   * Whether {@code subject} has any version, soft-deleted ones included, as the provenanceAlgorithm
+   * lock reads it. A registry whose version listing can lag its own writes overrides this with a
+   * consistent read, so a version just registered is seen.
+   */
+  default boolean hasAnyVersionForProvenanceLock(String subject)
+      throws SchemaRegistryStoreException {
     try {
       return getAllVersions(subject, LookupFilter.INCLUDE_DELETED).hasNext();
     } catch (SchemaRegistryStoreException e) {

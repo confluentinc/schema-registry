@@ -159,6 +159,25 @@ class SubjectProvenanceAlgorithmTest {
   }
 
   @Test
+  void theLockReadsVersionsThroughItsOverridableHook() throws Exception {
+    // A registry whose listing lags its writes overrides the hook; the guards must ask it alone.
+    SchemaRegistry lagging = registry("ENABLED", "ENABLED", false);
+    doReturn(true).when(lagging).hasAnyVersionForProvenanceLock(SUBJECT);
+    assertThrows(OperationNotPermittedException.class,
+        () -> lagging.checkProvenanceAlgorithmUpdate(SUBJECT, set("DISABLED")));
+    assertThrows(OperationNotPermittedException.class,
+        () -> lagging.checkProvenanceAlgorithmUpdate(SUBJECT, clear()));
+    assertThrows(OperationNotPermittedException.class,
+        () -> lagging.checkProvenanceAlgorithmDelete(SUBJECT));
+
+    SchemaRegistry none = registry("ENABLED", "ENABLED", true);
+    doReturn(false).when(none).hasAnyVersionForProvenanceLock(SUBJECT);
+    assertDoesNotThrow(() -> none.checkProvenanceAlgorithmUpdate(SUBJECT, set("DISABLED")));
+    assertDoesNotThrow(() -> none.checkProvenanceAlgorithmUpdate(SUBJECT, clear()));
+    assertDoesNotThrow(() -> none.checkProvenanceAlgorithmDelete(SUBJECT));
+  }
+
+  @Test
   void aScopeInheritingEnabledCannotSetDisabled() throws Exception {
     SchemaRegistry registry = registry(null, "ENABLED", false);
     for (String scope : new String[] {null, CONTEXT}) {
