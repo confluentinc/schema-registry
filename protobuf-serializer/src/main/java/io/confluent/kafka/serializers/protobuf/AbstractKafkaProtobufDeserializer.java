@@ -440,15 +440,20 @@ public abstract class AbstractKafkaProtobufDeserializer<T extends Message>
     if (!provenanceEnabled || reader == null || !migrations.isEmpty()) {
       return null;
     }
+    // The writer named at the record's message: it may come back unnamed, as its file's first,
+    // and its name tells each record's message apart, here and in the projector's cache.
+    ProtobufSchema named = name.equals(writer.name()) ? writer : schemaWithName(writer, name);
+    ProvenanceProjector<ProtoProvenanceProjection> projector = provenanceProjector();
+    // A subject the registry says does not read by provenance reads as without it, checks and all.
+    if (provenanceFromRegistry
+        && (subject == null || !projector.readsByProvenance(subject, writerId, named, reader))) {
+      return null;
+    }
     if (!name.equals(rootOf(reader)) && reader.toDescriptor(name) == null) {
       // Read without provenance, the record would be parsed as the reader's first message.
       throw new SerializationException("The record was written as message " + name
           + ", which the reader schema does not declare");
     }
-    // The writer named at the record's message: it may come back unnamed, as its file's first,
-    // and its name tells each record's message apart, here and in the projector's cache.
-    ProtobufSchema named = name.equals(writer.name()) ? writer : schemaWithName(writer, name);
-    ProvenanceProjector<ProtoProvenanceProjection> projector = provenanceProjector();
     return projector.project(subject, writerId, named, reader,
         mapping -> {
           // Each side's locations are its version's, read as that version's schema names: its
@@ -548,7 +553,8 @@ public abstract class AbstractKafkaProtobufDeserializer<T extends Message>
         projector = provenanceProjector;
         if (projector == null) {
           projector = new ProvenanceProjector<>(schemaRegistry, provenanceCacheSize,
-              provenanceCacheTtlSec, provenanceStrategy, provenanceReaderMarks);
+              provenanceCacheTtlSec, provenanceStrategy, provenanceReaderMarks,
+              provenanceFromRegistry);
           provenanceProjector = projector;
         }
       }

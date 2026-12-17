@@ -1498,6 +1498,11 @@ public class KafkaSchemaRegistry extends AbstractSchemaRegistry implements
     ConfigKey configKey = new ConfigKey(subject);
     try {
       kafkaStore.waitUntilKafkaReaderReachesLastOffset(subject, kafkaStoreTimeoutMs);
+      // Again here, after catching up and under the subject's lock when forwarded: a
+      // registration racing the caller's check cannot slip in between.
+      if (config != null) {
+        checkProvenanceAlgorithmUpdate(subject, config);
+      }
       ConfigValue oldConfig = (ConfigValue) kafkaStore.get(configKey);
       ConfigValue newConfig = ConfigValue.update(subject, oldConfig, config, ruleSetHandler);
       // An update that changes nothing, such as an empty one, writes nothing: it neither
@@ -1546,6 +1551,7 @@ public class KafkaSchemaRegistry extends AbstractSchemaRegistry implements
     }
     try {
       kafkaStore.waitUntilKafkaReaderReachesLastOffset(subject, kafkaStoreTimeoutMs);
+      checkProvenanceAlgorithmDelete(subject);
       deleteConfig(subject);
     } catch (StoreException e) {
       throw new SchemaRegistryStoreException("Failed to delete subject config value from store",

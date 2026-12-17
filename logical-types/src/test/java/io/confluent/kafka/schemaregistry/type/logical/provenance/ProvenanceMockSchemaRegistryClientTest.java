@@ -20,6 +20,7 @@ import io.confluent.kafka.schemaregistry.client.SchemaMetadata;
 import io.confluent.kafka.schemaregistry.type.logical.LogicalType;
 import io.confluent.kafka.schemaregistry.ParsedSchemaHolder;
 import io.confluent.kafka.schemaregistry.avro.AvroSchema;
+import io.confluent.kafka.schemaregistry.client.rest.entities.Config;
 import io.confluent.kafka.schemaregistry.client.rest.entities.ProvenanceField;
 import io.confluent.kafka.schemaregistry.client.rest.entities.ProvenanceVersion;
 import io.confluent.kafka.schemaregistry.client.rest.entities.SchemaProvenance;
@@ -110,6 +111,22 @@ class ProvenanceMockSchemaRegistryClientTest {
     assertCode(422, 42202, () -> client.getProvenanceByVersion(SUBJECT, "-2", "1", false));
     assertCode(422, 42202, () -> client.getProvenanceToVersion(SUBJECT, v1, 0, false));
     assertCode(404, 40411, () -> client.getProvenanceById(SUBJECT, other, v1, false));
+    // The short answer for a subject that is not ENABLED reads nothing, but still checks syntax.
+    assertCode(422, 42202,
+        () -> client.getProvenanceByVersion(SUBJECT, "1", "x", false, null, true));
+  }
+
+  @Test
+  void aSubjectWithoutVersionsAskedAboutAsLatestInAnyFormStatesItsSetting() throws Exception {
+    Config enabled = new Config();
+    enabled.setProvenanceAlgorithm("ENABLED");
+    client.updateConfig(null, enabled);
+    for (String latest : new String[] {"latest", "-1", " LATEST "}) {
+      SchemaProvenance answer =
+          client.getProvenanceByVersion("nope-value", latest, latest, false, null, true);
+      assertThat(answer.getProvenanceAlgorithm()).isEqualTo("ENABLED");
+      assertThat(answer.getVersions()).isNull();
+    }
   }
 
   @Test
