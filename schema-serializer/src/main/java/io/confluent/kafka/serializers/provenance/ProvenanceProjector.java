@@ -128,10 +128,10 @@ public final class ProvenanceProjector<T> {
   // shorter: a failing registry costs one question per subject per back-off, not one per record.
   private final Cache<String, BackOff> backingOff;
   static final int BACKOFF_SEC = 30;
-  // One question at a time per subject, so those arriving together share its answer: a lock per
-  // stripe of subjects, as many as there are stripes whatever the subjects read.
-  private final Object[] questionLocks = new Object[QUESTION_STRIPES];
-  static final int QUESTION_STRIPES = 64;
+  // One question at a time per subject, so those arriving together share its answer; a lock is
+  // held weakly, kept only while a thread asks or waits, and never shared with another subject.
+  private final Cache<String, Object> questionLocks =
+      CacheBuilder.newBuilder().weakValues().build();
   // Schemas' logical types, by identity, as compared to find the version a schema stands for;
   // empty for one with no logical form.
   private final Cache<ParsedSchema, Optional<LogicalType>> logicalTypes =
@@ -190,9 +190,6 @@ public final class ProvenanceProjector<T> {
     // In long arithmetic: a TTL near Integer.MAX_VALUE doubled must not overflow.
     this.lastDisabled = timedCache(cacheSize, 2L * disabledTtl, ticker);
     this.backingOff = timedCache(cacheSize, Math.min(disabledTtl, BACKOFF_SEC), ticker);
-    for (int i = 0; i < questionLocks.length; i++) {
-      questionLocks[i] = new Object();
-    }
   }
 
   /**
@@ -344,7 +341,8 @@ public final class ProvenanceProjector<T> {
     if (backOff != null) {
       return duringBackOff(subject, pair, backOff);
     }
-    synchronized (questionLocks[Math.floorMod(subject.hashCode(), questionLocks.length)]) {
+    Object questionLock = questionLocks.asMap().computeIfAbsent(subject, s -> new Object());
+    synchronized (questionLock) {
       // Answered while this one waited.
       if (enabledSubjects.contains(subject)) {
         return true;

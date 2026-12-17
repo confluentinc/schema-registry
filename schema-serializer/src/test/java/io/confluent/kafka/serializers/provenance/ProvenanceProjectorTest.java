@@ -876,6 +876,47 @@ public class ProvenanceProjectorTest {
   }
 
   @Test
+  public void aSlowQuestionHoldsUpNoOtherSubject() throws Exception {
+    // "Aa" and "BB" share a hash code: subjects that would share a lock stripe still ask apart.
+    Answers answers = new Answers(ProvenanceAlgorithm.DISABLED);
+    answers.gate = new CountDownLatch(1);
+    answers.gated = "Aa";
+    ProvenanceProjector<String> projector = registryProjector(answers, 300, new FakeTicker());
+    List<Throwable> failures = new CopyOnWriteArrayList<>();
+    Thread slow = new Thread(() -> {
+      try {
+        assertFalse(projector.readsByProvenance("Aa", new SchemaId(AvroSchema.TYPE, 1,
+            (String) null), null, READER));
+      } catch (Throwable e) {
+        failures.add(e);
+      }
+    });
+    slow.start();
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+    while (!(answers.asked.get() == 1 && waiting(slow)) && System.nanoTime() < deadline) {
+      Thread.onSpinWait();
+    }
+    assertTrue("the slow question did not start", waiting(slow));
+    Thread other = new Thread(() -> {
+      try {
+        assertFalse(projector.readsByProvenance("BB", new SchemaId(AvroSchema.TYPE, 1,
+            (String) null), null, READER));
+      } catch (Throwable e) {
+        failures.add(e);
+      }
+    });
+    other.start();
+    other.join(10_000);
+    boolean otherFinished = !other.isAlive();
+    answers.gate.countDown();
+    slow.join(10_000);
+    assertTrue("another subject waited on the slow question", otherFinished);
+    assertFalse("the slow question did not finish", slow.isAlive());
+    assertTrue(failures.toString(), failures.isEmpty());
+    assertEquals(2, answers.asked.get());
+  }
+
+  @Test
   public void aDisabledSubjectRidesThroughARegistryOutageForThePairsItRead() {
     Answers answers = new Answers(ProvenanceAlgorithm.DISABLED);
     FakeTicker ticker = new FakeTicker();
@@ -1045,11 +1086,13 @@ public class ProvenanceProjectorTest {
     return parked(thread) || thread.getState() == Thread.State.BLOCKED;
   }
 
-  // Says what it is set to, counting questions, after a gate if set, or fails as set.
+  // Says what it is set to, counting questions, after a gate if set (for the gated subject only,
+  // if one is set), or fails as set.
   private static final class Answers implements ProvenanceStrategy {
     final AtomicInteger asked = new AtomicInteger();
     final ProvenanceAlgorithm answer;
     volatile CountDownLatch gate;
+    volatile String gated;
     volatile RuntimeException failure;
 
     Answers(ProvenanceAlgorithm answer) {
@@ -1069,7 +1112,7 @@ public class ProvenanceProjectorTest {
     @Override
     public ProvenanceAlgorithm provenanceAlgorithm(SchemaRegistryClient client, String subject) {
       asked.incrementAndGet();
-      if (gate != null) {
+      if (gate != null && (gated == null || gated.equals(subject))) {
         try {
           gate.await(10, TimeUnit.SECONDS);
         } catch (InterruptedException e) {
