@@ -20,6 +20,7 @@ import static io.confluent.kafka.schemaregistry.utils.QualifiedSubject.TENANT_DE
 
 import io.confluent.kafka.schemaregistry.CompatibilityLevel;
 import io.confluent.kafka.schemaregistry.ParsedSchema;
+import io.confluent.kafka.schemaregistry.ProvenanceAlgorithm;
 import io.confluent.kafka.schemaregistry.SchemaProvider;
 import io.confluent.kafka.schemaregistry.avro.AvroSchema;
 import io.confluent.kafka.schemaregistry.type.logical.LogicalAvroSchemaProvider;
@@ -541,8 +542,15 @@ public class LocalSchemaRegistryClient implements SchemaRegistryClient {
     if (config.getCompatibilityLevel() != null && compatibilityLevel == null) {
       throw new RestInvalidCompatibilityException();
     }
+    String provenanceAlgorithm = config.getProvenanceAlgorithm();
+    if (provenanceAlgorithm != null && ProvenanceAlgorithm.forName(provenanceAlgorithm) == null) {
+      throw new RestInvalidCompatibilityException("Invalid provenanceAlgorithm '"
+          + provenanceAlgorithm + "'. Valid values are DISABLED and ENABLED");
+    }
     try {
-      return schemaRegistry.updateConfig(subject, new ConfigUpdateRequest(config));
+      ConfigUpdateRequest request = new ConfigUpdateRequest(config);
+      schemaRegistry.checkProvenanceAlgorithmUpdate(subject, request);
+      return schemaRegistry.updateConfig(subject, request);
     } catch (OperationNotPermittedException e) {
       throw Errors.operationNotPermittedException(e.getMessage());
     } catch (SchemaRegistryStoreException e) {
@@ -575,6 +583,7 @@ public class LocalSchemaRegistryClient implements SchemaRegistryClient {
       subject = schemaRegistry.tenant() + TENANT_DELIMITER + subject;
     }
     try {
+      schemaRegistry.checkProvenanceAlgorithmDelete(subject);
       schemaRegistry.deleteSubjectConfig(subject);
     } catch (OperationNotPermittedException e) {
       throw Errors.operationNotPermittedException(e.getMessage());

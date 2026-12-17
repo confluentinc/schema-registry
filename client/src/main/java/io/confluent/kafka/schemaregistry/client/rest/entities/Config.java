@@ -39,6 +39,7 @@ public class Config {
   private String compatibilityLevel;
   private String compatibilityPolicy;
   private String compatibilityGroup;
+  private String provenanceAlgorithm;
   private Metadata defaultMetadata;
   private Metadata overrideMetadata;
   private RuleSet defaultRuleSet;
@@ -54,6 +55,7 @@ public class Config {
                 @JsonProperty("compatibilityLevel") String compatibilityLevel,
                 @JsonProperty("compatibilityPolicy") String compatibilityPolicy,
                 @JsonProperty("compatibilityGroup") String compatibilityGroup,
+                @JsonProperty("provenanceAlgorithm") String provenanceAlgorithm,
                 @JsonProperty("defaultMetadata") Metadata defaultMetadata,
                 @JsonProperty("overrideMetadata") Metadata overrideMetadata,
                 @JsonProperty("defaultRuleSet") RuleSet defaultRuleSet,
@@ -67,10 +69,29 @@ public class Config {
     this.compatibilityLevel = compatibilityLevel;
     this.compatibilityPolicy = compatibilityPolicy;
     this.compatibilityGroup = compatibilityGroup;
+    this.provenanceAlgorithm = provenanceAlgorithm;
     this.defaultMetadata = defaultMetadata;
     this.overrideMetadata = overrideMetadata;
     this.defaultRuleSet = defaultRuleSet;
     this.overrideRuleSet = overrideRuleSet;
+  }
+
+  public Config(String alias,
+                String aliasForDeks,
+                Boolean normalize,
+                Boolean validateFields,
+                Boolean validateNewSchemas,
+                Boolean validateRules,
+                String compatibilityLevel,
+                String compatibilityPolicy,
+                String compatibilityGroup,
+                Metadata defaultMetadata,
+                Metadata overrideMetadata,
+                RuleSet defaultRuleSet,
+                RuleSet overrideRuleSet) {
+    this(alias, aliasForDeks, normalize, validateFields, validateNewSchemas, validateRules,
+        compatibilityLevel, compatibilityPolicy, compatibilityGroup, null, defaultMetadata,
+        overrideMetadata, defaultRuleSet, overrideRuleSet);
   }
 
   public Config(@JsonProperty("alias") String alias,
@@ -112,6 +133,7 @@ public class Config {
     this.compatibilityLevel = request.getCompatibilityLevel();
     this.compatibilityPolicy = request.getCompatibilityPolicy();
     this.compatibilityGroup = request.getCompatibilityGroup();
+    this.provenanceAlgorithm = request.getProvenanceAlgorithm();
     this.defaultMetadata = request.getDefaultMetadata();
     this.overrideMetadata = request.getOverrideMetadata();
     this.defaultRuleSet = request.getDefaultRuleSet();
@@ -212,6 +234,22 @@ public class Config {
     this.compatibilityGroup = compatibilityGroup;
   }
 
+  @Schema(description = "Whether the subject's columns are tracked by provenance. Under a "
+      + "logical compatibilityPolicy, ENABLED pairs fields by provenance check id and allows "
+      + "deleting, renaming and reordering them. ENABLED may be set only on a subject, and once "
+      + "a subject with versions is ENABLED, it cannot be disabled.",
+      allowableValues = {"DISABLED", "ENABLED"},
+      example = "ENABLED")
+  @JsonProperty("provenanceAlgorithm")
+  public String getProvenanceAlgorithm() {
+    return this.provenanceAlgorithm;
+  }
+
+  @JsonProperty("provenanceAlgorithm")
+  public void setProvenanceAlgorithm(String provenanceAlgorithm) {
+    this.provenanceAlgorithm = provenanceAlgorithm;
+  }
+
   @JsonProperty("defaultMetadata")
   public Metadata getDefaultMetadata() {
     return this.defaultMetadata;
@@ -288,6 +326,9 @@ public class Config {
     String compatibilityGroup = subjectConfig.getCompatibilityGroup() != null
         ? subjectConfig.getCompatibilityGroup()
         : globalConfig.getCompatibilityGroup();
+    String provenanceAlgorithm = subjectConfig.getProvenanceAlgorithm() != null
+        ? subjectConfig.getProvenanceAlgorithm()
+        : globalConfig.getProvenanceAlgorithm();
     Metadata defaultMetadata = subjectConfig.getDefaultMetadata() != null
         ? subjectConfig.getDefaultMetadata()
         : globalConfig.getDefaultMetadata();
@@ -310,6 +351,7 @@ public class Config {
         compatibilityLevel,
         compatibilityPolicy,
         compatibilityGroup,
+        provenanceAlgorithm,
         defaultMetadata,
         overrideMetadata,
         defaultRuleSet,
@@ -335,6 +377,7 @@ public class Config {
         && Objects.equals(compatibilityLevel, config.compatibilityLevel)
         && Objects.equals(compatibilityPolicy, config.compatibilityPolicy)
         && Objects.equals(compatibilityGroup, config.compatibilityGroup)
+        && Objects.equals(provenanceAlgorithm, config.provenanceAlgorithm)
         && Objects.equals(defaultMetadata, config.defaultMetadata)
         && Objects.equals(overrideMetadata, config.overrideMetadata)
         && Objects.equals(defaultRuleSet, config.defaultRuleSet)
@@ -345,7 +388,7 @@ public class Config {
   public int hashCode() {
     return Objects.hash(alias, aliasForDeks, normalize, validateFields, validateNewSchemas,
         validateRules, compatibilityLevel, compatibilityPolicy, compatibilityGroup,
-        defaultMetadata, overrideMetadata, defaultRuleSet, overrideRuleSet);
+        provenanceAlgorithm, defaultMetadata, overrideMetadata, defaultRuleSet, overrideRuleSet);
   }
 
   @Override
@@ -360,6 +403,7 @@ public class Config {
         + ", compatibilityLevel='" + compatibilityLevel + '\''
         + ", compatibilityPolicy='" + compatibilityPolicy + '\''
         + ", compatibilityGroup='" + compatibilityGroup + '\''
+        + ", provenanceAlgorithm='" + provenanceAlgorithm + '\''
         + ", defaultMetadata=" + defaultMetadata
         + ", overrideMetadata=" + overrideMetadata
         + ", defaultRuleSet=" + defaultRuleSet
