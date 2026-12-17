@@ -114,6 +114,11 @@ class ProvenanceMockSchemaRegistryClientTest {
     // The short answer for a subject that is not ENABLED reads nothing, but still checks syntax.
     assertCode(422, 42202,
         () -> client.getProvenanceByVersion(SUBJECT, "1", "x", false, null, true));
+    // So does the policy, which only LOGICAL or LOGICAL_V3 may be.
+    assertCode(422, 42215,
+        () -> client.getProvenanceByVersion(SUBJECT, "1", "1", false, "STRICT", true));
+    assertThat(client.getProvenanceByVersion(SUBJECT, "1", "1", false, "LOGICAL", true)
+        .getProvenanceAlgorithm()).isEqualTo("DISABLED");
   }
 
   @Test

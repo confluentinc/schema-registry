@@ -16,6 +16,7 @@
 
 package io.confluent.kafka.schemaregistry.type.logical.provenance;
 
+import io.confluent.kafka.schemaregistry.CompatibilityPolicy;
 import io.confluent.kafka.schemaregistry.ParsedSchema;
 import io.confluent.kafka.schemaregistry.ParsedSchemaHolder;
 import io.confluent.kafka.schemaregistry.ProvenanceAlgorithm;
@@ -73,6 +74,7 @@ public class ProvenanceMockSchemaRegistryClient extends MockSchemaRegistryClient
   private static final int AMBIGUOUS_PROVENANCE = 42217;
   private static final int PROVENANCE_TOO_LARGE = 42218;
   private static final int PROVENANCE_RANGE_TOO_LONG = 42219;
+  private static final int INVALID_PROVENANCE_REQUEST = 42215;
   // As the registry, the codes for provenance that cannot be computed, answered ENABLED to a
   // question asked with ifEnabled; so is no latest version or no subject, asked about as latest.
   private static final Set<Integer> CANNOT_COMPUTE = new TreeSet<>(Arrays.asList(
@@ -285,6 +287,12 @@ public class ProvenanceMockSchemaRegistryClient extends MockSchemaRegistryClient
   public SchemaProvenance getProvenanceByVersion(String subject, String fromVersion,
       String toVersion, boolean includeInterior, String compatibilityPolicy, boolean ifEnabled)
       throws IOException, RestClientException {
+    // As the registry: an invalid policy is the request's mistake, before the setting is read.
+    if (compatibilityPolicy != null
+        && !CompatibilityPolicy.isLogical(CompatibilityPolicy.forName(compatibilityPolicy))) {
+      throw new RestClientException("compatibilityPolicy may only be LOGICAL or LOGICAL_V3, not "
+          + compatibilityPolicy + ".", 422, INVALID_PROVENANCE_REQUEST);
+    }
     String algorithm = provenanceAlgorithmOf(subject);
     if (ifEnabled && !ProvenanceAlgorithm.ENABLED.name.equals(algorithm)) {
       // As the registry: no versions read, but a malformed one is still rejected.
