@@ -17,9 +17,8 @@ package io.confluent.kafka.schemaregistry.rest;
 
 import io.confluent.kafka.schemaregistry.AbstractSchemaProvider;
 import io.confluent.kafka.schemaregistry.CompatibilityLevel;
+import io.confluent.kafka.schemaregistry.ProvenanceAlgorithm;
 import io.confluent.kafka.schemaregistry.SchemaProvider;
-import io.confluent.kafka.schemaregistry.storage.LogicalPolicyChecker;
-import io.confluent.kafka.schemaregistry.storage.ProvenancePolicyChecker.PairBy;
 import io.confluent.kafka.schemaregistry.utils.AppInfoParser;
 import io.confluent.kafka.schemaregistry.utils.EnumRecommender;
 import io.confluent.rest.metrics.RestMetricsContext;
@@ -199,10 +198,9 @@ public class SchemaRegistryConfig extends RestConfig {
   public static final String SCHEMA_VALIDATE_NEW_SCHEMAS_CONFIG = "schema.validate.new.schemas";
   public static final boolean SCHEMA_VALIDATE_NEW_SCHEMAS_DEFAULT = true;
 
-  public static final String SCHEMA_LOGICAL_CHECKS_CONFIG = "schema.logical.checks";
-
-  public static final String PROVENANCE_FIELD_PAIRING_CONFIG = "provenance.field.pairing";
-  public static final String PROVENANCE_FIELD_PAIRING_DEFAULT = PairBy.NAME.name();
+  public static final String SCHEMA_PROVENANCE_ALGORITHM_CONFIG = "schema.provenance.algorithm";
+  public static final String SCHEMA_PROVENANCE_ALGORITHM_DEFAULT =
+      ProvenanceAlgorithm.DISABLED.name().toLowerCase(Locale.ROOT);
 
   public static final String SCHEMA_REJECT_EMPTY_SUBJECT_CONFIG = "schema.reject.empty.subject";
   public static final boolean SCHEMA_REJECT_EMPTY_SUBJECT_DEFAULT = false;
@@ -474,14 +472,11 @@ public class SchemaRegistryConfig extends RestConfig {
       + "enabled or not. If enabled, it checks whether any top level fields conflict with the "
       + "reserved fields in metadata. It also checks for the presence of any field names "
       + "beginning with $$";
-  protected static final String LOGICAL_CHECKS_DOC = "Which compatibility checks "
-      + "compatibilityPolicy=LOGICAL or LOGICAL_V3 runs, as a comma-separated list of +CHECK to "
-      + "enable a check and -CHECK to disable it, e.g. -FIELD_DELETED. A check not listed keeps "
-      + "its default: every check is enabled.";
-  protected static final String PROVENANCE_FIELD_PAIRING_DOC = "How the provenance check of "
-      + "compatibilityPolicy=LOGICAL or LOGICAL_V3 pairs the fields of a version with those of the "
-      + "versions it is checked against: NAME pairs them by name, as without provenance, and "
-      + "CHECK_ID by provenance check id.";
+  protected static final String PROVENANCE_ALGORITHM_DOC = "The provenanceAlgorithm of a "
+      + "subject that sets none: disabled or enabled. Under compatibilityPolicy=LOGICAL or "
+      + "LOGICAL_V3, an enabled subject pairs fields by provenance check id and may delete, rename "
+      + "and reorder them. Once a subject with versions is enabled, it stays enabled, so do not "
+      + "change this back to disabled.";
   protected static final String VALIDATE_NEW_SCHEMAS_DOC = "Determines whether validation for new "
       + "schemas is enabled or not. If enabled, it validates both namespaces and defaults in Avro.";
   protected static final String REJECT_EMPTY_SUBJECT_DOC =
@@ -764,13 +759,9 @@ public class SchemaRegistryConfig extends RestConfig {
         SCHEMA_VALIDATE_NEW_SCHEMAS_DEFAULT,
         ConfigDef.Importance.LOW, VALIDATE_NEW_SCHEMAS_DOC
     )
-    .define(SCHEMA_LOGICAL_CHECKS_CONFIG, ConfigDef.Type.LIST, "",
-        new LogicalChecksValidator(),
-        ConfigDef.Importance.LOW, LOGICAL_CHECKS_DOC
-    )
-    .define(PROVENANCE_FIELD_PAIRING_CONFIG, ConfigDef.Type.STRING,
-        PROVENANCE_FIELD_PAIRING_DEFAULT, EnumRecommender.in(PairBy.values()),
-        ConfigDef.Importance.LOW, PROVENANCE_FIELD_PAIRING_DOC
+    .define(SCHEMA_PROVENANCE_ALGORITHM_CONFIG, ConfigDef.Type.STRING,
+        SCHEMA_PROVENANCE_ALGORITHM_DEFAULT, EnumRecommender.in(ProvenanceAlgorithm.values()),
+        ConfigDef.Importance.LOW, PROVENANCE_ALGORITHM_DOC
     )
     .define(SCHEMA_REJECT_EMPTY_SUBJECT_CONFIG, ConfigDef.Type.BOOLEAN,
         SCHEMA_REJECT_EMPTY_SUBJECT_DEFAULT,
@@ -1067,6 +1058,13 @@ public class SchemaRegistryConfig extends RestConfig {
     return compatibilityType;
   }
 
+  /**
+   * The provenanceAlgorithm of a subject that sets none.
+   */
+  public ProvenanceAlgorithm provenanceAlgorithm() {
+    return ProvenanceAlgorithm.forName(getString(SCHEMA_PROVENANCE_ALGORITHM_CONFIG));
+  }
+
   public void checkBootstrapServers() {
     boolean haveBootstrapServers = !getList(KAFKASTORE_BOOTSTRAP_SERVERS_CONFIG).isEmpty();
     if (!haveBootstrapServers) {
@@ -1195,22 +1193,5 @@ public class SchemaRegistryConfig extends RestConfig {
     context.setLabel(RESOURCE_LABEL_TYPE,  "schema_registry");
     context.setLabel(RESOURCE_LABEL_VERSION, AppInfoParser.getVersion());
     context.setLabel(RESOURCE_LABEL_COMMIT_ID, AppInfoParser.getCommitId());
-  }
-
-  private static class LogicalChecksValidator implements ConfigDef.Validator {
-    @Override
-    @SuppressWarnings("unchecked")
-    public void ensureValid(String name, Object value) {
-      try {
-        LogicalPolicyChecker.parseChecks((List<String>) value);
-      } catch (IllegalArgumentException e) {
-        throw new ConfigException(name, value, e.getMessage());
-      }
-    }
-
-    @Override
-    public String toString() {
-      return "+CHECK or -CHECK, comma-separated";
-    }
   }
 }
