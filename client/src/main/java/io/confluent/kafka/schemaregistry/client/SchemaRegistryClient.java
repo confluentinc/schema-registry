@@ -365,15 +365,14 @@ public interface SchemaRegistryClient extends Closeable, SchemaVersionFetcher {
    * As {@link #getProvenanceByVersion(String, String, String, boolean, String)}. The response
    * states the subject's provenanceAlgorithm; with {@code ifEnabled}, a subject whose
    * provenanceAlgorithm is not ENABLED gets only its name and provenanceAlgorithm, and no versions.
+   * A client that cannot pass {@code ifEnabled}, such as one wrapping another that implements only
+   * the forms without it, asks without it: the full answer states the setting too.
    */
   default SchemaProvenance getProvenanceByVersion(String subject, String fromVersion,
       String toVersion, boolean includeInterior, String compatibilityPolicy, boolean ifEnabled)
       throws IOException, RestClientException {
-    if (!ifEnabled) {
-      return getProvenanceByVersion(subject, fromVersion, toVersion, includeInterior,
-          compatibilityPolicy);
-    }
-    throw new UnsupportedOperationException();
+    return getProvenanceByVersion(subject, fromVersion, toVersion, includeInterior,
+        compatibilityPolicy);
   }
 
   /**

@@ -138,9 +138,41 @@ public class ClientProvenanceStrategyTest {
     assertThrows(ProvenanceRetriableException.class, () -> askAlgorithm(new IOException("down")));
     assertThrows(AuthorizationException.class,
         () -> askAlgorithm(new RestClientException("no", 403, 40301)));
-    // A client that cannot pass ifEnabled cannot say.
+    // A client without provenance cannot say.
     assertThrows(ProvenanceRejectedException.class, () -> new ClientProvenanceStrategy()
         .provenanceAlgorithm(new MockSchemaRegistryClient(), "s"));
+  }
+
+  @Test
+  public void aClientThatCannotPassIfEnabledAsksWithoutItAndReadsTheSetting() {
+    // As a client wrapping another does when it implements only the forms without ifEnabled.
+    SchemaProvenance full = new SchemaProvenance("s", Collections.emptyList());
+    full.setProvenanceAlgorithm("DISABLED");
+    WithoutIfEnabled client = new WithoutIfEnabled(full);
+    assertSame(ProvenanceAlgorithm.DISABLED,
+        new ClientProvenanceStrategy().provenanceAlgorithm(client, "s"));
+    assertEquals("latest..latest", client.asked);
+    // An answer that does not state it is still refused.
+    full.setProvenanceAlgorithm(null);
+    assertThrows(ProvenanceRejectedException.class,
+        () -> new ClientProvenanceStrategy().provenanceAlgorithm(client, "s"));
+  }
+
+  // Answers only the version form without ifEnabled.
+  private static final class WithoutIfEnabled extends MockSchemaRegistryClient {
+    private final SchemaProvenance answer;
+    String asked;
+
+    WithoutIfEnabled(SchemaProvenance answer) {
+      this.answer = answer;
+    }
+
+    @Override
+    public SchemaProvenance getProvenanceByVersion(String subject, String fromVersion,
+        String toVersion, boolean includeInterior) {
+      asked = fromVersion + ".." + toVersion;
+      return answer;
+    }
   }
 
   @Test
