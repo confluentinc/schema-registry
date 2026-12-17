@@ -3155,8 +3155,37 @@ public abstract class FieldEncryptionExecutorTest {
     assertEquals(EncryptionExecutor.Status.DECRYPTED.name(),
         meta.get(EncryptionExecutor.META_STATUS));
     assertEquals("kek1", meta.get(EncryptionExecutor.META_KEK_NAME));
+    // The default algorithm, as the rule names none.
+    assertEquals(DekFormat.AES256_GCM.name(), meta.get(EncryptionExecutor.META_DEK_ALGORITHM));
     assertFalse("errorMessage should be absent for DECRYPTED",
         meta.containsKey(EncryptionExecutor.META_ERROR_MESSAGE));
+  }
+
+  @Test
+  public void testRuleResultsDeterministicAlgorithm() throws Exception {
+    IndexedRecord avroRecord = createUserRecord();
+    AvroSchema avroSchema = new AvroSchema(createUserSchema());
+    Rule rule = new Rule("rule1", null, null, null,
+        FieldEncryptionExecutor.TYPE, ImmutableSortedSet.of("PII"),
+        null, null, null, null, false);
+    RuleSet ruleSet = new RuleSet(Collections.emptyList(), ImmutableList.of(rule));
+    Metadata metadata = getMetadata("kek1", DekFormat.AES256_SIV);
+    avroSchema = avroSchema.copy(metadata, ruleSet);
+    schemaRegistry.register(topic + "-value", avroSchema);
+
+    RecordHeaders headers = new RecordHeaders();
+    byte[] bytes = avroSerializer.serialize(topic, headers, avroRecord);
+
+    GenericContainerWithVersion wrapper =
+        avroDeserializer.deserializeWithSchema(topic, headers, bytes, null, true);
+    RuleResult rr = findEncryptRuleResult(wrapper);
+    assertNotNull(rr);
+    Map<String, String> meta = firstFieldEntry(rr).getValue();
+    assertEquals(EncryptionExecutor.Status.DECRYPTED.name(),
+        meta.get(EncryptionExecutor.META_STATUS));
+    assertEquals(DekFormat.AES256_SIV.name(), meta.get(EncryptionExecutor.META_DEK_ALGORITHM));
+    assertTrue(DekFormat.valueOf(meta.get(EncryptionExecutor.META_DEK_ALGORITHM))
+        .isDeterministic());
   }
 
   @Test
@@ -3192,6 +3221,7 @@ public abstract class FieldEncryptionExecutorTest {
     assertEquals(EncryptionExecutor.Status.PASSTHROUGH.name(),
         meta.get(EncryptionExecutor.META_STATUS));
     assertEquals("kek1", meta.get(EncryptionExecutor.META_KEK_NAME));
+    assertEquals(DekFormat.AES256_GCM.name(), meta.get(EncryptionExecutor.META_DEK_ALGORITHM));
   }
 
   @Test
@@ -3275,6 +3305,9 @@ public abstract class FieldEncryptionExecutorTest {
       assertEquals(EncryptionExecutor.Status.FAILED.name(),
           meta.get(EncryptionExecutor.META_STATUS));
       assertEquals("kek1", meta.get(EncryptionExecutor.META_KEK_NAME));
+      // Known from the rule even though the kek lookup failed.
+      assertEquals(DekFormat.AES256_GCM.name(),
+          meta.get(EncryptionExecutor.META_DEK_ALGORITHM));
       assertNotNull("expected the kek lookup failure to be reported",
           meta.get(EncryptionExecutor.META_ERROR_MESSAGE));
     }
