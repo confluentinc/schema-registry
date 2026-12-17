@@ -41,6 +41,7 @@ public class SchemaProvenance {
   private String subject;
   private List<ProvenanceVersion> versions;
   private List<Integer> missingVersions;
+  private String provenanceAlgorithm;
 
   @JsonCreator
   public SchemaProvenance(@JsonProperty("subject") String subject,
@@ -87,6 +88,22 @@ public class SchemaProvenance {
     this.missingVersions = missingVersions;
   }
 
+  @io.swagger.v3.oas.annotations.media.Schema(description = "The subject's effective "
+      + "provenanceAlgorithm, DISABLED or ENABLED, whatever its compatibilityPolicy. With "
+      + "ifEnabled, a subject that is not ENABLED gets only its name and this, as does an ENABLED "
+      + "subject whose provenance cannot be computed",
+      allowableValues = {"DISABLED", "ENABLED"},
+      example = "ENABLED")
+  @JsonProperty("provenanceAlgorithm")
+  public String getProvenanceAlgorithm() {
+    return provenanceAlgorithm;
+  }
+
+  @JsonProperty("provenanceAlgorithm")
+  public void setProvenanceAlgorithm(String provenanceAlgorithm) {
+    this.provenanceAlgorithm = provenanceAlgorithm;
+  }
+
   @Override
   public boolean equals(Object o) {
     if (this == o) {
@@ -98,17 +115,20 @@ public class SchemaProvenance {
     SchemaProvenance that = (SchemaProvenance) o;
     return Objects.equals(subject, that.subject)
         && Objects.equals(versions, that.versions)
-        && Objects.equals(missingVersions, that.missingVersions);
+        && Objects.equals(missingVersions, that.missingVersions)
+        && Objects.equals(provenanceAlgorithm, that.provenanceAlgorithm);
   }
 
   @Override
   public int hashCode() {
-    return Objects.hash(subject, versions, missingVersions);
+    return Objects.hash(subject, versions, missingVersions, provenanceAlgorithm);
   }
 
   @Override
   public String toString() {
     return "{subject=" + subject + ",versions=" + versions
-        + (missingVersions != null ? ",missingVersions=" + missingVersions : "") + "}";
+        + (missingVersions != null ? ",missingVersions=" + missingVersions : "")
+        + (provenanceAlgorithm != null ? ",provenanceAlgorithm=" + provenanceAlgorithm : "")
+        + "}";
   }
 }

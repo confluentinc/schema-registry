@@ -390,8 +390,8 @@ public final class LogicalPolicyChecker {
   }
 
   /**
-   * Resolves {@code schema.logical.checks} entries, each {@code +RULE} or {@code -RULE}, against
-   * {@link Rule#defaults()}: a rule not named keeps its default.
+   * Resolves entries, each {@code +RULE} or {@code -RULE}, against {@link Rule#defaults()}: a rule
+   * not named keeps its default.
    *
    * @throws IllegalArgumentException for an entry without a sign, an unknown rule, or a rule both
    *     enabled and disabled
