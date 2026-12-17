@@ -297,8 +297,7 @@ public class ProvenanceMockSchemaRegistryClient extends MockSchemaRegistryClient
           compatibilityPolicy);
     } catch (RestClientException e) {
       int code = e.getErrorCode();
-      boolean latest = "latest".equalsIgnoreCase(fromVersion)
-          && "latest".equalsIgnoreCase(toVersion);
+      boolean latest = isLatest(fromVersion) && isLatest(toVersion);
       boolean noLatest = latest && (code == VERSION_NOT_FOUND || code == SUBJECT_NOT_FOUND);
       if (ifEnabled && (CANNOT_COMPUTE.contains(code) || noLatest)) {
         return setting(subject, algorithm);
@@ -307,14 +306,20 @@ public class ProvenanceMockSchemaRegistryClient extends MockSchemaRegistryClient
     }
   }
 
+  // Whether version names the latest, as the registry reads it: latest or -1, spaces aside.
+  private static boolean isLatest(String version) {
+    return version != null
+        && ("latest".equalsIgnoreCase(version.trim()) || "-1".equals(version.trim()));
+  }
+
   // The version number named, as the registry checks it: latest, or a number from 1; -1 for latest.
   private static int requireVersionSyntax(String version) throws RestClientException {
-    if (version == null || "latest".equalsIgnoreCase(version) || "-1".equals(version)) {
+    if (version == null || isLatest(version)) {
       return -1;
     }
     int number;
     try {
-      number = Integer.parseInt(version);
+      number = Integer.parseInt(version.trim());
     } catch (NumberFormatException e) {
       number = 0;
     }
@@ -495,7 +500,7 @@ public class ProvenanceMockSchemaRegistryClient extends MockSchemaRegistryClient
   private static int named(List<SchemaMetadata> history, String version)
       throws RestClientException {
     OptionalInt resolved;
-    if ("latest".equalsIgnoreCase(version) || "-1".equals(version)) {
+    if (isLatest(version)) {
       resolved = ProvenanceHistory.latestVersion(history);
     } else {
       resolved = ProvenanceHistory.version(history, requireVersionSyntax(version));

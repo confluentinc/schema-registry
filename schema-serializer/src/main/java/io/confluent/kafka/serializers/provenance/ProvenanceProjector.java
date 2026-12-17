@@ -124,9 +124,9 @@ public final class ProvenanceProjector<T> {
   private final int pairsPerSubject;
   // The TTL of both with no TTL: a subject enabled must not be read by name for ever.
   static final int NO_TTL_DISABLED_SEC = 300;
-  // The subjects whose question just failed for now, read by their last answer meanwhile, so an
-  // outage costs one failed question per subject per BACKOFF_SEC, or the TTL if shorter.
-  private final Cache<String, Boolean> backingOff;
+  // The subjects whose question just failed, not asked again for BACKOFF_SEC, or the TTL if
+  // shorter: a failing registry costs one question per subject per back-off, not one per record.
+  private final Cache<String, BackOff> backingOff;
   static final int BACKOFF_SEC = 30;
   // One question at a time per subject, so those arriving together share its answer: a lock per
   // stripe of subjects, as many as there are stripes whatever the subjects read.
@@ -322,8 +322,9 @@ public final class ProvenanceProjector<T> {
    * about again, as every pair is after the TTL. A subject it cannot say about fails the record,
    * uncached, rather than be read as usual, as it may read by provenance; but while the registry
    * is unreachable, the pairs read under the last answer, not ENABLED, keep it for up to another
-   * TTL, asked about again once per back-off, and any other pair fails. A deserializer asks this
-   * before a check provenance alone makes.
+   * TTL, and any other pair fails. After any failure, but an interrupt, the subject is not asked
+   * about again until the back-off ends. A deserializer asks this before a check provenance alone
+   * makes.
    *
    * @throws SerializationException if the strategy could not say
    * @throws AuthenticationException if the request was not authenticated
@@ -339,8 +340,9 @@ public final class ProvenanceProjector<T> {
     if (seen != null && seen.getIfPresent(pair) != null) {
       return false;
     }
-    if (backingOff.getIfPresent(subject) != null) {
-      return lastAnswer(subject, pair, null);
+    BackOff backOff = backingOff.getIfPresent(subject);
+    if (backOff != null) {
+      return duringBackOff(subject, pair, backOff);
     }
     synchronized (questionLocks[Math.floorMod(subject.hashCode(), questionLocks.length)]) {
       // Answered while this one waited.
@@ -351,28 +353,36 @@ public final class ProvenanceProjector<T> {
       if (seen != null && seen.getIfPresent(pair) != null) {
         return false;
       }
-      if (backingOff.getIfPresent(subject) != null) {
-        return lastAnswer(subject, pair, null);
+      backOff = backingOff.getIfPresent(subject);
+      if (backOff != null) {
+        return duringBackOff(subject, pair, backOff);
       }
       ProvenanceAlgorithm algorithm;
       try {
         algorithm = strategy.provenanceAlgorithm(client, subject);
       } catch (AuthenticationException | AuthorizationException e) {
+        backingOff.put(subject, new BackOff(e, false));
         throw e;
       } catch (RuntimeException e) {
-        if (isTransient(e)) {
-          backingOff.put(subject, Boolean.TRUE);
+        // An interrupt is the thread's: it fails this record, and backs nothing off.
+        if (e instanceof InterruptException || e.getCause() instanceof InterruptedException) {
+          throw cannotLearn(subject, e);
+        }
+        boolean transientFailure = isTransient(e);
+        backingOff.put(subject, new BackOff(e, transientFailure));
+        if (transientFailure) {
           return lastAnswer(subject, pair, e);
         }
         throw cannotLearn(subject, e);
       } catch (Exception e) {
-        // A checked exception, as a strategy written without the contract may let through. An
-        // interrupt is the thread's, and fails the record rather than read it.
+        // A checked exception, as a strategy written without the contract may let through.
         if (e instanceof InterruptedException) {
           Thread.currentThread().interrupt();
+          throw cannotLearn(subject, e);
         }
-        if (e instanceof IOException || e instanceof TimeoutException) {
-          backingOff.put(subject, Boolean.TRUE);
+        boolean transientFailure = e instanceof IOException || e instanceof TimeoutException;
+        backingOff.put(subject, new BackOff(e, transientFailure));
+        if (transientFailure) {
           return lastAnswer(subject, pair, e);
         }
         throw cannotLearn(subject, e);
@@ -386,8 +396,10 @@ public final class ProvenanceProjector<T> {
         return true;
       }
       if (algorithm == null) {
-        throw new SerializationException("The provenance strategy did not say whether subject "
-            + subject + " reads by provenance");
+        SerializationException e = new SerializationException("The provenance strategy did not "
+            + "say whether subject " + subject + " reads by provenance");
+        backingOff.put(subject, new BackOff(e, false));
+        throw e;
       }
       // Answered afresh: every pair read under an earlier answer stands too, and the TTL starts
       // again.
@@ -413,6 +425,37 @@ public final class ProvenanceProjector<T> {
         : writerId.getId() != null ? writerId.getId() : writerId.getGuid();
     return Arrays.asList(written, writer != null ? writer.name() : null, reader,
         reader != null ? reader.name() : null, pin, derived);
+  }
+
+  // A question that just failed, which is not asked again until the back-off ends: whether it
+  // failed for now, so pairs read under the last answer still read by it, and why.
+  private static final class BackOff {
+    final Exception failure;
+    final boolean transientFailure;
+
+    BackOff(Exception failure, boolean transientFailure) {
+      this.failure = failure;
+      this.transientFailure = transientFailure;
+    }
+  }
+
+  /**
+   * Within the back-off, nothing is asked: after a failure for now, a pair read under the last
+   * answer reads by it and any other fails; after any other failure, every record fails as the
+   * question did.
+   */
+  private boolean duringBackOff(String subject, List<Object> pair, BackOff backOff) {
+    if (backOff.transientFailure) {
+      return lastAnswer(subject, pair, null);
+    }
+    Exception failure = backOff.failure;
+    if (failure instanceof AuthenticationException) {
+      throw new AuthenticationException(failure.getMessage(), failure);
+    }
+    if (failure instanceof AuthorizationException) {
+      throw new AuthorizationException(failure.getMessage(), failure);
+    }
+    throw cannotLearn(subject, failure);
   }
 
   /**

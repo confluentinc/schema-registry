@@ -77,11 +77,14 @@ public class RestApiProvenanceAlgorithmDefaultClusterTest {
     SchemaProvenance answer = provenance(client, subject, true);
     assertEquals("ENABLED", answer.getProvenanceAlgorithm());
     assertEquals(1, answer.getVersions().size());
-    // A subject that does not exist has the default's setting too, not a 404.
-    SchemaProvenance missing = client.getProvenanceByVersion(
-        RestService.DEFAULT_REQUEST_PROPERTIES, "missing", "latest", "latest", false, null, true);
-    assertEquals("ENABLED", missing.getProvenanceAlgorithm());
-    assertNull(missing.getVersions());
+    // A subject that does not exist has the default's setting too, not a 404, whichever way
+    // latest is named.
+    for (String latest : new String[] {"latest", "-1"}) {
+      SchemaProvenance missing = client.getProvenanceByVersion(
+          RestService.DEFAULT_REQUEST_PROPERTIES, "missing", latest, latest, false, null, true);
+      assertEquals("ENABLED", missing.getProvenanceAlgorithm());
+      assertNull(missing.getVersions());
+    }
 
     // Neither the subject, which has a version, nor a scope it inherits from may opt out.
     for (String scope : new String[] {subject, null, ":.__GLOBAL:"}) {

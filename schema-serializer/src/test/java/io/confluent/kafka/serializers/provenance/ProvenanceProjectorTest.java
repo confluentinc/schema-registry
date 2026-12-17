@@ -924,6 +924,52 @@ public class ProvenanceProjectorTest {
   }
 
   @Test
+  public void aFailureNotForNowIsAskedAboutOncePerBackOffAndNeverAnsweredStale() {
+    Answers answers = new Answers(ProvenanceAlgorithm.DISABLED);
+    FakeTicker ticker = new FakeTicker();
+    ProvenanceProjector<String> projector = registryProjector(answers, 300, ticker);
+    assertFalse(asks(projector, 1));
+
+    // An older registry, say: every record fails, but only one question per back-off is sent.
+    answers.failure = new ProvenanceRejectedException("predates");
+    assertThrows(SerializationException.class, () -> asks(projector, 2));
+    assertThrows(SerializationException.class, () -> asks(projector, 2));
+    assertEquals(2, answers.asked.get());
+    // A pair still answered fresh reads as answered.
+    assertFalse(asks(projector, 1));
+
+    // Past the TTL, a pair read before is not read by the last answer after such a failure.
+    ticker.advance(300);
+    assertThrows(SerializationException.class, () -> asks(projector, 1));
+    assertThrows(SerializationException.class, () -> asks(projector, 1));
+    assertEquals(3, answers.asked.get());
+    ticker.advance(ProvenanceProjector.BACKOFF_SEC);
+    assertThrows(SerializationException.class, () -> asks(projector, 1));
+    assertEquals(4, answers.asked.get());
+  }
+
+  @Test
+  public void anAuthFailureIsBackedOffAndKeepsItsType() {
+    Answers answers = new Answers(ProvenanceAlgorithm.DISABLED);
+    answers.failure = new AuthorizationException("no");
+    ProvenanceProjector<String> projector = registryProjector(answers, 300, new FakeTicker());
+    assertThrows(AuthorizationException.class, () -> asks(projector, 1));
+    assertThrows(AuthorizationException.class, () -> asks(projector, 1));
+    assertEquals(1, answers.asked.get());
+  }
+
+  @Test
+  public void anInterruptBacksNothingOff() {
+    Answers answers = new Answers(ProvenanceAlgorithm.DISABLED);
+    answers.failure = new ProvenanceRetriableException("stopped", new InterruptedException());
+    ProvenanceProjector<String> projector = registryProjector(answers, 300, new FakeTicker());
+    assertThrows(SerializationException.class, () -> asks(projector, 1));
+    answers.failure = null;
+    assertFalse(asks(projector, 1));
+    assertEquals(2, answers.asked.get());
+  }
+
+  @Test
   public void theLargestTtlIsAccepted() {
     // The outage grace is twice the TTL, which must not overflow.
     Answers answers = new Answers(ProvenanceAlgorithm.DISABLED);

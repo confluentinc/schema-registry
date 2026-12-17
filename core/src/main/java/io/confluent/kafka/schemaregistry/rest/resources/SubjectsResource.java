@@ -460,8 +460,7 @@ public class SubjectsResource {
           : ((RestConstraintViolationException) e).getErrorCode();
       // Asked about latest, a subject with no live version, or none at all, still has a setting:
       // the effective one, whatever the default.
-      boolean latest = "latest".equalsIgnoreCase(fromVersion)
-          && "latest".equalsIgnoreCase(toVersion);
+      boolean latest = isLatest(fromVersion) && isLatest(toVersion);
       boolean noLatest = latest && (errorCode == Errors.VERSION_NOT_FOUND_ERROR_CODE
           || errorCode == Errors.SUBJECT_NOT_FOUND_ERROR_CODE);
       if (ifEnabled && (CANNOT_COMPUTE.contains(errorCode) || noLatest)) {
@@ -479,6 +478,15 @@ public class SubjectsResource {
       Errors.INVALID_SCHEMA_ERROR_CODE, Errors.UNRESOLVABLE_REFERENCE_ERROR_CODE,
       Errors.AMBIGUOUS_PROVENANCE_ERROR_CODE, Errors.PROVENANCE_TOO_LARGE_ERROR_CODE,
       Errors.RECURSIVE_SCHEMA_ERROR_CODE));
+
+  // Whether version names the latest, in any form the registry takes: latest, or -1.
+  private static boolean isLatest(String version) {
+    try {
+      return version != null && new VersionId(version).isLatest();
+    } catch (InvalidVersionException e) {
+      return false;
+    }
+  }
 
   private static void requireVersionSyntax(String version) {
     if (version != null) {
