@@ -47,6 +47,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import org.apache.kafka.common.KafkaException;
@@ -367,9 +368,10 @@ public final class ProvenanceProjector<T> {
           throw cannotLearn(subject, e);
         }
         boolean transientFailure = isTransient(e);
-        backingOff.put(subject, new BackOff(e, transientFailure));
+        BackOff failed = new BackOff(e, transientFailure);
+        backingOff.put(subject, failed);
         if (transientFailure) {
-          return lastAnswer(subject, pair, e);
+          return lastAnswer(subject, pair, failed, e);
         }
         throw cannotLearn(subject, e);
       } catch (Exception e) {
@@ -379,9 +381,10 @@ public final class ProvenanceProjector<T> {
           throw cannotLearn(subject, e);
         }
         boolean transientFailure = e instanceof IOException || e instanceof TimeoutException;
-        backingOff.put(subject, new BackOff(e, transientFailure));
+        BackOff failed = new BackOff(e, transientFailure);
+        backingOff.put(subject, failed);
         if (transientFailure) {
-          return lastAnswer(subject, pair, e);
+          return lastAnswer(subject, pair, failed, e);
         }
         throw cannotLearn(subject, e);
       }
@@ -426,10 +429,12 @@ public final class ProvenanceProjector<T> {
   }
 
   // A question that just failed, which is not asked again until the back-off ends: whether it
-  // failed for now, so pairs read under the last answer still read by it, and why.
+  // failed for now, so pairs read under the last answer still read by it, why, and whether a read
+  // by the last answer has warned yet.
   private static final class BackOff {
     final Exception failure;
     final boolean transientFailure;
+    final AtomicBoolean warned = new AtomicBoolean();
 
     BackOff(Exception failure, boolean transientFailure) {
       this.failure = failure;
@@ -444,7 +449,7 @@ public final class ProvenanceProjector<T> {
    */
   private boolean duringBackOff(String subject, List<Object> pair, BackOff backOff) {
     if (backOff.transientFailure) {
-      return lastAnswer(subject, pair, null);
+      return lastAnswer(subject, pair, backOff, null);
     }
     Exception failure = backOff.failure;
     if (failure instanceof AuthenticationException) {
@@ -460,14 +465,16 @@ public final class ProvenanceProjector<T> {
    * With the registry unreachable, a pair read under the last answer, not ENABLED, is read by it;
    * any other fails the record, as it may be a version only provenance pairs.
    */
-  private boolean lastAnswer(String subject, List<Object> pair, Exception failure) {
+  private boolean lastAnswer(String subject, List<Object> pair, BackOff backOff,
+      Exception failure) {
     Cache<List<Object>, Boolean> last = lastDisabled.getIfPresent(subject);
     if (last != null && last.getIfPresent(pair) != null) {
-      if (failure != null) {
-        // Once per back-off: the question that failed starts it.
+      // Once per back-off: its first read by the last answer, whether or not the failed question
+      // was for such a pair.
+      if (backOff.warned.compareAndSet(false, true)) {
         log.warn("Could not learn whether subject {} reads by provenance; reading the writer and "
             + "reader versions read before by the last answer, not ENABLED, while Schema Registry "
-            + "is unreachable", subject, failure);
+            + "is unreachable", subject, backOff.failure);
       } else {
         log.debug("Reading subject {} as not ENABLED, as last answered", subject);
       }
