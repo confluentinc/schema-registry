@@ -6,8 +6,8 @@ Files: *
 Copyright: 2018 Confluent, Inc.
 License: Apache-2
 
-Files: core/*
-Copyright: 2015 Confluent, Inc.
+Files: dek-registry/*
+Copyright: 2022 Confluent, Inc.
 License: Confluent Community License
 
 License: Confluent Community License

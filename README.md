@@ -72,6 +72,9 @@ $ curl -X GET http://localhost:8081/subjects/Kafka-value/versions/1
 $ curl -X GET http://localhost:8081/subjects/Kafka-value/versions/latest
   {"subject":"Kafka-value","version":1,"id":1,"schema":"\"string\""}
 
+# Pretty-print the nested schema JSON (the schema field is an escaped string)
+$ curl -s http://localhost:8081/subjects/<topicname>-value/versions/latest | jq '.schema | fromjson'
+
 # Delete version 3 of the schema registered under subject "Kafka-value"
 $ curl -X DELETE http://localhost:8081/subjects/Kafka-value/versions/3
   3
@@ -192,18 +195,7 @@ Thanks for helping us to make Schema Registry even better!
 License
 -------
 
-The project is licensed under the [Confluent Community License](LICENSE-ConfluentCommunity), except for the
-modules listed below, which are under the [Apache 2.0 license](LICENSE-Apache):
-
-- All `client-*` and `client-encryption-*` modules: `client`, `client-encryption`, `client-encryption-tink`,
-  `client-encryption-aws`, `client-encryption-azure`, `client-encryption-gcp`,
-  `client-encryption-hcvault`, `client-encryption-alicloud`
-- All `avro-*` modules: `avro-types`, `avro-serializer`, `avro-data`, `avro-converter`, `avro-serde`
-- All serializer and serde modules: `schema-serializer`, `json-serializer`, `protobuf-serializer`,
-  `json-schema-serializer`, `protobuf-serde`, `json-schema-serde`
-- `schema-types`, `schema-rules`, `schema-converter`
-- `protobuf-types`
-- `dek-registry-client`
-- `maven-plugin`
+The project is licensed under the [Apache 2.0 license](LICENSE-Apache), except for the `dek-registry`
+module, which is under the [Confluent Community License](LICENSE-ConfluentCommunity).
 
 See LICENSE file in each subfolder for detailed license agreement.

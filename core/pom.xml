@@ -7,7 +7,7 @@
     <parent>
         <groupId>io.confluent</groupId>
         <artifactId>kafka-schema-registry-parent</artifactId>
-        <version>8.4.2-0</version>
+        <version>8.5.0-0</version>
     </parent>
 
     <artifactId>kafka-schema-registry</artifactId>
@@ -15,6 +15,16 @@
     <name>kafka-schema-registry</name>
 
     <dependencies>
+        <dependency>
+            <groupId>io.confluent</groupId>
+            <artifactId>kafka-schema-registry-backend</artifactId>
+            <version>${io.confluent.schema-registry.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>io.confluent</groupId>
+            <artifactId>kafka-schema-registry-rest-resources</artifactId>
+            <version>${io.confluent.schema-registry.version}</version>
+        </dependency>
         <dependency>
             <groupId>io.confluent</groupId>
             <artifactId>kafka-schema-registry-client</artifactId>
@@ -536,7 +546,7 @@
                             <exclude>src/test/java/io/confluent/kafka/serializers/protobuf/test/*.java</exclude>
                         </excludes>
                         <licenseHeader>
-                            <file>${maven.multiModuleProjectDirectory}/config/license-headers/ccl-header.txt</file>
+                            <file>${maven.multiModuleProjectDirectory}/config/license-headers/apache-header.txt</file>
                         </licenseHeader>
                     </java>
                 </configuration>

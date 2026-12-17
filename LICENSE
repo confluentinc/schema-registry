@@ -1,5 +1,4 @@
-The project is licensed under the Confluent Community License, except some 
-modules such as the client-* and avro-* libs, which are licensed under the 
-Apache 2.0 license.
+The project is licensed under the Apache 2.0 license, except for the
+dek-registry module, which is licensed under the Confluent Community License.
 
 See the LICENSE file in each subfolder for its respective license agreement.
