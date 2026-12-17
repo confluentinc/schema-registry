@@ -16,6 +16,7 @@
 
 package io.confluent.kafka.schemaregistry.rest;
 
+import io.confluent.kafka.schemaregistry.ProvenanceAlgorithm;
 import io.confluent.kafka.schemaregistry.exceptions.SchemaRegistryException;
 import io.confluent.kafka.schemaregistry.storage.AbstractSchemaRegistry;
 import io.confluent.kafka.schemaregistry.storage.SchemaRegistry;
@@ -214,43 +215,25 @@ public class SchemaRegistryConfigTest {
   }
 
   @Test
-  public void logicalChecksAcceptsSignedRuleNames() throws RestConfigException {
-    Properties props = new Properties();
-    props.setProperty(SchemaRegistryConfig.SCHEMA_LOGICAL_CHECKS_CONFIG,
-        "+FIELD_REORDERED, -FIELD_DELETED");
-    SchemaRegistryConfig config = new SchemaRegistryConfig(props);
-    assertEquals(Arrays.asList("+FIELD_REORDERED", "-FIELD_DELETED"),
-        config.getList(SchemaRegistryConfig.SCHEMA_LOGICAL_CHECKS_CONFIG));
-  }
-
-  @Test(expected = ConfigException.class)
-  public void logicalChecksRejectsAnUnknownRule() throws RestConfigException {
-    Properties props = new Properties();
-    props.setProperty(SchemaRegistryConfig.SCHEMA_LOGICAL_CHECKS_CONFIG, "-FIELD_DELETD");
-    new SchemaRegistryConfig(props);
-  }
-
-  @Test
-  public void provenanceFieldPairingDefaultsToName() throws RestConfigException {
+  public void provenanceAlgorithmDefaultsToDisabled() throws RestConfigException {
     SchemaRegistryConfig config = new SchemaRegistryConfig(new Properties());
-    assertEquals("NAME",
-        config.getString(SchemaRegistryConfig.PROVENANCE_FIELD_PAIRING_CONFIG));
+    assertEquals(ProvenanceAlgorithm.DISABLED, config.provenanceAlgorithm());
   }
 
   @Test
-  public void provenanceFieldPairingAcceptsEitherCase() throws RestConfigException {
-    for (String value : Arrays.asList("CHECK_ID", "check_id", "name")) {
+  public void provenanceAlgorithmAcceptsEitherCase() throws RestConfigException {
+    for (String value : Arrays.asList("ENABLED", "enabled")) {
       Properties props = new Properties();
-      props.setProperty(SchemaRegistryConfig.PROVENANCE_FIELD_PAIRING_CONFIG, value);
-      assertEquals(value, new SchemaRegistryConfig(props)
-          .getString(SchemaRegistryConfig.PROVENANCE_FIELD_PAIRING_CONFIG));
+      props.setProperty(SchemaRegistryConfig.SCHEMA_PROVENANCE_ALGORITHM_CONFIG, value);
+      assertEquals(ProvenanceAlgorithm.ENABLED,
+          new SchemaRegistryConfig(props).provenanceAlgorithm());
     }
   }
 
   @Test(expected = ConfigException.class)
-  public void provenanceFieldPairingRejectsAnUnknownValue() throws RestConfigException {
+  public void provenanceAlgorithmRejectsAnUnknownValue() throws RestConfigException {
     Properties props = new Properties();
-    props.setProperty(SchemaRegistryConfig.PROVENANCE_FIELD_PAIRING_CONFIG, "ID");
+    props.setProperty(SchemaRegistryConfig.SCHEMA_PROVENANCE_ALGORITHM_CONFIG, "on");
     new SchemaRegistryConfig(props);
   }
 }

@@ -49,6 +49,16 @@ public class ProvenanceAlgorithmConfigTest {
   }
 
   @Test
+  public void registryReadsByProvenanceAsTheRegistrySays() {
+    for (String value : new String[] {"registry", "REGISTRY"}) {
+      assertTrue(config(value).isProvenanceEnabled());
+      assertTrue(config(value).isProvenanceFromRegistry());
+    }
+    assertFalse(config("enabled").isProvenanceFromRegistry());
+    assertFalse(config("disabled").isProvenanceFromRegistry());
+  }
+
+  @Test
   public void provenanceIsDisabledByDefault() {
     AbstractKafkaSchemaSerDeConfig config = config(null);
     assertEquals("disabled",

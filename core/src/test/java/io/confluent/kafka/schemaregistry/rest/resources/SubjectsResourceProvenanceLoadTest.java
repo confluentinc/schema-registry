@@ -99,7 +99,7 @@ class SubjectsResourceProvenanceLoadTest {
     when(registry.getLatestVersion(SUBJECT)).thenReturn(schema(4));
 
     SchemaProvenance provenance =
-        resource.getProvenance(SUBJECT, null, "latest", 103, null, false, null);
+        resource.getProvenance(SUBJECT, null, "latest", 103, null, false, null, false);
 
     // Other subjects sharing the ID are never read.
     assertEquals(Arrays.asList(3, 4), versionsOf(provenance));
@@ -174,7 +174,7 @@ class SubjectsResourceProvenanceLoadTest {
         .thenReturn(Collections.emptyList());
 
     SchemaProvenance provenance =
-        resource.getProvenance(SUBJECT, "2", "4", null, null, true, "LOGICAL");
+        resource.getProvenance(SUBJECT, "2", "4", null, null, true, "LOGICAL", false);
 
     assertEquals(Collections.singletonList(3), provenance.getMissingVersions());
     assertTrue(provenance.getVersions().get(1).getCompatible());
@@ -187,7 +187,7 @@ class SubjectsResourceProvenanceLoadTest {
     when(registry.isLogicallyCompatibleByProvenance(eq(SUBJECT), anyInt(), anyInt()))
         .thenReturn(Collections.emptyList());
 
-    resource.getProvenance(SUBJECT, "2", "4", null, null, true, "LOGICAL");
+    resource.getProvenance(SUBJECT, "2", "4", null, null, true, "LOGICAL", false);
 
     verify(registry).isLogicallyCompatibleByProvenance(SUBJECT, 2, 1);
     verify(registry).isLogicallyCompatibleByProvenance(SUBJECT, 3, 2);
@@ -202,7 +202,7 @@ class SubjectsResourceProvenanceLoadTest {
     when(registry.isLogicallyCompatibleByProvenance(eq(SUBJECT), anyInt(), anyInt()))
         .thenReturn(Collections.emptyList());
 
-    resource.getProvenance(SUBJECT, "3", "4", null, null, false, "LOGICAL");
+    resource.getProvenance(SUBJECT, "3", "4", null, null, false, "LOGICAL", false);
 
     verify(registry).isLogicallyCompatibleByProvenance(SUBJECT, 3, 1);
     verify(registry).isLogicallyCompatibleByProvenance(SUBJECT, 4, 3);
@@ -219,7 +219,7 @@ class SubjectsResourceProvenanceLoadTest {
         .thenReturn(Collections.emptyList());
 
     List<ProvenanceVersion> flagged = resource
-        .getProvenance(SUBJECT, "2", "3", null, null, true, "LOGICAL").getVersions();
+        .getProvenance(SUBJECT, "2", "3", null, null, true, "LOGICAL", false).getVersions();
 
     assertTrue(flagged.get(0).getCompatible());
     assertFalse(flagged.get(1).getCompatible());
@@ -238,7 +238,7 @@ class SubjectsResourceProvenanceLoadTest {
   }
 
   private SchemaProvenance byVersion(String from, String to, boolean includeInterior) {
-    return resource.getProvenance(SUBJECT, from, to, null, null, includeInterior, null);
+    return resource.getProvenance(SUBJECT, from, to, null, null, includeInterior, null, false);
   }
 
   private void versions(int... numbers) throws Exception {

@@ -16,6 +16,7 @@
 
 package io.confluent.kafka.serializers.provenance.strategy;
 
+import io.confluent.kafka.schemaregistry.ProvenanceAlgorithm;
 import io.confluent.kafka.schemaregistry.client.SchemaRegistryClient;
 import io.confluent.kafka.schemaregistry.client.rest.entities.SchemaProvenance;
 import io.confluent.kafka.schemaregistry.client.rest.exceptions.RestClientException;
@@ -68,6 +69,35 @@ public class ClientProvenanceStrategy implements ProvenanceStrategy {
       throw new ProvenanceRejectedException(
           "The Schema Registry client cannot pin a reader to a version", e);
     }
+  }
+
+  /**
+   * Asks with {@code ifEnabled} about the latest version, the cheapest question the endpoint
+   * answers: a subject that is not ENABLED costs no provenance, and an ENABLED one whose
+   * provenance cannot be computed, as for a recursive schema, is answered ENABLED rather than with
+   * an error. Only an answer stating the setting counts: an error, or an answer without it, as a
+   * registry that predates it gives, says nothing about the subject.
+   */
+  @Override
+  public ProvenanceAlgorithm provenanceAlgorithm(SchemaRegistryClient client, String subject) {
+    SchemaProvenance answer;
+    try {
+      answer = client.getProvenanceByVersion(subject, "latest", "latest", false, null, true);
+    } catch (IOException e) {
+      throw new ProvenanceRetriableException("Could not reach Schema Registry", e);
+    } catch (RestClientException e) {
+      throw translate(e, "subject " + subject);
+    } catch (UnsupportedOperationException e) {
+      throw new ProvenanceRejectedException(
+          "The Schema Registry client cannot say whether a subject reads by provenance", e);
+    }
+    ProvenanceAlgorithm algorithm =
+        answer != null ? ProvenanceAlgorithm.forName(answer.getProvenanceAlgorithm()) : null;
+    if (algorithm == null) {
+      throw new ProvenanceRejectedException("Schema Registry did not say whether subject "
+          + subject + " reads by provenance; it may predate provenanceAlgorithm");
+    }
+    return algorithm;
   }
 
   /**
