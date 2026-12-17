@@ -187,7 +187,8 @@ public final class ProvenanceProjector<T> {
     this.fromRegistry = fromRegistry;
     int disabledTtl = cacheTtlSec >= 0 ? cacheTtlSec : NO_TTL_DISABLED_SEC;
     this.disabledSubjects = timedCache(cacheSize, disabledTtl, ticker);
-    this.lastDisabled = timedCache(cacheSize, 2 * disabledTtl, ticker);
+    // In long arithmetic: a TTL near Integer.MAX_VALUE doubled must not overflow.
+    this.lastDisabled = timedCache(cacheSize, 2L * disabledTtl, ticker);
     this.backingOff = timedCache(cacheSize, Math.min(disabledTtl, BACKOFF_SEC), ticker);
     for (int i = 0; i < questionLocks.length; i++) {
       questionLocks[i] = new Object();
@@ -248,7 +249,7 @@ public final class ProvenanceProjector<T> {
     return reader;
   }
 
-  private static <K, V> Cache<K, V> timedCache(int size, int ttlSec, Ticker ticker) {
+  private static <K, V> Cache<K, V> timedCache(int size, long ttlSec, Ticker ticker) {
     return CacheBuilder.newBuilder().maximumSize(size).ticker(ticker)
         .expireAfterWrite(ttlSec, TimeUnit.SECONDS).build();
   }

@@ -110,6 +110,9 @@ class ProvenanceMockSchemaRegistryClientTest {
     assertCode(422, 42202, () -> client.getProvenanceByVersion(SUBJECT, "-2", "1", false));
     assertCode(422, 42202, () -> client.getProvenanceToVersion(SUBJECT, v1, 0, false));
     assertCode(404, 40411, () -> client.getProvenanceById(SUBJECT, other, v1, false));
+    // The short answer for a subject that is not ENABLED reads nothing, but still checks syntax.
+    assertCode(422, 42202,
+        () -> client.getProvenanceByVersion(SUBJECT, "1", "x", false, null, true));
   }
 
   @Test

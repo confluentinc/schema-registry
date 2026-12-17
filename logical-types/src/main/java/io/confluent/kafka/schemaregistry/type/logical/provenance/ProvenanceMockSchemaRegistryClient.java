@@ -287,6 +287,9 @@ public class ProvenanceMockSchemaRegistryClient extends MockSchemaRegistryClient
       throws IOException, RestClientException {
     String algorithm = provenanceAlgorithmOf(subject);
     if (ifEnabled && !ProvenanceAlgorithm.ENABLED.name.equals(algorithm)) {
+      // As the registry: no versions read, but a malformed one is still rejected.
+      requireVersionSyntax(fromVersion);
+      requireVersionSyntax(toVersion);
       return setting(subject, algorithm);
     }
     try {
@@ -302,6 +305,24 @@ public class ProvenanceMockSchemaRegistryClient extends MockSchemaRegistryClient
       }
       throw e;
     }
+  }
+
+  // The version number named, as the registry checks it: latest, or a number from 1; -1 for latest.
+  private static int requireVersionSyntax(String version) throws RestClientException {
+    if (version == null || "latest".equalsIgnoreCase(version) || "-1".equals(version)) {
+      return -1;
+    }
+    int number;
+    try {
+      number = Integer.parseInt(version);
+    } catch (NumberFormatException e) {
+      number = 0;
+    }
+    if (number < 1) {
+      throw new RestClientException("The specified version '" + version
+          + "' is not a valid version id.", 422, INVALID_VERSION);
+    }
+    return number;
   }
 
   // Only the subject's name, as the registry names it, and its provenanceAlgorithm.
@@ -477,18 +498,7 @@ public class ProvenanceMockSchemaRegistryClient extends MockSchemaRegistryClient
     if ("latest".equalsIgnoreCase(version) || "-1".equals(version)) {
       resolved = ProvenanceHistory.latestVersion(history);
     } else {
-      int number;
-      try {
-        number = Integer.parseInt(version);
-      } catch (NumberFormatException e) {
-        throw new RestClientException("The specified version '" + version
-            + "' is not a valid version id.", 422, INVALID_VERSION);
-      }
-      if (number < 1) {
-        throw new RestClientException("The specified version '" + version
-            + "' is not a valid version id.", 422, INVALID_VERSION);
-      }
-      resolved = ProvenanceHistory.version(history, number);
+      resolved = ProvenanceHistory.version(history, requireVersionSyntax(version));
     }
     if (!resolved.isPresent()) {
       throw new RestClientException("Version " + version + " not found.", 404,

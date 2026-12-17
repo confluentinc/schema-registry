@@ -924,6 +924,15 @@ public class ProvenanceProjectorTest {
   }
 
   @Test
+  public void theLargestTtlIsAccepted() {
+    // The outage grace is twice the TTL, which must not overflow.
+    Answers answers = new Answers(ProvenanceAlgorithm.DISABLED);
+    ProvenanceProjector<String> projector =
+        registryProjector(answers, Integer.MAX_VALUE, new FakeTicker());
+    assertFalse(asks(projector, 1));
+  }
+
+  @Test
   public void aReaderPinnedToAnotherVersionIsANewPair() {
     // Equal schemas pinned to two versions: provenance may pair a record with each differently.
     Answers answers = new Answers(ProvenanceAlgorithm.DISABLED);

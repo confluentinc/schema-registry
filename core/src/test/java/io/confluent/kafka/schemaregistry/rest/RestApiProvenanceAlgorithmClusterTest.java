@@ -143,6 +143,9 @@ public class RestApiProvenanceAlgorithmClusterTest {
     assertEquals("disabled", stub.getSubject());
     assertEquals("DISABLED", stub.getProvenanceAlgorithm());
     assertNull(stub.getVersions());
+    // A malformed version is still the request's mistake.
+    assertErrorCode(42202, () -> client.getProvenanceByVersion(
+        RestService.DEFAULT_REQUEST_PROPERTIES, "disabled", "1", "x", false, null, true));
     // So does a subject that does not exist, asked about as latest.
     assertEquals("DISABLED", client.getProvenanceByVersion(RestService.DEFAULT_REQUEST_PROPERTIES,
         "missing", "latest", "latest", false, null, true).getProvenanceAlgorithm());

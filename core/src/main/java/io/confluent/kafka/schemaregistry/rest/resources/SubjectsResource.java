@@ -442,6 +442,9 @@ public class SubjectsResource {
       throw Errors.storeException(errorMessage, e);
     }
     if (ifEnabled && !ProvenanceAlgorithm.ENABLED.name.equals(algorithm)) {
+      // No reads, but a malformed version is still the request's mistake.
+      requireVersionSyntax(fromVersion);
+      requireVersionSyntax(toVersion);
       return setting(subject, algorithm);
     }
     try {
@@ -476,6 +479,16 @@ public class SubjectsResource {
       Errors.INVALID_SCHEMA_ERROR_CODE, Errors.UNRESOLVABLE_REFERENCE_ERROR_CODE,
       Errors.AMBIGUOUS_PROVENANCE_ERROR_CODE, Errors.PROVENANCE_TOO_LARGE_ERROR_CODE,
       Errors.RECURSIVE_SCHEMA_ERROR_CODE));
+
+  private static void requireVersionSyntax(String version) {
+    if (version != null) {
+      try {
+        new VersionId(version);
+      } catch (InvalidVersionException e) {
+        throw Errors.invalidVersionException(e.getMessage());
+      }
+    }
+  }
 
   // Only the subject's name and its provenanceAlgorithm.
   private static SchemaProvenance setting(String subject, String algorithm) {
