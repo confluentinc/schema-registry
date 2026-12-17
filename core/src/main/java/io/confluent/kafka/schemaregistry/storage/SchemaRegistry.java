@@ -17,6 +17,7 @@ package io.confluent.kafka.schemaregistry.storage;
 
 import io.confluent.kafka.schemaregistry.CompatibilityPolicy;
 import io.confluent.kafka.schemaregistry.ParsedSchema;
+import io.confluent.kafka.schemaregistry.ProvenanceAlgorithm;
 import io.confluent.kafka.schemaregistry.SchemaProvider;
 import io.confluent.kafka.schemaregistry.client.rest.RestService;
 
@@ -31,6 +32,7 @@ import java.io.IOException;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 
 import io.confluent.kafka.schemaregistry.client.SchemaVersionFetcher;
@@ -183,13 +185,104 @@ public interface SchemaRegistry extends SchemaVersionFetcher {
   }
 
   /**
+   * Rejects a config update that would set provenanceAlgorithm wrongly. ENABLED is for a subject
+   * only. Where a subject has versions, soft-deleted ones included, it cannot be turned off:
+   * DISABLED is refused where the effective value is ENABLED, and so is clearing an own ENABLED.
+   * A scope inheriting from this one keeps its effective value as this scope does.
+   */
+  default void checkProvenanceAlgorithmUpdate(String subject, ConfigUpdateRequest request)
+      throws SchemaRegistryStoreException, OperationNotPermittedException {
+    Optional<String> requested = request.getOptionalProvenanceAlgorithm();
+    if (requested == null) {
+      return;
+    }
+    ProvenanceAlgorithm algorithm = ProvenanceAlgorithm.forName(requested.orElse(null));
+    if (requested.isPresent() && algorithm == null) {
+      throw new OperationNotPermittedException("Invalid provenanceAlgorithm '"
+          + requested.get() + "'; valid values are DISABLED and ENABLED");
+    }
+    boolean isSubject = isSubjectScope(subject);
+    if (ProvenanceAlgorithm.isEnabled(algorithm)) {
+      if (!isSubject) {
+        throw new OperationNotPermittedException("provenanceAlgorithm may be ENABLED only on a "
+            + "subject, not on " + describeScope(subject));
+      }
+      return;
+    }
+    if (isSubject && !hasAnyVersion(subject)) {
+      return;
+    }
+    Config scoped = algorithm != null ? getConfigInScope(subject) : getConfig(subject);
+    if (scoped != null && ProvenanceAlgorithm.isEnabled(
+        ProvenanceAlgorithm.forName(scoped.getProvenanceAlgorithm()))) {
+      throw provenanceAlgorithmLocked(subject, isSubject);
+    }
+  }
+
+  /**
+   * Rejects deleting a config whose own provenanceAlgorithm is ENABLED, for a subject with
+   * versions. Hard-deleting a subject's last version still removes its config, with the subject.
+   */
+  default void checkProvenanceAlgorithmDelete(String subject)
+      throws SchemaRegistryStoreException, OperationNotPermittedException {
+    boolean isSubject = isSubjectScope(subject);
+    if (isSubject && !hasAnyVersion(subject)) {
+      return;
+    }
+    Config own = getConfig(subject);
+    if (own != null && ProvenanceAlgorithm.isEnabled(
+        ProvenanceAlgorithm.forName(own.getProvenanceAlgorithm()))) {
+      throw provenanceAlgorithmLocked(subject, isSubject);
+    }
+  }
+
+  // A subject's own config, as opposed to a context's, the global context's, a tenant's
+  // wildcard or the top level's.
+  private boolean isSubjectScope(String subject) {
+    return subject != null && !QualifiedSubject.isContext(tenant(), subject);
+  }
+
+  private boolean hasAnyVersion(String subject) throws SchemaRegistryStoreException {
+    try {
+      return getAllVersions(subject, LookupFilter.INCLUDE_DELETED).hasNext();
+    } catch (SchemaRegistryStoreException e) {
+      throw e;
+    } catch (SchemaRegistryException e) {
+      throw new SchemaRegistryStoreException("Failed to read the versions of " + subject, e);
+    }
+  }
+
+  private static String describeScope(String subject) {
+    return subject != null ? subject : "the top-level config";
+  }
+
+  private static OperationNotPermittedException provenanceAlgorithmLocked(String subject,
+      boolean isSubject) {
+    return new OperationNotPermittedException("provenanceAlgorithm is ENABLED for "
+        + (isSubject ? "subject " + subject + ", which has versions," : describeScope(subject))
+        + " and cannot be disabled or removed");
+  }
+
+  /**
    * Whether {@code version} of {@code subject} is a valid backward step from
    * {@code previousVersion}, the version just before it, soft-deleted or not, or 0 if none, under
    * compatibilityPolicy=LOGICAL with members paired by provenance check id, whatever the subject's
-   * config: the errors found, empty if none.
+   * config but its provenanceAlgorithm, which picks the checks: the errors found, empty if none.
    */
   default List<String> isLogicallyCompatibleByProvenance(String subject, int version,
       int previousVersion) throws SchemaRegistryException {
+    throw new UnsupportedOperationException();
+  }
+
+  /**
+   * As {@link #isLogicallyCompatibleByProvenance(String, int, int)}, under {@code policy}, one of
+   * the logical policies.
+   */
+  default List<String> isLogicallyCompatibleByProvenance(String subject, int version,
+      int previousVersion, CompatibilityPolicy policy) throws SchemaRegistryException {
+    if (policy == CompatibilityPolicy.LOGICAL) {
+      return isLogicallyCompatibleByProvenance(subject, version, previousVersion);
+    }
     throw new UnsupportedOperationException();
   }
 
