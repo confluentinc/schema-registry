@@ -16,6 +16,7 @@
 
 package io.confluent.kafka.schemaregistry.storage;
 
+import com.fasterxml.jackson.annotation.JsonCreator;
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonInclude.Include;
@@ -23,6 +24,7 @@ import com.fasterxml.jackson.annotation.JsonProperty;
 
 import io.confluent.kafka.schemaregistry.CompatibilityLevel;
 import io.confluent.kafka.schemaregistry.CompatibilityPolicy;
+import io.confluent.kafka.schemaregistry.ProvenanceAlgorithm;
 import io.confluent.kafka.schemaregistry.client.rest.entities.Config;
 import io.confluent.kafka.schemaregistry.client.rest.entities.requests.ConfigUpdateRequest;
 import java.util.Objects;
@@ -41,11 +43,13 @@ public class ConfigValue extends SubjectValue {
   private CompatibilityLevel compatibilityLevel;
   private CompatibilityPolicy compatibilityPolicy;
   private String compatibilityGroup;
+  private ProvenanceAlgorithm provenanceAlgorithm;
   private Metadata defaultMetadata;
   private Metadata overrideMetadata;
   private RuleSet defaultRuleSet;
   private RuleSet overrideRuleSet;
 
+  @JsonCreator
   public ConfigValue(@JsonProperty("subject") String subject,
                      @JsonProperty("alias") String alias,
                      @JsonProperty("aliasForDeks") String aliasForDeks,
@@ -56,6 +60,7 @@ public class ConfigValue extends SubjectValue {
                      @JsonProperty("compatibilityLevel") CompatibilityLevel compatibilityLevel,
                      @JsonProperty("compatibilityPolicy") CompatibilityPolicy compatibilityPolicy,
                      @JsonProperty("compatibilityGroup") String compatibilityGroup,
+                     @JsonProperty("provenanceAlgorithm") ProvenanceAlgorithm provenanceAlgorithm,
                      @JsonProperty("defaultMetadata") Metadata defaultMetadata,
                      @JsonProperty("overrideMetadata") Metadata overrideMetadata,
                      @JsonProperty("defaultRuleSet") RuleSet defaultRuleSet,
@@ -70,10 +75,30 @@ public class ConfigValue extends SubjectValue {
     this.compatibilityLevel = compatibilityLevel;
     this.compatibilityPolicy = compatibilityPolicy;
     this.compatibilityGroup = compatibilityGroup;
+    this.provenanceAlgorithm = provenanceAlgorithm;
     this.defaultMetadata = defaultMetadata;
     this.overrideMetadata = overrideMetadata;
     this.defaultRuleSet = defaultRuleSet;
     this.overrideRuleSet = overrideRuleSet;
+  }
+
+  public ConfigValue(String subject,
+                     String alias,
+                     String aliasForDeks,
+                     Boolean normalize,
+                     Boolean validateFields,
+                     Boolean validateNewSchemas,
+                     Boolean validateRules,
+                     CompatibilityLevel compatibilityLevel,
+                     CompatibilityPolicy compatibilityPolicy,
+                     String compatibilityGroup,
+                     Metadata defaultMetadata,
+                     Metadata overrideMetadata,
+                     RuleSet defaultRuleSet,
+                     RuleSet overrideRuleSet) {
+    this(subject, alias, aliasForDeks, normalize, validateFields, validateNewSchemas,
+        validateRules, compatibilityLevel, compatibilityPolicy, compatibilityGroup, null,
+        defaultMetadata, overrideMetadata, defaultRuleSet, overrideRuleSet);
   }
 
   public ConfigValue(String subject, Config configEntity) {
@@ -87,6 +112,7 @@ public class ConfigValue extends SubjectValue {
     this.compatibilityLevel = CompatibilityLevel.forName(configEntity.getCompatibilityLevel());
     this.compatibilityPolicy = CompatibilityPolicy.forName(configEntity.getCompatibilityPolicy());
     this.compatibilityGroup = configEntity.getCompatibilityGroup();
+    this.provenanceAlgorithm = provenanceAlgorithmNamed(configEntity.getProvenanceAlgorithm());
     io.confluent.kafka.schemaregistry.client.rest.entities.Metadata defaultMetadata =
         configEntity.getDefaultMetadata();
     this.defaultMetadata = defaultMetadata != null ? new Metadata(defaultMetadata) : null;
@@ -112,6 +138,7 @@ public class ConfigValue extends SubjectValue {
     this.compatibilityLevel = CompatibilityLevel.forName(configEntity.getCompatibilityLevel());
     this.compatibilityPolicy = CompatibilityPolicy.forName(configEntity.getCompatibilityPolicy());
     this.compatibilityGroup = configEntity.getCompatibilityGroup();
+    this.provenanceAlgorithm = provenanceAlgorithmNamed(configEntity.getProvenanceAlgorithm());
     io.confluent.kafka.schemaregistry.client.rest.entities.Metadata defaultMetadata =
         configEntity.getDefaultMetadata();
     this.defaultMetadata = defaultMetadata != null ? new Metadata(defaultMetadata) : null;
@@ -217,6 +244,16 @@ public class ConfigValue extends SubjectValue {
     this.compatibilityGroup = compatibilityGroup;
   }
 
+  @JsonProperty("provenanceAlgorithm")
+  public ProvenanceAlgorithm getProvenanceAlgorithm() {
+    return this.provenanceAlgorithm;
+  }
+
+  @JsonProperty("provenanceAlgorithm")
+  public void setProvenanceAlgorithm(ProvenanceAlgorithm provenanceAlgorithm) {
+    this.provenanceAlgorithm = provenanceAlgorithm;
+  }
+
   @JsonProperty("defaultMetadata")
   public Metadata getDefaultMetadata() {
     return this.defaultMetadata;
@@ -278,6 +315,7 @@ public class ConfigValue extends SubjectValue {
         && compatibilityLevel == that.compatibilityLevel
         && Objects.equals(compatibilityPolicy, that.compatibilityPolicy)
         && Objects.equals(compatibilityGroup, that.compatibilityGroup)
+        && provenanceAlgorithm == that.provenanceAlgorithm
         && Objects.equals(defaultMetadata, that.defaultMetadata)
         && Objects.equals(overrideMetadata, that.overrideMetadata)
         && Objects.equals(defaultRuleSet, that.defaultRuleSet)
@@ -289,7 +327,7 @@ public class ConfigValue extends SubjectValue {
     return Objects.hash(super.hashCode(), alias, aliasForDeks, normalize,
             validateFields, validateNewSchemas, validateRules,
             compatibilityLevel, compatibilityPolicy, compatibilityGroup,
-            defaultMetadata, overrideMetadata, defaultRuleSet,
+            provenanceAlgorithm, defaultMetadata, overrideMetadata, defaultRuleSet,
             overrideRuleSet);
   }
 
@@ -305,6 +343,7 @@ public class ConfigValue extends SubjectValue {
         + ", compatibilityLevel=" + compatibilityLevel
         + ", compatibilityPolicy='" + compatibilityPolicy + '\''
         + ", compatibilityGroup='" + compatibilityGroup + '\''
+        + ", provenanceAlgorithm=" + provenanceAlgorithm
         + ", defaultMetadata=" + defaultMetadata
         + ", overrideMetadata=" + overrideMetadata
         + ", defaultRuleSet=" + defaultRuleSet
@@ -328,11 +367,21 @@ public class ConfigValue extends SubjectValue {
         compatibilityLevel != null ? compatibilityLevel.name : null,
         compatibilityPolicy != null ? compatibilityPolicy.name : null,
         compatibilityGroup,
+        provenanceAlgorithm != null ? provenanceAlgorithm.name : null,
         defaultMetadata != null ? defaultMetadata.toMetadataEntity() : null,
         overrideMetadata != null ? overrideMetadata.toMetadataEntity() : null,
         defaultRuleSet != null ? defaultRuleSet.toRuleSetEntity() : null,
         overrideRuleSet != null ? overrideRuleSet.toRuleSetEntity() : null
     );
+  }
+
+  // Null for null, which clears the field; an unknown name must not clear it, as null would.
+  private static ProvenanceAlgorithm provenanceAlgorithmNamed(String name) {
+    ProvenanceAlgorithm algorithm = ProvenanceAlgorithm.forName(name);
+    if (name != null && algorithm == null) {
+      throw new IllegalArgumentException("Invalid provenanceAlgorithm '" + name + "'");
+    }
+    return algorithm;
   }
 
   public static ConfigValue update(
@@ -386,6 +435,9 @@ public class ConfigValue extends SubjectValue {
               : oldConfig.getCompatibilityPolicy(),
           newConfig.getOptionalCompatibilityGroup() != null
               ? newConfig.getCompatibilityGroup() : oldConfig.getCompatibilityGroup(),
+          newConfig.getOptionalProvenanceAlgorithm() != null
+              ? provenanceAlgorithmNamed(newConfig.getProvenanceAlgorithm())
+              : oldConfig.getProvenanceAlgorithm(),
           defaultMetadata,
           overrideMetadata,
           defaultRuleSet,

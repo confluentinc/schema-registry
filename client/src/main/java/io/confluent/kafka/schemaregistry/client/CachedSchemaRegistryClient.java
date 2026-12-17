@@ -1031,6 +1031,14 @@ public class CachedSchemaRegistryClient implements SchemaRegistryClient {
   }
 
   @Override
+  public SchemaProvenance getProvenanceByVersion(String subject, String fromVersion,
+      String toVersion, boolean includeInterior, String compatibilityPolicy, boolean ifEnabled)
+      throws IOException, RestClientException {
+    return restService.getProvenanceByVersion(RestService.DEFAULT_REQUEST_PROPERTIES, subject,
+        fromVersion, toVersion, includeInterior, compatibilityPolicy, ifEnabled);
+  }
+
+  @Override
   public SchemaProvenance getProvenanceToVersion(String subject, int fromId, int toVersion,
       boolean includeInterior)
       throws IOException, RestClientException {
