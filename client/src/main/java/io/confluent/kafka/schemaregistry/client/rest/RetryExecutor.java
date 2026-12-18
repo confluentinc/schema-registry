@@ -79,6 +79,7 @@ public class RetryExecutor {
 
   public <T> T retry(Callable<T> callable) throws RestClientException, IOException {
     for (int i = 0; i < maxRetries + 1; i++) {
+      Exception lastError;
       try {
         return callable.call();
       } catch (RestClientException e) {
@@ -95,20 +96,22 @@ public class RetryExecutor {
         }
         log.debug("Retriable error on attempt {}/{}, status {}: {}. Retrying...",
             i + 1, maxRetries + 1, e.getStatus(), e.getMessage());
+        lastError = e;
       } catch (IOException e) {
         if (i >= maxRetries) {
           throw e;
         }
+        lastError = e;
       } catch (Exception e) {
         throw (e instanceof RuntimeException) ? (RuntimeException) e : new RuntimeException(e);
       }
-      sleepBeforeRetry(i);
+      sleepBeforeRetry(i, lastError);
     }
     return null;
   }
 
-  private void sleepBeforeRetry(int attempt) {
-    long delayMs = computeDelayBeforeNextRetry(attempt).toMillis();
+  private void sleepBeforeRetry(int attempt, Throwable cause) {
+    long delayMs = computeDelayBeforeNextRetry(attempt, cause).toMillis();
     if (delayMs > 0) {
       try {
         Thread.sleep(delayMs);
@@ -118,11 +121,46 @@ public class RetryExecutor {
     }
   }
 
+  /**
+   * The delay before the next attempt. A {@code Retry-After} wait carried by the error replaces
+   * the usual backoff, plus up to 10% jitter so clients throttled together don't retry together.
+   * It never exceeds the maximum wait; a longer one is cut to within 10% below it.
+   */
+  protected Duration computeDelayBeforeNextRetry(int retriesAttempted, Throwable cause) {
+    Duration retryAfter = retryAfterOf(cause);
+    // Zero (also a past date, perhaps from clock skew) would retry at once with no jitter, so it
+    // gets the usual backoff; negative is possible only through the public constructor
+    if (retryAfter == null || retryAfter.isZero() || retryAfter.isNegative()) {
+      return computeDelayBeforeNextRetry(retriesAttempted);
+    }
+    long maxWaitMillis = maxWaitMs.toMillis();
+    // Compared as Durations: toMillis() overflows for a value as large as a server may send
+    if (retryAfter.compareTo(maxWaitMs) >= 0) {
+      // Jittered below the maximum, else every client cut to it would retry at the same instant
+      return Duration.ofMillis(maxWaitMillis - tenPercentJitter(maxWaitMillis));
+    }
+    long retryAfterMs = retryAfter.toMillis();
+    return Duration.ofMillis(
+        Math.min(retryAfterMs + tenPercentJitter(retryAfterMs), maxWaitMillis));
+  }
+
   protected Duration computeDelayBeforeNextRetry(int retriesAttempted) {
     int ceil = calculateExponentialDelay(retriesAttempted);
     // Use full jitter strategy for computing the next backoff delay.
     // see https://aws.amazon.com/blogs/architecture/exponential-backoff-and-jitter/
     return ceil == 0 ? Duration.ofMillis(0L) : Duration.ofMillis(random.nextInt(ceil) + 1L);
+  }
+
+  private static Duration retryAfterOf(Throwable cause) {
+    return cause instanceof RestClientException
+        ? ((RestClientException) cause).getRetryAfter()
+        : null;
+  }
+
+  private long tenPercentJitter(long delayMs) {
+    long maxJitterMs = delayMs / 10;
+    // Fits in an int: every delay passed is at most maxWaitMs, which came from an int
+    return maxJitterMs <= 0 ? 0 : random.nextInt((int) maxJitterMs + 1);
   }
 
   protected int calculateExponentialDelay(int retriesAttempted) {
