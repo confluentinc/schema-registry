@@ -20,6 +20,7 @@ import io.confluent.kafka.schemaregistry.AbstractSchemaProvider;
 import io.confluent.kafka.schemaregistry.ParsedSchema;
 import io.confluent.kafka.schemaregistry.avro.AvroSchemaProvider;
 import io.confluent.kafka.schemaregistry.client.rest.entities.Association;
+import io.confluent.kafka.schemaregistry.client.rest.entities.Config;
 import io.confluent.kafka.schemaregistry.client.rest.entities.LifecyclePolicy;
 import io.confluent.kafka.schemaregistry.utils.QualifiedSubject;
 import io.confluent.kafka.schemaregistry.client.rest.entities.Metadata;
@@ -29,6 +30,7 @@ import io.confluent.kafka.schemaregistry.client.rest.entities.RuleMode;
 import io.confluent.kafka.schemaregistry.client.rest.entities.RuleSet;
 import io.confluent.kafka.schemaregistry.client.rest.entities.Schema;
 import io.confluent.kafka.schemaregistry.client.rest.entities.SchemaEntity;
+import io.confluent.kafka.schemaregistry.client.rest.entities.SchemaProvenance;
 import io.confluent.kafka.schemaregistry.client.rest.entities.SchemaReference;
 import io.confluent.kafka.schemaregistry.client.rest.entities.requests.AssociationCreateOrUpdateInfo;
 import io.confluent.kafka.schemaregistry.avro.AvroSchema;
@@ -1387,5 +1389,44 @@ public class MockSchemaRegistryClientTest {
       assertEquals(v1, mock.getSchemaMetadata("s", 1).getId());
       assertEquals(v1, (int) mock.getByVersion("s", 1, false).getId());
       assertEquals(v2, mock.getSchemaMetadata("s", 2).getId());
+    }
+
+    @Test
+    public void testASubjectThatIsNotEnabledIsSaidNotToReadByProvenance() throws Exception {
+      // What a deserializer asks under provenance.algorithm=registry.
+      SchemaProvenance answer = client.getProvenanceByVersion(
+          defaultValueSubject, "latest", "latest", false, null, true);
+      assertEquals(defaultValueSubject, answer.getSubject());
+      assertEquals("DISABLED", answer.getProvenanceAlgorithm());
+      assertNull(answer.getVersions());
+
+      // A subject's own setting is taken before the default config's.
+      Config enabled = new Config();
+      enabled.setProvenanceAlgorithm("ENABLED");
+      client.updateConfig(null, enabled);
+      Config disabled = new Config();
+      disabled.setProvenanceAlgorithm("DISABLED");
+      client.updateConfig(defaultValueSubject, disabled);
+      assertEquals("DISABLED", client.getProvenanceByVersion(
+          defaultValueSubject, "latest", "latest", false, null, true).getProvenanceAlgorithm());
+    }
+
+    @Test
+    public void testProvenanceItselfIsNotComputed() throws Exception {
+      // Asked without ifEnabled.
+      assertThrows(UnsupportedOperationException.class, () -> client.getProvenanceByVersion(
+          defaultValueSubject, "latest", "latest", false, null, false));
+
+      // An ENABLED subject is read by provenance, which this mock cannot compute.
+      Config enabled = new Config();
+      enabled.setProvenanceAlgorithm("ENABLED");
+      client.updateConfig(defaultValueSubject, enabled);
+      assertThrows(UnsupportedOperationException.class, () -> client.getProvenanceByVersion(
+          defaultValueSubject, "latest", "latest", false, null, true));
+
+      // As is a subject that sets none, where the default config says ENABLED.
+      client.updateConfig(null, enabled);
+      assertThrows(UnsupportedOperationException.class, () -> client.getProvenanceByVersion(
+          "other-value", "latest", "latest", false, null, true));
     }
 }
