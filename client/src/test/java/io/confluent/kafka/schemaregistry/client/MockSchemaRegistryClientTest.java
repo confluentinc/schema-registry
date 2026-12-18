@@ -1525,4 +1525,27 @@ public class MockSchemaRegistryClientTest {
       assertEquals("DISABLED", client.getProvenanceByVersion(
           ":.a:s", "latest", "latest", false, null, true).getProvenanceAlgorithm());
     }
+
+    @Test
+    public void testAProvenanceAlgorithmIsFoundUnderAnySpellingOfItsScope() throws Exception {
+      Config enabled = new Config();
+      enabled.setProvenanceAlgorithm("ENABLED");
+
+      // As the registry takes them: :.:s is s, either way round.
+      client.updateConfig(":.:s", enabled);
+      assertThrows(UnsupportedOperationException.class, () -> client.getProvenanceByVersion(
+          "s", "latest", "latest", false, null, true));
+      client.updateConfig("t", enabled);
+      assertThrows(UnsupportedOperationException.class, () -> client.getProvenanceByVersion(
+          ":.:t", "latest", "latest", false, null, true));
+
+      // And :.a is the context :.a:.
+      client.updateConfig(":.a", enabled);
+      assertThrows(UnsupportedOperationException.class, () -> client.getProvenanceByVersion(
+          ":.a:u", "latest", "latest", false, null, true));
+
+      // Another subject is still not ENABLED.
+      assertEquals("DISABLED", client.getProvenanceByVersion(
+          "v", "latest", "latest", false, null, true).getProvenanceAlgorithm());
+    }
 }

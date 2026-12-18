@@ -1142,13 +1142,7 @@ public class MockSchemaRegistryClient implements SchemaRegistryClient {
    * then the global context's.
    */
   protected String provenanceAlgorithmOf(String subject) {
-    String algorithm = null;
-    if (subject != null) {
-      algorithm = provenanceSettingOf(subject);
-      if (algorithm == null) {
-        algorithm = provenanceSettingOf(QualifiedSubject.normalize(DEFAULT_TENANT, subject));
-      }
-    }
+    String algorithm = subject != null ? provenanceSettingOf(subject) : null;
     if (algorithm == null) {
       QualifiedSubject qs = QualifiedSubject.create(DEFAULT_TENANT, subject);
       if (qs == null || QualifiedSubject.DEFAULT_CONTEXT.equals(qs.getContext())) {
@@ -1166,9 +1160,27 @@ public class MockSchemaRegistryClient implements SchemaRegistryClient {
         ? ProvenanceAlgorithm.ENABLED.name : ProvenanceAlgorithm.DISABLED.name;
   }
 
+  // The setting of the config kept for a scope, under any spelling of it: configs are kept as
+  // given, where the registry takes :.:s for s and :.a for :.a:. The scope's own spelling is
+  // taken first, and ENABLED before DISABLED where other spellings differ.
   private String provenanceSettingOf(String scope) {
-    Config config = configCache.get(scope);
-    return config != null ? config.getProvenanceAlgorithm() : null;
+    Config exact = configCache.get(scope);
+    if (exact != null && exact.getProvenanceAlgorithm() != null) {
+      return exact.getProvenanceAlgorithm();
+    }
+    String normalized = QualifiedSubject.normalize(DEFAULT_TENANT, scope);
+    String found = null;
+    for (Map.Entry<String, Config> kept : configCache.entrySet()) {
+      String algorithm = kept.getValue().getProvenanceAlgorithm();
+      if (algorithm != null && normalized != null
+          && normalized.equals(QualifiedSubject.normalize(DEFAULT_TENANT, kept.getKey()))) {
+        if (ProvenanceAlgorithm.isEnabled(ProvenanceAlgorithm.forName(algorithm))) {
+          return algorithm;
+        }
+        found = algorithm;
+      }
+    }
+    return found;
   }
 
   @Override
