@@ -16,14 +16,12 @@
 
 package io.confluent.kafka.schemaregistry.type.logical.provenance;
 
-import io.confluent.kafka.schemaregistry.CompatibilityPolicy;
 import io.confluent.kafka.schemaregistry.ParsedSchema;
 import io.confluent.kafka.schemaregistry.ParsedSchemaHolder;
 import io.confluent.kafka.schemaregistry.ProvenanceAlgorithm;
 import io.confluent.kafka.schemaregistry.SchemaProvider;
 import io.confluent.kafka.schemaregistry.client.MockSchemaRegistryClient;
 import io.confluent.kafka.schemaregistry.client.SchemaMetadata;
-import io.confluent.kafka.schemaregistry.client.rest.entities.Config;
 import io.confluent.kafka.schemaregistry.client.rest.entities.Schema;
 import io.confluent.kafka.schemaregistry.client.rest.entities.SchemaProvenance;
 import io.confluent.kafka.schemaregistry.client.rest.entities.requests.RegisterSchemaResponse;
@@ -68,13 +66,11 @@ public class ProvenanceMockSchemaRegistryClient extends MockSchemaRegistryClient
   private static final int VERSION_NOT_FOUND = 40402;
   private static final int SCHEMA_ID_NOT_IN_SUBJECT = 40411;
   private static final int INVALID_SCHEMA = 42201;
-  private static final int INVALID_VERSION = 42202;
   private static final int RECURSIVE_SCHEMA = 42220;
   private static final int UNRESOLVABLE_REFERENCE = 42214;
   private static final int AMBIGUOUS_PROVENANCE = 42217;
   private static final int PROVENANCE_TOO_LARGE = 42218;
   private static final int PROVENANCE_RANGE_TOO_LONG = 42219;
-  private static final int INVALID_PROVENANCE_REQUEST = 42215;
   // As the registry, the codes for provenance that cannot be computed, answered ENABLED to a
   // question asked with ifEnabled; so is no latest version or no subject, asked about as latest.
   private static final Set<Integer> CANNOT_COMPUTE = new TreeSet<>(Arrays.asList(
@@ -288,11 +284,7 @@ public class ProvenanceMockSchemaRegistryClient extends MockSchemaRegistryClient
       String toVersion, boolean includeInterior, String compatibilityPolicy, boolean ifEnabled)
       throws IOException, RestClientException {
     // As the registry: an invalid policy is the request's mistake, before the setting is read.
-    if (compatibilityPolicy != null
-        && !CompatibilityPolicy.isLogical(CompatibilityPolicy.forName(compatibilityPolicy))) {
-      throw new RestClientException("compatibilityPolicy may only be LOGICAL or LOGICAL_V3, not "
-          + compatibilityPolicy + ".", 422, INVALID_PROVENANCE_REQUEST);
-    }
+    requireLogicalPolicy(compatibilityPolicy);
     String algorithm = provenanceAlgorithmOf(subject);
     if (ifEnabled && !ProvenanceAlgorithm.ENABLED.name.equals(algorithm)) {
       // As the registry: no versions read, but a malformed one is still rejected.
@@ -320,24 +312,6 @@ public class ProvenanceMockSchemaRegistryClient extends MockSchemaRegistryClient
         && ("latest".equalsIgnoreCase(version.trim()) || "-1".equals(version.trim()));
   }
 
-  // The version number named, as the registry checks it: latest, or a number from 1; -1 for latest.
-  private static int requireVersionSyntax(String version) throws RestClientException {
-    if (version == null || isLatest(version)) {
-      return -1;
-    }
-    int number;
-    try {
-      number = Integer.parseInt(version.trim());
-    } catch (NumberFormatException e) {
-      number = 0;
-    }
-    if (number < 1) {
-      throw new RestClientException("The specified version '" + version
-          + "' is not a valid version id.", 422, INVALID_VERSION);
-    }
-    return number;
-  }
-
   // Only the subject's name, as the registry names it, and its provenanceAlgorithm.
   private static SchemaProvenance setting(String subject, String algorithm) throws IOException {
     SchemaProvenance setting = new SchemaProvenance(
@@ -360,25 +334,6 @@ public class ProvenanceMockSchemaRegistryClient extends MockSchemaRegistryClient
   private SchemaProvenance withAlgorithm(SchemaProvenance provenance, String subject) {
     provenance.setProvenanceAlgorithm(provenanceAlgorithmOf(subject));
     return provenance;
-  }
-
-  // ENABLED when the subject's own config, else the default config, says so; else DISABLED.
-  private String provenanceAlgorithmOf(String subject) {
-    String algorithm = null;
-    for (String scope : new String[] {subject,
-        QualifiedSubject.normalize(QualifiedSubject.DEFAULT_TENANT, subject), null}) {
-      try {
-        Config config = getConfig(scope);
-        algorithm = config != null ? config.getProvenanceAlgorithm() : null;
-      } catch (IOException | RestClientException e) {
-        // No config of its own.
-      }
-      if (algorithm != null) {
-        break;
-      }
-    }
-    return ProvenanceAlgorithm.isEnabled(ProvenanceAlgorithm.forName(algorithm))
-        ? ProvenanceAlgorithm.ENABLED.name : ProvenanceAlgorithm.DISABLED.name;
   }
 
   // The subject's history as the registry names it, without the default context's prefix; else as
