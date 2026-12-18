@@ -122,6 +122,17 @@ class ProvenanceMockSchemaRegistryClientTest {
   }
 
   @Test
+  void aSubjectTakesItsContextsSettingAsInTheRegistry() throws Exception {
+    Config enabled = new Config();
+    enabled.setProvenanceAlgorithm("ENABLED");
+    client.updateConfig(":.a:", enabled);
+    assertThat(client.getProvenanceByVersion(":.a:nope", "latest", "latest", false, null, true)
+        .getProvenanceAlgorithm()).isEqualTo("ENABLED");
+    assertThat(client.getProvenanceByVersion("nope", "latest", "latest", false, null, true)
+        .getProvenanceAlgorithm()).isEqualTo("DISABLED");
+  }
+
+  @Test
   void aSubjectWithoutVersionsAskedAboutAsLatestInAnyFormStatesItsSetting() throws Exception {
     Config enabled = new Config();
     enabled.setProvenanceAlgorithm("ENABLED");
