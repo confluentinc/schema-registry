@@ -54,6 +54,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import io.confluent.kafka.schemaregistry.CompatibilityLevel;
+import io.confluent.kafka.schemaregistry.CompatibilityPolicy;
 import io.confluent.kafka.schemaregistry.ParsedSchema;
 import io.confluent.kafka.schemaregistry.SchemaProvider;
 import io.confluent.kafka.schemaregistry.avro.AvroSchema;
@@ -1066,7 +1067,8 @@ public class MockSchemaRegistryClient implements SchemaRegistryClient {
   }
 
   /**
-   * Answers the question asked with {@code ifEnabled} for a subject whose provenanceAlgorithm, its
+   * Asks the forms without {@code ifEnabled} first, which a subclass may answer. Where none does,
+   * answers the question asked with {@code ifEnabled} for a subject whose provenanceAlgorithm, its
    * own or the default config's, is not ENABLED: its name and that setting, as the registry
    * answers without computing provenance. This mock cannot compute provenance, so any other
    * request is unsupported; ProvenanceMockSchemaRegistryClient, in logical-types, answers those.
@@ -1075,14 +1077,52 @@ public class MockSchemaRegistryClient implements SchemaRegistryClient {
   public SchemaProvenance getProvenanceByVersion(String subject, String fromVersion,
       String toVersion, boolean includeInterior, String compatibilityPolicy, boolean ifEnabled)
       throws IOException, RestClientException {
-    if (!ifEnabled || provenanceEnabled(subject)) {
+    try {
+      return getProvenanceByVersion(subject, fromVersion, toVersion, includeInterior,
+          compatibilityPolicy);
+    } catch (UnsupportedOperationException e) {
+      if (!ifEnabled) {
+        throw e;
+      }
+    }
+    // As the registry: an invalid policy is the request's mistake, before the setting is read.
+    if (compatibilityPolicy != null
+        && !CompatibilityPolicy.isLogical(CompatibilityPolicy.forName(compatibilityPolicy))) {
+      throw new RestClientException("compatibilityPolicy may only be LOGICAL or LOGICAL_V3, not "
+          + compatibilityPolicy + ".", 422, 42215);
+    }
+    if (provenanceEnabled(subject)) {
       throw new UnsupportedOperationException("MockSchemaRegistryClient does not compute "
           + "provenance; ProvenanceMockSchemaRegistryClient does");
     }
+    // As the registry: no versions are read, but a malformed one is still rejected.
+    requireVersionSyntax(fromVersion);
+    requireVersionSyntax(toVersion);
     SchemaProvenance setting = new SchemaProvenance(
         QualifiedSubject.normalize(DEFAULT_TENANT, subject), null);
     setting.setProvenanceAlgorithm(ProvenanceAlgorithm.DISABLED.name);
     return setting;
+  }
+
+  // A version as the registry checks it: latest, -1, or a number from 1.
+  private static void requireVersionSyntax(String version) throws RestClientException {
+    if (version == null) {
+      return;
+    }
+    String trimmed = version.trim();
+    if ("latest".equalsIgnoreCase(trimmed) || "-1".equals(trimmed)) {
+      return;
+    }
+    int number;
+    try {
+      number = Integer.parseInt(trimmed);
+    } catch (NumberFormatException e) {
+      number = 0;
+    }
+    if (number < 1) {
+      throw new RestClientException("The specified version '" + version
+          + "' is not a valid version id.", 422, 42202);
+    }
   }
 
   // Whether the subject's own config, else the default config, says ENABLED.

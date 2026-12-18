@@ -1429,4 +1429,38 @@ public class MockSchemaRegistryClientTest {
       assertThrows(UnsupportedOperationException.class, () -> client.getProvenanceByVersion(
           "other-value", "latest", "latest", false, null, true));
     }
+
+    @Test
+    public void testAMalformedProvenanceRequestIsRejectedAsTheRegistryRejectsIt()
+        throws Exception {
+      assertEquals(42202, assertThrows(RestClientException.class,
+          () -> client.getProvenanceByVersion(defaultValueSubject, "1", "x", false, null, true))
+          .getErrorCode());
+      assertEquals(42202, assertThrows(RestClientException.class,
+          () -> client.getProvenanceByVersion(defaultValueSubject, "0", "latest", false, null, true))
+          .getErrorCode());
+      assertEquals(42215, assertThrows(RestClientException.class,
+          () -> client.getProvenanceByVersion(
+              defaultValueSubject, "latest", "latest", false, "STRICT", true))
+          .getErrorCode());
+
+      // A version number, and a logical policy, are taken.
+      assertEquals("DISABLED", client.getProvenanceByVersion(
+          defaultValueSubject, "1", "2", false, "LOGICAL", true).getProvenanceAlgorithm());
+    }
+
+    @Test
+    public void testASubclassAnsweringTheFormWithoutIfEnabledIsAsked() throws Exception {
+      SchemaProvenance full = new SchemaProvenance(defaultValueSubject, Collections.emptyList());
+      full.setProvenanceAlgorithm("ENABLED");
+      SchemaRegistryClient subclass = new MockSchemaRegistryClient() {
+        @Override
+        public SchemaProvenance getProvenanceByVersion(String subject, String fromVersion,
+            String toVersion, boolean includeInterior) {
+          return full;
+        }
+      };
+      assertSame(full, subclass.getProvenanceByVersion(
+          defaultValueSubject, "latest", "latest", false, null, true));
+    }
 }
