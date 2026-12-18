@@ -25,13 +25,17 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.protobuf.Descriptors.Descriptor;
 import com.google.protobuf.DynamicMessage;
 import io.confluent.kafka.schemaregistry.avro.AvroSchema;
+import io.confluent.kafka.schemaregistry.avro.AvroSchemaProvider;
+import io.confluent.kafka.schemaregistry.client.MockSchemaRegistryClient;
 import io.confluent.kafka.schemaregistry.client.SchemaRegistryClient;
 import io.confluent.kafka.schemaregistry.client.rest.entities.Config;
 import io.confluent.kafka.schemaregistry.client.rest.entities.SchemaProvenance;
 import io.confluent.kafka.schemaregistry.client.rest.exceptions.RestClientException;
 import io.confluent.kafka.schemaregistry.json.JsonSchema;
+import io.confluent.kafka.schemaregistry.json.JsonSchemaProvider;
 import io.confluent.kafka.schemaregistry.json.JsonSchemaUtils;
 import io.confluent.kafka.schemaregistry.protobuf.ProtobufSchema;
+import io.confluent.kafka.schemaregistry.protobuf.ProtobufSchemaProvider;
 import io.confluent.kafka.schemaregistry.type.logical.provenance.ProvenanceMockSchemaRegistryClient;
 import io.confluent.kafka.serializers.KafkaAvroDeserializer;
 import io.confluent.kafka.serializers.KafkaAvroSerializer;
@@ -44,6 +48,7 @@ import io.confluent.kafka.serializers.provenance.strategy.ProvenanceStrategy;
 import java.io.IOException;
 import java.io.PrintWriter;
 import java.io.StringWriter;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -94,6 +99,23 @@ class ProvenanceFromRegistryDeserializerTest {
     Object deserializer = format.deserializer(client, config());
     assertEquals(format.byProvenance(), format.read(deserializer, ON, format.history(client, ON)));
     assertEquals(format.byName(), format.read(deserializer, OFF, format.history(client, OFF)));
+  }
+
+  // The plain mock, which a mock:// URL gives, cannot compute provenance but answers the question.
+  @ParameterizedTest
+  @MethodSource("formats")
+  void thePlainMockReadsASubjectThatIsNotEnabledAsUsual(Format format) throws Exception {
+    SchemaRegistryClient plain = new MockSchemaRegistryClient(Arrays.asList(
+        new AvroSchemaProvider(), new ProtobufSchemaProvider(), new JsonSchemaProvider()));
+    Object deserializer = format.deserializer(plain, config());
+    assertEquals(format.byName(), format.read(deserializer, OFF, format.history(plain, OFF)));
+
+    // An ENABLED subject is not read as usual: its record fails.
+    Config enabled = new Config();
+    enabled.setProvenanceAlgorithm("ENABLED");
+    plain.updateConfig(ON + "-value", enabled);
+    byte[] on = format.history(plain, ON);
+    assertThrows(Exception.class, () -> format.read(deserializer, ON, on));
   }
 
   @ParameterizedTest
@@ -261,9 +283,9 @@ class ProvenanceFromRegistryDeserializerTest {
    * before the drop, and what reading it with the latest version gives for the re-added column.
    */
   abstract static class Format {
-    abstract byte[] history(CountingClient client, String topic) throws Exception;
+    abstract byte[] history(SchemaRegistryClient client, String topic) throws Exception;
 
-    abstract Object deserializer(CountingClient client, Map<String, Object> config);
+    abstract Object deserializer(SchemaRegistryClient client, Map<String, Object> config);
 
     // The re-added column as read with the latest version, or ABSENT.
     abstract String read(Object deserializer, String topic, byte[] bytes);
@@ -289,7 +311,7 @@ class ProvenanceFromRegistryDeserializerTest {
   // v1 [id, note], v2 [id], v3 [id, note]: a record of v1 with note "old".
   static final class AvroFormat extends Format {
     @Override
-    byte[] history(CountingClient client, String topic) throws Exception {
+    byte[] history(SchemaRegistryClient client, String topic) throws Exception {
       Schema v1 = avro("{\"name\":\"note\",\"type\":\"string\"}");
       client.register(topic + "-value", new AvroSchema(v1));
       byte[] bytes = new KafkaAvroSerializer(client, serializerConfig()).serialize(topic,
@@ -300,7 +322,7 @@ class ProvenanceFromRegistryDeserializerTest {
     }
 
     @Override
-    Object deserializer(CountingClient client, Map<String, Object> config) {
+    Object deserializer(SchemaRegistryClient client, Map<String, Object> config) {
       return new KafkaAvroDeserializer(client, config);
     }
 
@@ -357,7 +379,7 @@ class ProvenanceFromRegistryDeserializerTest {
   // v1 [id = 1, note = 2], v2 [id = 1], v3 [id = 1, memo = 2]: a record of v1 with note "ada".
   static final class ProtobufFormat extends Format {
     @Override
-    byte[] history(CountingClient client, String topic) throws Exception {
+    byte[] history(SchemaRegistryClient client, String topic) throws Exception {
       ProtobufSchema v1 = row("int32 id = 1;", "string note = 2;");
       client.register(topic + "-value", v1);
       Descriptor row = v1.toDescriptor();
@@ -371,7 +393,7 @@ class ProvenanceFromRegistryDeserializerTest {
     }
 
     @Override
-    Object deserializer(CountingClient client, Map<String, Object> config) {
+    Object deserializer(SchemaRegistryClient client, Map<String, Object> config) {
       return new KafkaProtobufDeserializer<DynamicMessage>(client, config);
     }
 
@@ -434,7 +456,7 @@ class ProvenanceFromRegistryDeserializerTest {
   // v1 [id, note], v2 [id], v3 [id, note]: a record of v1 with note "ada".
   static final class JsonFormat extends Format {
     @Override
-    byte[] history(CountingClient client, String topic) throws Exception {
+    byte[] history(SchemaRegistryClient client, String topic) throws Exception {
       JsonSchema v1 = object("\"note\": {\"type\": \"string\"}");
       client.register(topic + "-value", v1);
       byte[] bytes = new KafkaJsonSchemaSerializer<Object>(client, serializerConfig()).serialize(
@@ -445,7 +467,7 @@ class ProvenanceFromRegistryDeserializerTest {
     }
 
     @Override
-    Object deserializer(CountingClient client, Map<String, Object> config) {
+    Object deserializer(SchemaRegistryClient client, Map<String, Object> config) {
       return new KafkaJsonSchemaDeserializer<JsonNode>(client, config);
     }
 
