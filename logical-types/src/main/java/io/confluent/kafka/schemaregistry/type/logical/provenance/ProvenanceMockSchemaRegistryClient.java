@@ -306,10 +306,13 @@ public class ProvenanceMockSchemaRegistryClient extends MockSchemaRegistryClient
     }
   }
 
-  // Whether version names the latest, as the registry reads it: latest or -1, spaces aside.
+  // Whether version names the latest, as the registry reads it: latest, or the number -1.
   private static boolean isLatest(String version) {
-    return version != null
-        && ("latest".equalsIgnoreCase(version.trim()) || "-1".equals(version.trim()));
+    try {
+      return version != null && requireVersionSyntax(version) == -1;
+    } catch (RestClientException e) {
+      return false;
+    }
   }
 
   // Only the subject's name, as the registry names it, and its provenanceAlgorithm.

@@ -1114,13 +1114,13 @@ public class MockSchemaRegistryClient implements SchemaRegistryClient {
   }
 
   /**
-   * The version number a provenance request names, as the registry checks it: a number from 1, or
-   * -1 for latest. Anything else is rejected (42202), as is no version, which the client sends as
-   * the text null.
+   * The version number a provenance request names, as the registry reads it: a number from 1, or
+   * -1 for latest, which the number -1 also names however it is written. Anything else is
+   * rejected (42202), as is no version, which the client sends as the text null.
    */
   protected static int requireVersionSyntax(String version) throws RestClientException {
     String trimmed = version != null ? version.trim() : "null";
-    if ("latest".equalsIgnoreCase(trimmed) || "-1".equals(trimmed)) {
+    if ("latest".equalsIgnoreCase(trimmed)) {
       return -1;
     }
     int number;
@@ -1129,7 +1129,7 @@ public class MockSchemaRegistryClient implements SchemaRegistryClient {
     } catch (NumberFormatException e) {
       number = 0;
     }
-    if (number < 1) {
+    if (number < 1 && number != -1) {
       throw new RestClientException("The specified version '" + version
           + "' is not a valid version id.", 422, 42202);
     }

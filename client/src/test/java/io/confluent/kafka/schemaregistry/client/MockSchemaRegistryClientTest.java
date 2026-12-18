@@ -1451,6 +1451,10 @@ public class MockSchemaRegistryClientTest {
               defaultValueSubject, null, "latest", false, null, true))
           .getErrorCode());
 
+      // The number -1 names the latest however it is written, as the registry reads it.
+      assertEquals("DISABLED", client.getProvenanceByVersion(
+          defaultValueSubject, "-01", " -001 ", false, null, true).getProvenanceAlgorithm());
+
       // A version number, and a logical policy, are taken.
       assertEquals("DISABLED", client.getProvenanceByVersion(
           defaultValueSubject, "1", "2", false, "LOGICAL", true).getProvenanceAlgorithm());

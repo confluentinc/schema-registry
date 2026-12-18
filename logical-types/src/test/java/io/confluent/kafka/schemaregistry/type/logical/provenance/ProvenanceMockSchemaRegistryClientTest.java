@@ -118,6 +118,10 @@ class ProvenanceMockSchemaRegistryClientTest {
     assertCode(422, 42202,
         () -> client.getProvenanceByVersion(SUBJECT, null, "1", false, null, true));
     assertCode(422, 42202, () -> client.getProvenanceByVersion(SUBJECT, null, "1", false));
+    // The number -1 names the latest however it is written, as the registry reads it.
+    assertThat(client.getProvenanceByVersion(SUBJECT, "-01", "-01", false).getVersions())
+        .hasSameSizeAs(
+            client.getProvenanceByVersion(SUBJECT, "latest", "latest", false).getVersions());
     // So does the policy, which only LOGICAL or LOGICAL_V3 may be.
     assertCode(422, 42215,
         () -> client.getProvenanceByVersion(SUBJECT, "1", "1", false, "STRICT", true));
@@ -141,7 +145,7 @@ class ProvenanceMockSchemaRegistryClientTest {
     Config enabled = new Config();
     enabled.setProvenanceAlgorithm("ENABLED");
     client.updateConfig(null, enabled);
-    for (String latest : new String[] {"latest", "-1", " LATEST "}) {
+    for (String latest : new String[] {"latest", "-1", " LATEST ", "-01"}) {
       SchemaProvenance answer =
           client.getProvenanceByVersion("nope-value", latest, latest, false, null, true);
       assertThat(answer.getProvenanceAlgorithm()).isEqualTo("ENABLED");
