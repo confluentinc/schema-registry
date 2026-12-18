@@ -24,6 +24,7 @@ import static org.junit.Assert.assertTrue;
 
 import io.confluent.kafka.schemaregistry.ProvenanceAlgorithm;
 import io.confluent.kafka.schemaregistry.client.MockSchemaRegistryClient;
+import io.confluent.kafka.schemaregistry.client.rest.entities.Config;
 import io.confluent.kafka.schemaregistry.client.rest.entities.SchemaProvenance;
 import io.confluent.kafka.schemaregistry.client.rest.exceptions.RestClientException;
 import io.confluent.kafka.serializers.provenance.ProvenanceRejectedException;
@@ -134,13 +135,19 @@ public class ClientProvenanceStrategyTest {
   }
 
   @Test
-  public void askingForTheSettingFailsAsAProvenanceRequestDoes() {
+  public void askingForTheSettingFailsAsAProvenanceRequestDoes() throws Exception {
     assertThrows(ProvenanceRetriableException.class, () -> askAlgorithm(new IOException("down")));
     assertThrows(AuthorizationException.class,
         () -> askAlgorithm(new RestClientException("no", 403, 40301)));
-    // A client without provenance cannot say.
-    assertThrows(ProvenanceRejectedException.class, () -> new ClientProvenanceStrategy()
-        .provenanceAlgorithm(new MockSchemaRegistryClient(), "s"));
+    // The plain mock says a subject is not ENABLED, and cannot say more of one that is.
+    MockSchemaRegistryClient mock = new MockSchemaRegistryClient();
+    assertSame(ProvenanceAlgorithm.DISABLED,
+        new ClientProvenanceStrategy().provenanceAlgorithm(mock, "s"));
+    Config enabled = new Config();
+    enabled.setProvenanceAlgorithm("ENABLED");
+    mock.updateConfig("s", enabled);
+    assertThrows(ProvenanceRejectedException.class,
+        () -> new ClientProvenanceStrategy().provenanceAlgorithm(mock, "s"));
   }
 
   @Test
