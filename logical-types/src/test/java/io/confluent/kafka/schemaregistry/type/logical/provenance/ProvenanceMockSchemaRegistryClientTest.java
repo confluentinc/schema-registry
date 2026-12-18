@@ -114,6 +114,14 @@ class ProvenanceMockSchemaRegistryClientTest {
     // The short answer for a subject that is not ENABLED reads nothing, but still checks syntax.
     assertCode(422, 42202,
         () -> client.getProvenanceByVersion(SUBJECT, "1", "x", false, null, true));
+    // No version at all is sent as the text null, which the registry rejects, asked either way.
+    assertCode(422, 42202,
+        () -> client.getProvenanceByVersion(SUBJECT, null, "1", false, null, true));
+    assertCode(422, 42202, () -> client.getProvenanceByVersion(SUBJECT, null, "1", false));
+    // The number -1 names the latest however it is written, as the registry reads it.
+    assertThat(client.getProvenanceByVersion(SUBJECT, "-01", "-01", false).getVersions())
+        .hasSameSizeAs(
+            client.getProvenanceByVersion(SUBJECT, "latest", "latest", false).getVersions());
     // So does the policy, which only LOGICAL or LOGICAL_V3 may be.
     assertCode(422, 42215,
         () -> client.getProvenanceByVersion(SUBJECT, "1", "1", false, "STRICT", true));
@@ -122,11 +130,22 @@ class ProvenanceMockSchemaRegistryClientTest {
   }
 
   @Test
+  void aSubjectTakesItsContextsSettingAsInTheRegistry() throws Exception {
+    Config enabled = new Config();
+    enabled.setProvenanceAlgorithm("ENABLED");
+    client.updateConfig(":.a:", enabled);
+    assertThat(client.getProvenanceByVersion(":.a:nope", "latest", "latest", false, null, true)
+        .getProvenanceAlgorithm()).isEqualTo("ENABLED");
+    assertThat(client.getProvenanceByVersion("nope", "latest", "latest", false, null, true)
+        .getProvenanceAlgorithm()).isEqualTo("DISABLED");
+  }
+
+  @Test
   void aSubjectWithoutVersionsAskedAboutAsLatestInAnyFormStatesItsSetting() throws Exception {
     Config enabled = new Config();
     enabled.setProvenanceAlgorithm("ENABLED");
     client.updateConfig(null, enabled);
-    for (String latest : new String[] {"latest", "-1", " LATEST "}) {
+    for (String latest : new String[] {"latest", "-1", " LATEST ", "-01"}) {
       SchemaProvenance answer =
           client.getProvenanceByVersion("nope-value", latest, latest, false, null, true);
       assertThat(answer.getProvenanceAlgorithm()).isEqualTo("ENABLED");
