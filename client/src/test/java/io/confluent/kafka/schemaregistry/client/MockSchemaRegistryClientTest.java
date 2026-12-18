@@ -1437,11 +1437,18 @@ public class MockSchemaRegistryClientTest {
           () -> client.getProvenanceByVersion(defaultValueSubject, "1", "x", false, null, true))
           .getErrorCode());
       assertEquals(42202, assertThrows(RestClientException.class,
-          () -> client.getProvenanceByVersion(defaultValueSubject, "0", "latest", false, null, true))
+          () -> client.getProvenanceByVersion(
+              defaultValueSubject, "0", "latest", false, null, true))
           .getErrorCode());
       assertEquals(42215, assertThrows(RestClientException.class,
           () -> client.getProvenanceByVersion(
               defaultValueSubject, "latest", "latest", false, "STRICT", true))
+          .getErrorCode());
+
+      // No version at all is sent as the text null, which the registry rejects too.
+      assertEquals(42202, assertThrows(RestClientException.class,
+          () -> client.getProvenanceByVersion(
+              defaultValueSubject, null, "latest", false, null, true))
           .getErrorCode());
 
       // A version number, and a logical policy, are taken.
@@ -1462,5 +1469,56 @@ public class MockSchemaRegistryClientTest {
       };
       assertSame(full, subclass.getProvenanceByVersion(
           defaultValueSubject, "latest", "latest", false, null, true));
+    }
+
+    @Test
+    public void testASubjectTakesItsContextsProvenanceAlgorithm() throws Exception {
+      Config enabled = new Config();
+      enabled.setProvenanceAlgorithm("ENABLED");
+      client.updateConfig(":.a:", enabled);
+
+      // A subject of the context is ENABLED, which this mock cannot compute.
+      assertThrows(UnsupportedOperationException.class, () -> client.getProvenanceByVersion(
+          ":.a:s", "latest", "latest", false, null, true));
+      // A subject of another context, or of the default context, is not.
+      assertEquals("DISABLED", client.getProvenanceByVersion(
+          ":.b:s", "latest", "latest", false, null, true).getProvenanceAlgorithm());
+      assertEquals("DISABLED", client.getProvenanceByVersion(
+          "s", "latest", "latest", false, null, true).getProvenanceAlgorithm());
+
+      // The subject's own setting is taken before its context's.
+      Config disabled = new Config();
+      disabled.setProvenanceAlgorithm("DISABLED");
+      client.updateConfig(":.a:s", disabled);
+      assertEquals("DISABLED", client.getProvenanceByVersion(
+          ":.a:s", "latest", "latest", false, null, true).getProvenanceAlgorithm());
+    }
+
+    @Test
+    public void testTheDefaultConfigIsNotAContextSubjects() throws Exception {
+      // The default config is the default context's tier, as in the registry.
+      Config enabled = new Config();
+      enabled.setProvenanceAlgorithm("ENABLED");
+      client.updateConfig(null, enabled);
+      assertEquals("DISABLED", client.getProvenanceByVersion(
+          ":.a:s", "latest", "latest", false, null, true).getProvenanceAlgorithm());
+    }
+
+    @Test
+    public void testEverySubjectTakesTheGlobalContextsProvenanceAlgorithm() throws Exception {
+      Config enabled = new Config();
+      enabled.setProvenanceAlgorithm("ENABLED");
+      client.updateConfig(":.__GLOBAL:", enabled);
+      assertThrows(UnsupportedOperationException.class, () -> client.getProvenanceByVersion(
+          "s", "latest", "latest", false, null, true));
+      assertThrows(UnsupportedOperationException.class, () -> client.getProvenanceByVersion(
+          ":.a:s", "latest", "latest", false, null, true));
+
+      // A nearer tier's setting is taken first.
+      Config disabled = new Config();
+      disabled.setProvenanceAlgorithm("DISABLED");
+      client.updateConfig(":.a:", disabled);
+      assertEquals("DISABLED", client.getProvenanceByVersion(
+          ":.a:s", "latest", "latest", false, null, true).getProvenanceAlgorithm());
     }
 }

@@ -1091,7 +1091,7 @@ public class MockSchemaRegistryClient implements SchemaRegistryClient {
       throw new RestClientException("compatibilityPolicy may only be LOGICAL or LOGICAL_V3, not "
           + compatibilityPolicy + ".", 422, 42215);
     }
-    if (provenanceEnabled(subject)) {
+    if (ProvenanceAlgorithm.ENABLED.name.equals(provenanceAlgorithmOf(subject))) {
       throw new UnsupportedOperationException("MockSchemaRegistryClient does not compute "
           + "provenance; ProvenanceMockSchemaRegistryClient does");
     }
@@ -1104,12 +1104,10 @@ public class MockSchemaRegistryClient implements SchemaRegistryClient {
     return setting;
   }
 
-  // A version as the registry checks it: latest, -1, or a number from 1.
+  // A version as the registry checks it: latest, -1, or a number from 1. None given is sent as
+  // the text null, which is none of those.
   private static void requireVersionSyntax(String version) throws RestClientException {
-    if (version == null) {
-      return;
-    }
-    String trimmed = version.trim();
+    String trimmed = version != null ? version.trim() : "null";
     if ("latest".equalsIgnoreCase(trimmed) || "-1".equals(trimmed)) {
       return;
     }
@@ -1125,20 +1123,39 @@ public class MockSchemaRegistryClient implements SchemaRegistryClient {
     }
   }
 
-  // Whether the subject's own config, else the default config, says ENABLED.
-  private boolean provenanceEnabled(String subject) {
+  /**
+   * The subject's provenanceAlgorithm, ENABLED or DISABLED, by the registry's tiers: the subject's
+   * own config, then its context's, or the default config's for a subject of the default context,
+   * then the global context's.
+   */
+  protected String provenanceAlgorithmOf(String subject) {
+    String algorithm = null;
     if (subject != null) {
-      for (String scope : new String[] {subject,
-          QualifiedSubject.normalize(DEFAULT_TENANT, subject)}) {
-        Config config = configCache.get(scope);
-        if (config != null && config.getProvenanceAlgorithm() != null) {
-          return ProvenanceAlgorithm.isEnabled(
-              ProvenanceAlgorithm.forName(config.getProvenanceAlgorithm()));
-        }
+      algorithm = provenanceSettingOf(subject);
+      if (algorithm == null) {
+        algorithm = provenanceSettingOf(QualifiedSubject.normalize(DEFAULT_TENANT, subject));
       }
     }
-    return defaultConfig != null && ProvenanceAlgorithm.isEnabled(
-        ProvenanceAlgorithm.forName(defaultConfig.getProvenanceAlgorithm()));
+    if (algorithm == null) {
+      QualifiedSubject qs = QualifiedSubject.create(DEFAULT_TENANT, subject);
+      if (qs == null || QualifiedSubject.DEFAULT_CONTEXT.equals(qs.getContext())) {
+        algorithm = defaultConfig != null ? defaultConfig.getProvenanceAlgorithm() : null;
+      } else if (!qs.getSubject().isEmpty()) {
+        // Only a subject has a tier between: a context is itself that tier.
+        algorithm = provenanceSettingOf(qs.toUnqualifiedContext());
+      }
+    }
+    if (algorithm == null) {
+      algorithm = provenanceSettingOf(QualifiedSubject.CONTEXT_DELIMITER
+          + QualifiedSubject.GLOBAL_CONTEXT_NAME + QualifiedSubject.CONTEXT_DELIMITER);
+    }
+    return ProvenanceAlgorithm.isEnabled(ProvenanceAlgorithm.forName(algorithm))
+        ? ProvenanceAlgorithm.ENABLED.name : ProvenanceAlgorithm.DISABLED.name;
+  }
+
+  private String provenanceSettingOf(String scope) {
+    Config config = configCache.get(scope);
+    return config != null ? config.getProvenanceAlgorithm() : null;
   }
 
   @Override

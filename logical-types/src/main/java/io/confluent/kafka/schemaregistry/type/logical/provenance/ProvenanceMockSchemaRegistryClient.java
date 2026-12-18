@@ -23,7 +23,6 @@ import io.confluent.kafka.schemaregistry.ProvenanceAlgorithm;
 import io.confluent.kafka.schemaregistry.SchemaProvider;
 import io.confluent.kafka.schemaregistry.client.MockSchemaRegistryClient;
 import io.confluent.kafka.schemaregistry.client.SchemaMetadata;
-import io.confluent.kafka.schemaregistry.client.rest.entities.Config;
 import io.confluent.kafka.schemaregistry.client.rest.entities.Schema;
 import io.confluent.kafka.schemaregistry.client.rest.entities.SchemaProvenance;
 import io.confluent.kafka.schemaregistry.client.rest.entities.requests.RegisterSchemaResponse;
@@ -360,25 +359,6 @@ public class ProvenanceMockSchemaRegistryClient extends MockSchemaRegistryClient
   private SchemaProvenance withAlgorithm(SchemaProvenance provenance, String subject) {
     provenance.setProvenanceAlgorithm(provenanceAlgorithmOf(subject));
     return provenance;
-  }
-
-  // ENABLED when the subject's own config, else the default config, says so; else DISABLED.
-  private String provenanceAlgorithmOf(String subject) {
-    String algorithm = null;
-    for (String scope : new String[] {subject,
-        QualifiedSubject.normalize(QualifiedSubject.DEFAULT_TENANT, subject), null}) {
-      try {
-        Config config = getConfig(scope);
-        algorithm = config != null ? config.getProvenanceAlgorithm() : null;
-      } catch (IOException | RestClientException e) {
-        // No config of its own.
-      }
-      if (algorithm != null) {
-        break;
-      }
-    }
-    return ProvenanceAlgorithm.isEnabled(ProvenanceAlgorithm.forName(algorithm))
-        ? ProvenanceAlgorithm.ENABLED.name : ProvenanceAlgorithm.DISABLED.name;
   }
 
   // The subject's history as the registry names it, without the default context's prefix; else as
