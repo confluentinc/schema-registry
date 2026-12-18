@@ -1559,4 +1559,29 @@ public class MockSchemaRegistryClientTest {
       assertEquals("DISABLED", client.getProvenanceByVersion(
           "v", "latest", "latest", false, null, true).getProvenanceAlgorithm());
     }
+
+    @Test
+    public void testAConfigUnderTheDefaultContextsNameIsTheDefaultConfig() throws Exception {
+      // As the registry takes it: :.: names the default config.
+      Config enabled = new Config();
+      enabled.setProvenanceAlgorithm("ENABLED");
+      client.updateConfig(":.:", enabled);
+      assertThrows(UnsupportedOperationException.class, () -> client.getProvenanceByVersion(
+          "s", "latest", "latest", false, null, true));
+      // Which is the default context's tier, not a named context's.
+      assertEquals("DISABLED", client.getProvenanceByVersion(
+          ":.a:s", "latest", "latest", false, null, true).getProvenanceAlgorithm());
+
+      // A subject's own setting is still taken first.
+      Config disabled = new Config();
+      disabled.setProvenanceAlgorithm("DISABLED");
+      client.updateConfig("t", disabled);
+      assertEquals("DISABLED", client.getProvenanceByVersion(
+          "t", "latest", "latest", false, null, true).getProvenanceAlgorithm());
+
+      // ENABLED is taken where the default config and the one under :.: differ.
+      client.updateConfig(null, disabled);
+      assertThrows(UnsupportedOperationException.class, () -> client.getProvenanceByVersion(
+          "s", "latest", "latest", false, null, true));
+    }
 }

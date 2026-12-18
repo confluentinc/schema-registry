@@ -1146,7 +1146,14 @@ public class MockSchemaRegistryClient implements SchemaRegistryClient {
     if (algorithm == null) {
       QualifiedSubject qs = QualifiedSubject.create(DEFAULT_TENANT, subject);
       if (qs == null || QualifiedSubject.DEFAULT_CONTEXT.equals(qs.getContext())) {
+        // The registry takes a config under the default context's own name, :.:, for the
+        // default config; ENABLED is taken where the two differ, as for other spellings.
         algorithm = defaultConfig != null ? defaultConfig.getProvenanceAlgorithm() : null;
+        String named = provenanceSettingOf("");
+        if (named != null && (algorithm == null
+            || ProvenanceAlgorithm.isEnabled(ProvenanceAlgorithm.forName(named)))) {
+          algorithm = named;
+        }
       } else if (!qs.getSubject().isEmpty()) {
         // Only a subject has a tier between: a context is itself that tier.
         algorithm = provenanceSettingOf(qs.toUnqualifiedContext());
