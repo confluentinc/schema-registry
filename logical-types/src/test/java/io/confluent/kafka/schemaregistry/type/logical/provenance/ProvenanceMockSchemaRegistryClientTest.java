@@ -114,6 +114,10 @@ class ProvenanceMockSchemaRegistryClientTest {
     // The short answer for a subject that is not ENABLED reads nothing, but still checks syntax.
     assertCode(422, 42202,
         () -> client.getProvenanceByVersion(SUBJECT, "1", "x", false, null, true));
+    // No version at all is sent as the text null, which the registry rejects, asked either way.
+    assertCode(422, 42202,
+        () -> client.getProvenanceByVersion(SUBJECT, null, "1", false, null, true));
+    assertCode(422, 42202, () -> client.getProvenanceByVersion(SUBJECT, null, "1", false));
     // So does the policy, which only LOGICAL or LOGICAL_V3 may be.
     assertCode(422, 42215,
         () -> client.getProvenanceByVersion(SUBJECT, "1", "1", false, "STRICT", true));

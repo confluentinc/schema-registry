@@ -1086,11 +1086,7 @@ public class MockSchemaRegistryClient implements SchemaRegistryClient {
       }
     }
     // As the registry: an invalid policy is the request's mistake, before the setting is read.
-    if (compatibilityPolicy != null
-        && !CompatibilityPolicy.isLogical(CompatibilityPolicy.forName(compatibilityPolicy))) {
-      throw new RestClientException("compatibilityPolicy may only be LOGICAL or LOGICAL_V3, not "
-          + compatibilityPolicy + ".", 422, 42215);
-    }
+    requireLogicalPolicy(compatibilityPolicy);
     if (ProvenanceAlgorithm.ENABLED.name.equals(provenanceAlgorithmOf(subject))) {
       throw new UnsupportedOperationException("MockSchemaRegistryClient does not compute "
           + "provenance; ProvenanceMockSchemaRegistryClient does");
@@ -1104,12 +1100,28 @@ public class MockSchemaRegistryClient implements SchemaRegistryClient {
     return setting;
   }
 
-  // A version as the registry checks it: latest, -1, or a number from 1. None given is sent as
-  // the text null, which is none of those.
-  private static void requireVersionSyntax(String version) throws RestClientException {
+  /**
+   * Rejects a compatibilityPolicy a provenance request may not name, as the registry does (42215):
+   * any but LOGICAL or LOGICAL_V3.
+   */
+  protected static void requireLogicalPolicy(String compatibilityPolicy)
+      throws RestClientException {
+    if (compatibilityPolicy != null
+        && !CompatibilityPolicy.isLogical(CompatibilityPolicy.forName(compatibilityPolicy))) {
+      throw new RestClientException("compatibilityPolicy may only be LOGICAL or LOGICAL_V3, not "
+          + compatibilityPolicy + ".", 422, 42215);
+    }
+  }
+
+  /**
+   * The version number a provenance request names, as the registry checks it: a number from 1, or
+   * -1 for latest. Anything else is rejected (42202), as is no version, which the client sends as
+   * the text null.
+   */
+  protected static int requireVersionSyntax(String version) throws RestClientException {
     String trimmed = version != null ? version.trim() : "null";
     if ("latest".equalsIgnoreCase(trimmed) || "-1".equals(trimmed)) {
-      return;
+      return -1;
     }
     int number;
     try {
@@ -1121,6 +1133,7 @@ public class MockSchemaRegistryClient implements SchemaRegistryClient {
       throw new RestClientException("The specified version '" + version
           + "' is not a valid version id.", 422, 42202);
     }
+    return number;
   }
 
   /**
