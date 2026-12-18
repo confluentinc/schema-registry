@@ -20,6 +20,7 @@ import io.confluent.kafka.schemaregistry.AbstractSchemaProvider;
 import io.confluent.kafka.schemaregistry.ParsedSchema;
 import io.confluent.kafka.schemaregistry.avro.AvroSchemaProvider;
 import io.confluent.kafka.schemaregistry.client.rest.entities.Association;
+import io.confluent.kafka.schemaregistry.client.rest.entities.Config;
 import io.confluent.kafka.schemaregistry.client.rest.entities.LifecyclePolicy;
 import io.confluent.kafka.schemaregistry.utils.QualifiedSubject;
 import io.confluent.kafka.schemaregistry.client.rest.entities.Metadata;
@@ -29,6 +30,7 @@ import io.confluent.kafka.schemaregistry.client.rest.entities.RuleMode;
 import io.confluent.kafka.schemaregistry.client.rest.entities.RuleSet;
 import io.confluent.kafka.schemaregistry.client.rest.entities.Schema;
 import io.confluent.kafka.schemaregistry.client.rest.entities.SchemaEntity;
+import io.confluent.kafka.schemaregistry.client.rest.entities.SchemaProvenance;
 import io.confluent.kafka.schemaregistry.client.rest.entities.SchemaReference;
 import io.confluent.kafka.schemaregistry.client.rest.entities.requests.AssociationCreateOrUpdateInfo;
 import io.confluent.kafka.schemaregistry.avro.AvroSchema;
@@ -1387,5 +1389,140 @@ public class MockSchemaRegistryClientTest {
       assertEquals(v1, mock.getSchemaMetadata("s", 1).getId());
       assertEquals(v1, (int) mock.getByVersion("s", 1, false).getId());
       assertEquals(v2, mock.getSchemaMetadata("s", 2).getId());
+    }
+
+    @Test
+    public void testASubjectThatIsNotEnabledIsSaidNotToReadByProvenance() throws Exception {
+      // What a deserializer asks under provenance.algorithm=registry.
+      SchemaProvenance answer = client.getProvenanceByVersion(
+          defaultValueSubject, "latest", "latest", false, null, true);
+      assertEquals(defaultValueSubject, answer.getSubject());
+      assertEquals("DISABLED", answer.getProvenanceAlgorithm());
+      assertNull(answer.getVersions());
+
+      // A subject's own setting is taken before the default config's.
+      Config enabled = new Config();
+      enabled.setProvenanceAlgorithm("ENABLED");
+      client.updateConfig(null, enabled);
+      Config disabled = new Config();
+      disabled.setProvenanceAlgorithm("DISABLED");
+      client.updateConfig(defaultValueSubject, disabled);
+      assertEquals("DISABLED", client.getProvenanceByVersion(
+          defaultValueSubject, "latest", "latest", false, null, true).getProvenanceAlgorithm());
+    }
+
+    @Test
+    public void testProvenanceItselfIsNotComputed() throws Exception {
+      // Asked without ifEnabled.
+      assertThrows(UnsupportedOperationException.class, () -> client.getProvenanceByVersion(
+          defaultValueSubject, "latest", "latest", false, null, false));
+
+      // An ENABLED subject is read by provenance, which this mock cannot compute.
+      Config enabled = new Config();
+      enabled.setProvenanceAlgorithm("ENABLED");
+      client.updateConfig(defaultValueSubject, enabled);
+      assertThrows(UnsupportedOperationException.class, () -> client.getProvenanceByVersion(
+          defaultValueSubject, "latest", "latest", false, null, true));
+
+      // As is a subject that sets none, where the default config says ENABLED.
+      client.updateConfig(null, enabled);
+      assertThrows(UnsupportedOperationException.class, () -> client.getProvenanceByVersion(
+          "other-value", "latest", "latest", false, null, true));
+    }
+
+    @Test
+    public void testAMalformedProvenanceRequestIsRejectedAsTheRegistryRejectsIt()
+        throws Exception {
+      assertEquals(42202, assertThrows(RestClientException.class,
+          () -> client.getProvenanceByVersion(defaultValueSubject, "1", "x", false, null, true))
+          .getErrorCode());
+      assertEquals(42202, assertThrows(RestClientException.class,
+          () -> client.getProvenanceByVersion(
+              defaultValueSubject, "0", "latest", false, null, true))
+          .getErrorCode());
+      assertEquals(42215, assertThrows(RestClientException.class,
+          () -> client.getProvenanceByVersion(
+              defaultValueSubject, "latest", "latest", false, "STRICT", true))
+          .getErrorCode());
+
+      // No version at all is sent as the text null, which the registry rejects too.
+      assertEquals(42202, assertThrows(RestClientException.class,
+          () -> client.getProvenanceByVersion(
+              defaultValueSubject, null, "latest", false, null, true))
+          .getErrorCode());
+
+      // The number -1 names the latest however it is written, as the registry reads it.
+      assertEquals("DISABLED", client.getProvenanceByVersion(
+          defaultValueSubject, "-01", " -001 ", false, null, true).getProvenanceAlgorithm());
+
+      // A version number, and a logical policy, are taken.
+      assertEquals("DISABLED", client.getProvenanceByVersion(
+          defaultValueSubject, "1", "2", false, "LOGICAL", true).getProvenanceAlgorithm());
+    }
+
+    @Test
+    public void testASubclassAnsweringTheFormWithoutIfEnabledIsAsked() throws Exception {
+      SchemaProvenance full = new SchemaProvenance(defaultValueSubject, Collections.emptyList());
+      full.setProvenanceAlgorithm("ENABLED");
+      SchemaRegistryClient subclass = new MockSchemaRegistryClient() {
+        @Override
+        public SchemaProvenance getProvenanceByVersion(String subject, String fromVersion,
+            String toVersion, boolean includeInterior) {
+          return full;
+        }
+      };
+      assertSame(full, subclass.getProvenanceByVersion(
+          defaultValueSubject, "latest", "latest", false, null, true));
+    }
+
+    @Test
+    public void testASubjectTakesItsContextsProvenanceAlgorithm() throws Exception {
+      Config enabled = new Config();
+      enabled.setProvenanceAlgorithm("ENABLED");
+      client.updateConfig(":.a:", enabled);
+
+      // A subject of the context is ENABLED, which this mock cannot compute.
+      assertThrows(UnsupportedOperationException.class, () -> client.getProvenanceByVersion(
+          ":.a:s", "latest", "latest", false, null, true));
+      // A subject of another context, or of the default context, is not.
+      assertEquals("DISABLED", client.getProvenanceByVersion(
+          ":.b:s", "latest", "latest", false, null, true).getProvenanceAlgorithm());
+      assertEquals("DISABLED", client.getProvenanceByVersion(
+          "s", "latest", "latest", false, null, true).getProvenanceAlgorithm());
+
+      // The subject's own setting is taken before its context's.
+      Config disabled = new Config();
+      disabled.setProvenanceAlgorithm("DISABLED");
+      client.updateConfig(":.a:s", disabled);
+      assertEquals("DISABLED", client.getProvenanceByVersion(
+          ":.a:s", "latest", "latest", false, null, true).getProvenanceAlgorithm());
+    }
+
+    @Test
+    public void testTheDefaultConfigIsNotAContextSubjects() throws Exception {
+      // The default config is the default context's tier, as in the registry.
+      Config enabled = new Config();
+      enabled.setProvenanceAlgorithm("ENABLED");
+      client.updateConfig(null, enabled);
+      assertEquals("DISABLED", client.getProvenanceByVersion(
+          ":.a:s", "latest", "latest", false, null, true).getProvenanceAlgorithm());
+    }
+
+    @Test
+    public void testEverySubjectTakesTheGlobalContextsProvenanceAlgorithm() throws Exception {
+      Config enabled = new Config();
+      enabled.setProvenanceAlgorithm("ENABLED");
+      client.updateConfig(":.__GLOBAL:", enabled);
+      assertThrows(UnsupportedOperationException.class, () -> client.getProvenanceByVersion(
+          "s", "latest", "latest", false, null, true));
+      assertThrows(UnsupportedOperationException.class, () -> client.getProvenanceByVersion(
+          ":.a:s", "latest", "latest", false, null, true));
+
+      // A nearer tier's setting is taken first.
+      Config disabled = new Config();
+      disabled.setProvenanceAlgorithm("DISABLED");
+      client.updateConfig(":.a:", disabled);
+      assertEquals("DISABLED", client.getProvenanceByVersion(
+          ":.a:s", "latest", "latest", false, null, true).getProvenanceAlgorithm());
     }
 }

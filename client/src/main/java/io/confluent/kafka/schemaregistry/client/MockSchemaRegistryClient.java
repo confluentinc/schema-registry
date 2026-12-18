@@ -22,12 +22,14 @@ import com.google.common.cache.Cache;
 import com.google.common.cache.CacheBuilder;
 import com.google.common.collect.Lists;
 import io.confluent.kafka.schemaregistry.ParsedSchemaHolder;
+import io.confluent.kafka.schemaregistry.ProvenanceAlgorithm;
 import io.confluent.kafka.schemaregistry.SimpleParsedSchemaHolder;
 import io.confluent.kafka.schemaregistry.client.rest.entities.Association;
 import io.confluent.kafka.schemaregistry.client.rest.entities.Config;
 import io.confluent.kafka.schemaregistry.client.rest.entities.LifecyclePolicy;
 import io.confluent.kafka.schemaregistry.client.rest.entities.Metadata;
 import io.confluent.kafka.schemaregistry.client.rest.entities.Schema;
+import io.confluent.kafka.schemaregistry.client.rest.entities.SchemaProvenance;
 import io.confluent.kafka.schemaregistry.client.rest.entities.SchemaReference;
 import io.confluent.kafka.schemaregistry.client.rest.entities.SchemaRegistryDeployment;
 import io.confluent.kafka.schemaregistry.client.rest.entities.SubjectVersion;
@@ -52,6 +54,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import io.confluent.kafka.schemaregistry.CompatibilityLevel;
+import io.confluent.kafka.schemaregistry.CompatibilityPolicy;
 import io.confluent.kafka.schemaregistry.ParsedSchema;
 import io.confluent.kafka.schemaregistry.SchemaProvider;
 import io.confluent.kafka.schemaregistry.avro.AvroSchema;
@@ -1061,6 +1064,111 @@ public class MockSchemaRegistryClient implements SchemaRegistryClient {
       throw new RestClientException("Subject Not Found", 404, 40401);
     }
     return config;
+  }
+
+  /**
+   * Asks the forms without {@code ifEnabled} first, which a subclass may answer. Where none does,
+   * answers the question asked with {@code ifEnabled} for a subject whose provenanceAlgorithm, its
+   * own or the default config's, is not ENABLED: its name and that setting, as the registry
+   * answers without computing provenance. This mock cannot compute provenance, so any other
+   * request is unsupported; ProvenanceMockSchemaRegistryClient, in logical-types, answers those.
+   */
+  @Override
+  public SchemaProvenance getProvenanceByVersion(String subject, String fromVersion,
+      String toVersion, boolean includeInterior, String compatibilityPolicy, boolean ifEnabled)
+      throws IOException, RestClientException {
+    try {
+      return getProvenanceByVersion(subject, fromVersion, toVersion, includeInterior,
+          compatibilityPolicy);
+    } catch (UnsupportedOperationException e) {
+      if (!ifEnabled) {
+        throw e;
+      }
+    }
+    // As the registry: an invalid policy is the request's mistake, before the setting is read.
+    requireLogicalPolicy(compatibilityPolicy);
+    if (ProvenanceAlgorithm.ENABLED.name.equals(provenanceAlgorithmOf(subject))) {
+      throw new UnsupportedOperationException("MockSchemaRegistryClient does not compute "
+          + "provenance; ProvenanceMockSchemaRegistryClient does");
+    }
+    // As the registry: no versions are read, but a malformed one is still rejected.
+    requireVersionSyntax(fromVersion);
+    requireVersionSyntax(toVersion);
+    SchemaProvenance setting = new SchemaProvenance(
+        QualifiedSubject.normalize(DEFAULT_TENANT, subject), null);
+    setting.setProvenanceAlgorithm(ProvenanceAlgorithm.DISABLED.name);
+    return setting;
+  }
+
+  /**
+   * Rejects a compatibilityPolicy a provenance request may not name, as the registry does (42215):
+   * any but LOGICAL or LOGICAL_V3.
+   */
+  protected static void requireLogicalPolicy(String compatibilityPolicy)
+      throws RestClientException {
+    if (compatibilityPolicy != null
+        && !CompatibilityPolicy.isLogical(CompatibilityPolicy.forName(compatibilityPolicy))) {
+      throw new RestClientException("compatibilityPolicy may only be LOGICAL or LOGICAL_V3, not "
+          + compatibilityPolicy + ".", 422, 42215);
+    }
+  }
+
+  /**
+   * The version number a provenance request names, as the registry reads it: a number from 1, or
+   * -1 for latest, which the number -1 also names however it is written. Anything else is
+   * rejected (42202), as is no version, which the client sends as the text null.
+   */
+  protected static int requireVersionSyntax(String version) throws RestClientException {
+    String trimmed = version != null ? version.trim() : "null";
+    if ("latest".equalsIgnoreCase(trimmed)) {
+      return -1;
+    }
+    int number;
+    try {
+      number = Integer.parseInt(trimmed);
+    } catch (NumberFormatException e) {
+      number = 0;
+    }
+    if (number < 1 && number != -1) {
+      throw new RestClientException("The specified version '" + version
+          + "' is not a valid version id.", 422, 42202);
+    }
+    return number;
+  }
+
+  /**
+   * The subject's provenanceAlgorithm, ENABLED or DISABLED, by the registry's tiers: the subject's
+   * own config, then its context's, or the default config's for a subject of the default context,
+   * then the global context's.
+   */
+  protected String provenanceAlgorithmOf(String subject) {
+    String algorithm = null;
+    if (subject != null) {
+      algorithm = provenanceSettingOf(subject);
+      if (algorithm == null) {
+        algorithm = provenanceSettingOf(QualifiedSubject.normalize(DEFAULT_TENANT, subject));
+      }
+    }
+    if (algorithm == null) {
+      QualifiedSubject qs = QualifiedSubject.create(DEFAULT_TENANT, subject);
+      if (qs == null || QualifiedSubject.DEFAULT_CONTEXT.equals(qs.getContext())) {
+        algorithm = defaultConfig != null ? defaultConfig.getProvenanceAlgorithm() : null;
+      } else if (!qs.getSubject().isEmpty()) {
+        // Only a subject has a tier between: a context is itself that tier.
+        algorithm = provenanceSettingOf(qs.toUnqualifiedContext());
+      }
+    }
+    if (algorithm == null) {
+      algorithm = provenanceSettingOf(QualifiedSubject.CONTEXT_DELIMITER
+          + QualifiedSubject.GLOBAL_CONTEXT_NAME + QualifiedSubject.CONTEXT_DELIMITER);
+    }
+    return ProvenanceAlgorithm.isEnabled(ProvenanceAlgorithm.forName(algorithm))
+        ? ProvenanceAlgorithm.ENABLED.name : ProvenanceAlgorithm.DISABLED.name;
+  }
+
+  private String provenanceSettingOf(String scope) {
+    Config config = configCache.get(scope);
+    return config != null ? config.getProvenanceAlgorithm() : null;
   }
 
   @Override
