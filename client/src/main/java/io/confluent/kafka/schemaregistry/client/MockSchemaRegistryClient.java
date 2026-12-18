@@ -22,12 +22,14 @@ import com.google.common.cache.Cache;
 import com.google.common.cache.CacheBuilder;
 import com.google.common.collect.Lists;
 import io.confluent.kafka.schemaregistry.ParsedSchemaHolder;
+import io.confluent.kafka.schemaregistry.ProvenanceAlgorithm;
 import io.confluent.kafka.schemaregistry.SimpleParsedSchemaHolder;
 import io.confluent.kafka.schemaregistry.client.rest.entities.Association;
 import io.confluent.kafka.schemaregistry.client.rest.entities.Config;
 import io.confluent.kafka.schemaregistry.client.rest.entities.LifecyclePolicy;
 import io.confluent.kafka.schemaregistry.client.rest.entities.Metadata;
 import io.confluent.kafka.schemaregistry.client.rest.entities.Schema;
+import io.confluent.kafka.schemaregistry.client.rest.entities.SchemaProvenance;
 import io.confluent.kafka.schemaregistry.client.rest.entities.SchemaReference;
 import io.confluent.kafka.schemaregistry.client.rest.entities.SchemaRegistryDeployment;
 import io.confluent.kafka.schemaregistry.client.rest.entities.SubjectVersion;
@@ -1061,6 +1063,42 @@ public class MockSchemaRegistryClient implements SchemaRegistryClient {
       throw new RestClientException("Subject Not Found", 404, 40401);
     }
     return config;
+  }
+
+  /**
+   * Answers the question asked with {@code ifEnabled} for a subject whose provenanceAlgorithm, its
+   * own or the default config's, is not ENABLED: its name and that setting, as the registry
+   * answers without computing provenance. This mock cannot compute provenance, so any other
+   * request is unsupported; ProvenanceMockSchemaRegistryClient, in logical-types, answers those.
+   */
+  @Override
+  public SchemaProvenance getProvenanceByVersion(String subject, String fromVersion,
+      String toVersion, boolean includeInterior, String compatibilityPolicy, boolean ifEnabled)
+      throws IOException, RestClientException {
+    if (!ifEnabled || provenanceEnabled(subject)) {
+      throw new UnsupportedOperationException("MockSchemaRegistryClient does not compute "
+          + "provenance; ProvenanceMockSchemaRegistryClient does");
+    }
+    SchemaProvenance setting = new SchemaProvenance(
+        QualifiedSubject.normalize(DEFAULT_TENANT, subject), null);
+    setting.setProvenanceAlgorithm(ProvenanceAlgorithm.DISABLED.name);
+    return setting;
+  }
+
+  // Whether the subject's own config, else the default config, says ENABLED.
+  private boolean provenanceEnabled(String subject) {
+    if (subject != null) {
+      for (String scope : new String[] {subject,
+          QualifiedSubject.normalize(DEFAULT_TENANT, subject)}) {
+        Config config = configCache.get(scope);
+        if (config != null && config.getProvenanceAlgorithm() != null) {
+          return ProvenanceAlgorithm.isEnabled(
+              ProvenanceAlgorithm.forName(config.getProvenanceAlgorithm()));
+        }
+      }
+    }
+    return defaultConfig != null && ProvenanceAlgorithm.isEnabled(
+        ProvenanceAlgorithm.forName(defaultConfig.getProvenanceAlgorithm()));
   }
 
   @Override
