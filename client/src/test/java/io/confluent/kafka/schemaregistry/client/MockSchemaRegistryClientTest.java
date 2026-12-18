@@ -1544,6 +1544,17 @@ public class MockSchemaRegistryClientTest {
       assertThrows(UnsupportedOperationException.class, () -> client.getProvenanceByVersion(
           ":.a:u", "latest", "latest", false, null, true));
 
+      // Where two spellings of a subject differ, it is ENABLED, whichever is asked about: the
+      // registry keeps one record, and does not disable a subject with versions.
+      Config disabled = new Config();
+      disabled.setProvenanceAlgorithm("DISABLED");
+      client.updateConfig("w", disabled);
+      client.updateConfig(":.:w", enabled);
+      assertThrows(UnsupportedOperationException.class, () -> client.getProvenanceByVersion(
+          "w", "latest", "latest", false, null, true));
+      assertThrows(UnsupportedOperationException.class, () -> client.getProvenanceByVersion(
+          ":.:w", "latest", "latest", false, null, true));
+
       // Another subject is still not ENABLED.
       assertEquals("DISABLED", client.getProvenanceByVersion(
           "v", "latest", "latest", false, null, true).getProvenanceAlgorithm());

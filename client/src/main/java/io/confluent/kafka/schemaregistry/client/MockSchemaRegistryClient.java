@@ -1161,19 +1161,15 @@ public class MockSchemaRegistryClient implements SchemaRegistryClient {
   }
 
   // The setting of the config kept for a scope, under any spelling of it: configs are kept as
-  // given, where the registry takes :.:s for s and :.a for :.a:. The scope's own spelling is
-  // taken first, and ENABLED before DISABLED where other spellings differ.
+  // given, where the registry takes :.:s for s and :.a for :.a:. Where spellings differ, ENABLED
+  // is taken: the registry keeps one record, and keeps a subject with versions ENABLED.
   private String provenanceSettingOf(String scope) {
-    Config exact = configCache.get(scope);
-    if (exact != null && exact.getProvenanceAlgorithm() != null) {
-      return exact.getProvenanceAlgorithm();
-    }
     String normalized = QualifiedSubject.normalize(DEFAULT_TENANT, scope);
     String found = null;
     for (Map.Entry<String, Config> kept : configCache.entrySet()) {
       String algorithm = kept.getValue().getProvenanceAlgorithm();
-      if (algorithm != null && normalized != null
-          && normalized.equals(QualifiedSubject.normalize(DEFAULT_TENANT, kept.getKey()))) {
+      if (algorithm != null && (scope.equals(kept.getKey()) || (normalized != null
+          && normalized.equals(QualifiedSubject.normalize(DEFAULT_TENANT, kept.getKey()))))) {
         if (ProvenanceAlgorithm.isEnabled(ProvenanceAlgorithm.forName(algorithm))) {
           return algorithm;
         }
