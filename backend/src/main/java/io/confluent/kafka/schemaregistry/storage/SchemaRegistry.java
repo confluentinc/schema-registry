@@ -209,14 +209,12 @@ public interface SchemaRegistry extends SchemaVersionFetcher {
       }
       return;
     }
-    if (isSubject && !hasAnyVersionForProvenanceLock(subject)) {
+    Config scoped = algorithm != null ? getConfigInScope(subject) : getConfig(subject);
+    if (!isProvenanceAlgorithmEnabled(scoped)
+        || (isSubject && !hasAnyVersionForProvenanceLock(subject))) {
       return;
     }
-    Config scoped = algorithm != null ? getConfigInScope(subject) : getConfig(subject);
-    if (scoped != null && ProvenanceAlgorithm.isEnabled(
-        ProvenanceAlgorithm.forName(scoped.getProvenanceAlgorithm()))) {
-      throw provenanceAlgorithmLocked(subject, isSubject);
-    }
+    throw provenanceAlgorithmLocked(subject, isSubject);
   }
 
   /**
@@ -226,14 +224,11 @@ public interface SchemaRegistry extends SchemaVersionFetcher {
   default void checkProvenanceAlgorithmDelete(String subject)
       throws SchemaRegistryStoreException, OperationNotPermittedException {
     boolean isSubject = isSubjectScope(subject);
-    if (isSubject && !hasAnyVersionForProvenanceLock(subject)) {
+    if (!isProvenanceAlgorithmEnabled(getConfig(subject))
+        || (isSubject && !hasAnyVersionForProvenanceLock(subject))) {
       return;
     }
-    Config own = getConfig(subject);
-    if (own != null && ProvenanceAlgorithm.isEnabled(
-        ProvenanceAlgorithm.forName(own.getProvenanceAlgorithm()))) {
-      throw provenanceAlgorithmLocked(subject, isSubject);
-    }
+    throw provenanceAlgorithmLocked(subject, isSubject);
   }
 
   // A subject's own config, as opposed to a context's, the global context's, a tenant's
@@ -245,7 +240,8 @@ public interface SchemaRegistry extends SchemaVersionFetcher {
   /**
    * Whether {@code subject} has any version, soft-deleted ones included, as the provenanceAlgorithm
    * lock reads it. A registry whose version listing can lag its own writes overrides this with a
-   * consistent read, so a version just registered is seen.
+   * consistent read, so a version just registered is seen. The checks call it only for a config
+   * whose provenanceAlgorithm is ENABLED.
    */
   default boolean hasAnyVersionForProvenanceLock(String subject)
       throws SchemaRegistryStoreException {
@@ -267,6 +263,11 @@ public interface SchemaRegistry extends SchemaVersionFetcher {
     return new OperationNotPermittedException("provenanceAlgorithm is ENABLED for "
         + (isSubject ? "subject " + subject + ", which has versions," : describeScope(subject))
         + " and cannot be disabled or removed");
+  }
+
+  private static boolean isProvenanceAlgorithmEnabled(Config config) {
+    return config != null && ProvenanceAlgorithm.isEnabled(
+        ProvenanceAlgorithm.forName(config.getProvenanceAlgorithm()));
   }
 
   /**

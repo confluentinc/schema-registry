@@ -26,6 +26,8 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 
 import io.confluent.kafka.schemaregistry.ProvenanceAlgorithm;
 import io.confluent.kafka.schemaregistry.client.rest.entities.Config;
@@ -176,6 +178,23 @@ class SubjectProvenanceAlgorithmTest {
     assertDoesNotThrow(() -> none.checkProvenanceAlgorithmUpdate(SUBJECT, set("DISABLED")));
     assertDoesNotThrow(() -> none.checkProvenanceAlgorithmUpdate(SUBJECT, clear()));
     assertDoesNotThrow(() -> none.checkProvenanceAlgorithmDelete(SUBJECT));
+  }
+
+  @Test
+  void theLockReadsVersionsOnlyForAnEnabledConfig() throws Exception {
+    // A registry may read versions remotely, so a config the lock cannot hold skips that read.
+    for (String own : new String[] {null, "DISABLED"}) {
+      SchemaRegistry registry = registry(own, own, true);
+      assertDoesNotThrow(() -> registry.checkProvenanceAlgorithmUpdate(SUBJECT, set("DISABLED")));
+      assertDoesNotThrow(() -> registry.checkProvenanceAlgorithmUpdate(SUBJECT, clear()));
+      assertDoesNotThrow(() -> registry.checkProvenanceAlgorithmDelete(SUBJECT));
+      verify(registry, never()).hasAnyVersionForProvenanceLock(anyString());
+    }
+
+    SchemaRegistry locked = registry("ENABLED", "ENABLED", true);
+    assertThrows(OperationNotPermittedException.class,
+        () -> locked.checkProvenanceAlgorithmDelete(SUBJECT));
+    verify(locked).hasAnyVersionForProvenanceLock(SUBJECT);
   }
 
   @Test
