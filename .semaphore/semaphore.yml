@@ -64,8 +64,8 @@ blocks:
   - name: CP Jar Build CI Gating
     dependencies: []
     run:
-      # Run this block only for pull requests
-      when: "pull_request =~ '.*'"
+      # Pull requests only; also skip Markdown docs, which don't change the built jars
+      when: "pull_request =~ '.*' and change_in('/', {exclude: ['/.deployed-versions/', '/.github/', '/service.yml', '/README.md', '/**/*.md'], default_branch: 'master'})"
     task:
       agent:
         machine:
