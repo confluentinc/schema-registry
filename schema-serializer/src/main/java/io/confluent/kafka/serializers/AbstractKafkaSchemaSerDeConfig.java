@@ -199,7 +199,9 @@ public class AbstractKafkaSchemaSerDeConfig extends AbstractConfig {
       .RETRIES_MAX_WAIT_MS_CONFIG;
   public static final int RETRIES_MAX_WAIT_MS_DEFAULT =
       SchemaRegistryClientConfig.RETRIES_MAX_WAIT_MS_DEFAULT;
-  public static final String RETRIES_MAX_WAIT_MS_DOC = "The maximum time to wait for any retry.";
+  public static final String RETRIES_MAX_WAIT_MS_DOC = "The maximum time to wait for any retry. "
+      + "This also limits how long the client waits when the server asks it to wait longer "
+      + "before retrying, through a Retry-After header.";
 
   public static final String LATEST_CACHE_SIZE = "latest.cache.size";
   public static final int LATEST_CACHE_SIZE_DEFAULT = 1000;

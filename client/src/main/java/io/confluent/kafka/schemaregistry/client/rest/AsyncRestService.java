@@ -608,7 +608,7 @@ public class AsyncRestService implements Closeable {
           if (!isRetriableAttempt(cause) || attempt >= maxRetries) {
             return CompletableFuture.<T>failedFuture(cause);
           }
-          long delayMs = retryExecutor.computeDelayBeforeNextRetry(attempt).toMillis();
+          long delayMs = retryExecutor.computeDelayBeforeNextRetry(attempt, cause).toMillis();
           log.debug("Retriable error on attempt {}/{}: {}. Retrying in {} ms...",
               attempt + 1, maxRetries + 1, cause.toString(), delayMs);
           // The delay hands off to the executor in a stage, as a rejection submitted from the
@@ -687,7 +687,8 @@ public class AsyncRestService implements Closeable {
       }
       // An empty body is treated as no body, as in RestService's Apache client path
       throw RestService.errorResponse(
-          responseCode, RestService.isNonEmpty(responseBody) ? responseBody : null);
+          responseCode, RestService.isNonEmpty(responseBody) ? responseBody : null,
+          RetryAfterHeader.from(response));
     } catch (IOException | RestClientException e) {
       // Checked exceptions can't escape a lambda; unwrap() strips this again
       throw new CompletionException(e);
