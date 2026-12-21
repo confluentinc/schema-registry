@@ -118,6 +118,22 @@ public class RetryAfterHttpTest {
     assertGapMs(900, 5000);
   }
 
+  @Test
+  public void everyRetriableStatusWaitsForRetryAfter() throws Exception {
+    for (int status : new int[] {408, 429, 500, 502, 503, 504}) {
+      registry.arrivals.clear();
+      registry.enqueue(status, null, "1");
+      registry.enqueue(200, BODY_OK, null);
+      getId(configs(1));
+      assertGapMs(900, 5000);
+    }
+    registry.arrivals.clear();
+    registry.enqueue(404, null, "1"); // not retriable, so the header never causes a retry
+    RestClientException e = getIdFails(configs(1));
+    assertEquals(404, e.getStatus());
+    assertEquals(1, registry.arrivals.size());
+  }
+
   @Test(timeout = 15_000) // would hang if the hour were waited out
   public void retryAfterBeyondMaxWaitIsCutToRetriesMaxWaitMs() throws Exception {
     registry.enqueue(429, BODY_429, "3600");

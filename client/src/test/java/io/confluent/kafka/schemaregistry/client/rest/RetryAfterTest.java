@@ -111,13 +111,29 @@ public class RetryAfterTest {
   }
 
   @Test
+  public void waitsJustBelowMaxWaitStaySpreadOut() {
+    // The jitter is bounded by the 500ms left below the maximum, not sampled and then clamped,
+    // which would put about 74% of these retries at exactly 20s
+    RetryExecutor executor = new RetryExecutor(3, 1000, 20000, new Random(42));
+    int atMaxWait = 0;
+    for (int i = 0; i < 10_000; i++) {
+      long delayMs = executor.computeDelayBeforeNextRetry(
+          0, throttled(Duration.ofMillis(19500))).toMillis();
+      assertTrue(String.valueOf(delayMs), delayMs >= 19500 && delayMs <= 20000);
+      atMaxWait += delayMs == 20000 ? 1 : 0;
+    }
+    assertTrue(atMaxWait + " of 10000 at the maximum", atMaxWait < 100);
+  }
+
+  @Test
   public void withoutRetryAfterTheBackoffIsUnchanged() {
     RetryExecutor executor = new RetryExecutor(3, 1000, 20000, maxRandom());
     Throwable[] causes = {
         new RestClientException("boom", 429, 42901), new SocketTimeoutException(), null,
-        // Zero would retry at once with no jitter; negative is only possible through the
-        // public constructor
-        throttled(Duration.ZERO), throttled(Duration.ofSeconds(-5))
+        // Zero, or under a millisecond (an HTTP date about to pass), would retry at once with no
+        // jitter; negative is only possible through the public constructor
+        throttled(Duration.ZERO), throttled(Duration.ofNanos(500_000)),
+        throttled(Duration.ofSeconds(-5))
     };
     for (int attempt = 0; attempt < 6; attempt++) {
       for (Throwable cause : causes) {

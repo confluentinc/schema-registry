@@ -37,6 +37,8 @@ public class RetryExecutor {
   static int RETRIES_ATTEMPTED_CEILING =
       (int) Math.floor(Math.log(Integer.MAX_VALUE) / Math.log(2));
 
+  private static final Duration ONE_MILLISECOND = Duration.ofMillis(1);
+
   private final int maxRetries;
   private final Duration initialWaitMs;
   private final Duration maxWaitMs;
@@ -128,20 +130,23 @@ public class RetryExecutor {
    */
   protected Duration computeDelayBeforeNextRetry(int retriesAttempted, Throwable cause) {
     Duration retryAfter = retryAfterOf(cause);
-    // Zero (also a past date, perhaps from clock skew) would retry at once with no jitter, so it
-    // gets the usual backoff; negative is possible only through the public constructor
-    if (retryAfter == null || retryAfter.isZero() || retryAfter.isNegative()) {
+    // Under a millisecond (zero, a past date from clock skew, or a date about to pass) would retry
+    // at once with no jitter, so it gets the usual backoff; negative is possible only through the
+    // public constructor
+    if (retryAfter == null || retryAfter.compareTo(ONE_MILLISECOND) < 0) {
       return computeDelayBeforeNextRetry(retriesAttempted);
     }
     long maxWaitMillis = maxWaitMs.toMillis();
     // Compared as Durations: toMillis() overflows for a value as large as a server may send
     if (retryAfter.compareTo(maxWaitMs) >= 0) {
       // Jittered below the maximum, else every client cut to it would retry at the same instant
-      return Duration.ofMillis(maxWaitMillis - tenPercentJitter(maxWaitMillis));
+      return Duration.ofMillis(maxWaitMillis - jitterUpTo(maxWaitMillis / 10));
     }
     long retryAfterMs = retryAfter.toMillis();
+    // Bounded by the headroom below the maximum before sampling: clamping a sampled delay instead
+    // would pile retries up at exactly the maximum
     return Duration.ofMillis(
-        Math.min(retryAfterMs + tenPercentJitter(retryAfterMs), maxWaitMillis));
+        retryAfterMs + jitterUpTo(Math.min(retryAfterMs / 10, maxWaitMillis - retryAfterMs)));
   }
 
   protected Duration computeDelayBeforeNextRetry(int retriesAttempted) {
@@ -157,9 +162,8 @@ public class RetryExecutor {
         : null;
   }
 
-  private long tenPercentJitter(long delayMs) {
-    long maxJitterMs = delayMs / 10;
-    // Fits in an int: every delay passed is at most maxWaitMs, which came from an int
+  private long jitterUpTo(long maxJitterMs) {
+    // Fits in an int: every bound passed is at most maxWaitMs, which came from an int
     return maxJitterMs <= 0 ? 0 : random.nextInt((int) maxJitterMs + 1);
   }
 
