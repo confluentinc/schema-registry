@@ -22,18 +22,28 @@ import com.google.crypto.tink.Aead;
 import com.google.crypto.tink.KmsClient;
 import com.google.crypto.tink.KmsClients;
 import com.google.errorprone.annotations.CanIgnoreReturnValue;
+import io.confluent.kafka.schemaregistry.encryption.tink.KmsTimeouts;
 import java.nio.file.Paths;
 import java.security.GeneralSecurityException;
+import java.time.Duration;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.atomic.AtomicInteger;
 import javax.annotation.Nullable;
 import software.amazon.awssdk.auth.credentials.AwsCredentialsProvider;
 import software.amazon.awssdk.auth.credentials.DefaultCredentialsProvider;
 import software.amazon.awssdk.auth.credentials.ProfileCredentialsProvider;
 import software.amazon.awssdk.awscore.exception.AwsServiceException;
+import software.amazon.awssdk.http.SdkHttpConfigurationOption;
+import software.amazon.awssdk.http.apache.ApacheHttpClient;
 import software.amazon.awssdk.profiles.ProfileFile;
 import software.amazon.awssdk.regions.Region;
+import software.amazon.awssdk.services.kms.KmsClientBuilder;
 
 /**
  * An implementation of {@link KmsClient} for <a href="https://aws.amazon.com/kms/">AWS KMS</a>.
@@ -44,9 +54,19 @@ public final class AwsKmsClient implements KmsClient {
   /** The prefix of all keys stored in AWS KMS. */
   public static final String PREFIX = "aws-kms://";
 
+  /**
+   * Runs the timeout timers of every SDK client built with timeouts. The SDK default is a
+   * 5-thread pool per client whose threads live until the client is closed, which ours never are.
+   */
+  static final ScheduledExecutorService TIMEOUT_SCHEDULER = newTimeoutScheduler();
+
   @Nullable private software.amazon.awssdk.services.kms.KmsClient awsKms;
   @Nullable private String keyUri;
   @Nullable private AwsCredentialsProvider provider;
+  private KmsTimeouts timeouts = KmsTimeouts.NONE;
+  // SDK clients by region, built on first use: each one owns an HTTP connection pool.
+  private final Map<String, software.amazon.awssdk.services.kms.KmsClient> sdkClients =
+      new ConcurrentHashMap<>();
 
   /**
    * Constructs a generic AwsKmsClient that is not bound to any specific key.
@@ -129,6 +149,14 @@ public final class AwsKmsClient implements KmsClient {
   public KmsClient withCredentialsProvider(AwsCredentialsProvider provider)
       throws GeneralSecurityException {
     this.provider = provider;
+    sdkClients.clear();
+    return this;
+  }
+
+  @CanIgnoreReturnValue
+  public KmsClient withTimeouts(KmsTimeouts timeouts) {
+    this.timeouts = timeouts == null ? KmsTimeouts.NONE : timeouts;
+    sdkClients.clear();
     return this;
   }
 
@@ -167,16 +195,54 @@ public final class AwsKmsClient implements KmsClient {
       }
       String regionName = tokens.get(3);
       if (client == null) {
-        client =
-            software.amazon.awssdk.services.kms.KmsClient.builder()
-                .credentialsProvider(provider)
-                .region(Region.of(regionName))
-                .build();
+        client = sdkClients.computeIfAbsent(regionName, this::newSdkClient);
       }
       return new AwsKmsAead(client, keyId);
     } catch (AwsServiceException e) {
       throw new GeneralSecurityException("cannot load credentials from provider", e);
     }
+  }
+
+  private software.amazon.awssdk.services.kms.KmsClient newSdkClient(String regionName) {
+    KmsClientBuilder builder =
+        software.amazon.awssdk.services.kms.KmsClient.builder()
+            .credentialsProvider(provider)
+            .region(Region.of(regionName));
+    applyTimeouts(builder, timeouts);
+    return builder.build();
+  }
+
+  private static ScheduledExecutorService newTimeoutScheduler() {
+    AtomicInteger threads = new AtomicInteger();
+    ScheduledThreadPoolExecutor scheduler = new ScheduledThreadPoolExecutor(2, task -> {
+      Thread thread = new Thread(task, "aws-kms-timeout-" + threads.incrementAndGet());
+      thread.setDaemon(true);
+      return thread;
+    });
+    // A call cancels its timers when it returns; drop them then, not when they would have fired.
+    scheduler.setRemoveOnCancelPolicy(true);
+    return scheduler;
+  }
+
+  static final Duration DEFAULT_CONNECT_TIMEOUT = SdkHttpConfigurationOption.GLOBAL_HTTP_DEFAULTS
+      .get(SdkHttpConfigurationOption.CONNECTION_TIMEOUT);
+
+  static void applyTimeouts(KmsClientBuilder builder, KmsTimeouts timeouts) {
+    if (timeouts.isEmpty()) {
+      return;
+    }
+    ApacheHttpClient.Builder http = ApacheHttpClient.builder();
+    timeouts.connectTimeout().ifPresent(http::connectionTimeout);
+    timeouts.requestTimeout().ifPresent(http::socketTimeout);
+    builder.httpClientBuilder(http);
+    // Single call: a second overrideConfiguration would replace the first. The attempt timer
+    // starts before the connect, so it is connect + request.
+    builder.overrideConfiguration(c -> {
+      c.scheduledExecutorService(TIMEOUT_SCHEDULER);
+      timeouts.requestTimeout().ifPresent(request -> c.apiCallAttemptTimeout(
+          request.plus(timeouts.connectTimeout().orElse(DEFAULT_CONNECT_TIMEOUT))));
+      timeouts.operationTimeout().ifPresent(c::apiCallTimeout);
+    });
   }
 
   /**

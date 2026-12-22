@@ -20,12 +20,12 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
-import static org.mockito.Mockito.spy;
-import static org.mockito.Mockito.verify;
 
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
@@ -34,10 +34,13 @@ import com.fasterxml.jackson.databind.node.FloatNode;
 import com.fasterxml.jackson.databind.node.IntNode;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.NullNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.fasterxml.jackson.databind.node.TextNode;
+import com.github.erosb.jsonsKema.JsonObject;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
+import io.confluent.kafka.schemaregistry.CompatibilityPolicy;
 import io.confluent.kafka.schemaregistry.ParsedSchema;
 import io.confluent.kafka.schemaregistry.SchemaProvider;
 import io.confluent.kafka.schemaregistry.client.rest.entities.Metadata;
@@ -46,6 +49,9 @@ import io.confluent.kafka.schemaregistry.client.rest.entities.SchemaEntity;
 import io.confluent.kafka.schemaregistry.client.rest.entities.SchemaReference;
 import io.confluent.kafka.schemaregistry.json.diff.Difference;
 import io.confluent.kafka.schemaregistry.json.diff.SchemaDiff;
+import io.confluent.kafka.schemaregistry.json.jackson.Jackson;
+import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.net.URI;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -57,6 +63,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import org.everit.json.schema.ValidationException;
+import org.json.JSONObject;
 import org.junit.Test;
 
 public class JsonSchemaTest {
@@ -223,6 +230,171 @@ public class JsonSchemaTest {
     assertEquals(true, result.get("boolean").booleanValue());
     assertEquals(123, result.get("number").intValue());
     assertEquals("abc", result.get("string").textValue());
+  }
+
+  @Test
+  public void testDraft2020BigNumbersInObjectAndArrayValues() throws Exception {
+    String big = "3000000000";
+    String bigger = "123456789012345678901234567890";
+    JsonSchema schema = new JsonSchema("{\"$schema\": "
+        + "\"https://json-schema.org/draft/2020-12/schema\", \"properties\": {\n"
+        + "     \"c\": {\"const\": {\"id\": " + big + "}},\n"
+        + "     \"e\": {\"enum\": [[" + bigger + ", 1]]},\n"
+        + "     \"d\": {\"type\": \"object\", \"default\": {\"n\": " + big + ", \"f\": 1e400}}\n"
+        + "  },\n"
+        + "  \"x-custom\": {\"big\": [" + big + "]}\n"
+        + "}");
+
+    // The Everit view is translated from json-sKema; numbers must survive it intact
+    JsonNode raw = objectMapper.copy()
+        .enable(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS)
+        .readTree(schema.rawSchema().toString());
+    JsonNode props = raw.get("properties");
+    assertEquals(new BigInteger(big), props.get("c").get("const").get("id").bigIntegerValue());
+    assertEquals(new BigInteger(bigger),
+        props.get("e").get("enum").get(0).get(0).bigIntegerValue());
+    assertEquals(new BigInteger(big), props.get("d").get("default").get("n").bigIntegerValue());
+    assertEquals(0, new BigDecimal("1e400")
+        .compareTo(props.get("d").get("default").get("f").decimalValue()));
+    assertEquals(new BigInteger(big), raw.get("x-custom").get("big").get(0).bigIntegerValue());
+  }
+
+  @Test
+  public void testDraft2020DefaultsInCompositionsAndRefs() throws Exception {
+    String draft2020 = "{\"$schema\": \"https://json-schema.org/draft/2020-12/schema\", ";
+
+    // oneOf: only the matching branch contributes defaults
+    JsonNode result = new JsonSchema(draft2020 + "\"oneOf\": ["
+        + "{\"properties\": {\"k\": {\"const\": 1}, \"a\": {\"default\": \"A\"}}, \"required\": [\"k\"]},"
+        + "{\"properties\": {\"k\": {\"const\": 2}, \"b\": {\"default\": \"B\"}}, \"required\": [\"k\"]}"
+        + "]}").validate(objectMapper.readTree("{\"k\": 2}"));
+    assertEquals(objectMapper.readTree("{\"k\": 2, \"b\": \"B\"}"), result);
+
+    // anyOf: every matching branch contributes defaults
+    result = new JsonSchema(draft2020 + "\"anyOf\": ["
+        + "{\"properties\": {\"a\": {\"default\": \"A\"}}},"
+        + "{\"properties\": {\"b\": {\"default\": \"B\"}}}"
+        + "]}").validate(objectMapper.readTree("{}"));
+    assertEquals(objectMapper.readTree("{\"a\": \"A\", \"b\": \"B\"}"), result);
+
+    // $ref, array items and unevaluatedProperties
+    result = new JsonSchema(draft2020
+        + "\"$defs\": {\"X\": {\"properties\": {\"i\": {\"default\": 1}}}},"
+        + "\"properties\": {\"x\": {\"$ref\": \"#/$defs/X\"},"
+        + "\"arr\": {\"items\": {\"$ref\": \"#/$defs/X\"}}, \"d\": {\"default\": 2}},"
+        + "\"unevaluatedProperties\": false"
+        + "}").validate(objectMapper.readTree("{\"x\": {}, \"arr\": [{}, {\"i\": 5}]}"));
+    assertEquals(objectMapper.readTree(
+        "{\"x\": {\"i\": 1}, \"arr\": [{\"i\": 1}, {\"i\": 5}], \"d\": 2}"), result);
+
+    // Draft 2019-09 goes through the same validator
+    result = new JsonSchema("{\"$schema\": \"https://json-schema.org/draft/2019-09/schema\", "
+        + "\"properties\": {\"n\": {\"properties\": {\"i\": {\"default\": 1}}}, "
+        + "\"d\": {\"default\": 2}}}").validate(objectMapper.readTree("{\"n\": {}}"));
+    assertEquals(objectMapper.readTree("{\"n\": {\"i\": 1}, \"d\": 2}"), result);
+  }
+
+  @Test
+  public void testDraft2020BinaryInObjectAndArray() throws Exception {
+    String draft2020 = "{\"$schema\": \"https://json-schema.org/draft/2020-12/schema\", ";
+    byte[] bytes = new byte[] {1, 2, 3};
+
+    // Binary nodes are validated as base64 strings; a default forces the result to be rebuilt
+    ObjectNode object = objectMapper.createObjectNode();
+    object.put("bin", bytes);
+    JsonNode result = new JsonSchema(draft2020 + "\"properties\": {"
+        + "\"bin\": {\"type\": \"string\"}, \"d\": {\"default\": 1}}}").validate(object);
+    assertEquals("AQID", result.get("bin").textValue());
+    assertEquals(1, result.get("d").intValue());
+
+    ArrayNode array = objectMapper.createArrayNode();
+    array.add(bytes);
+    result = new JsonSchema(draft2020
+        + "\"prefixItems\": [{\"type\": \"string\"}, {\"default\": 1}]}").validate(array);
+    assertEquals(objectMapper.readTree("[\"AQID\", 1]"), result);
+  }
+
+  public static class BinaryHolder {
+    public byte[] bin = new byte[] {1, 2, 3};
+  }
+
+  @Test
+  public void testEveritValidateBinaryAndCollections() throws Exception {
+    org.everit.json.schema.Schema binSchema = new JsonSchema("{\"properties\": {\"bin\": {\"const\": \"AQID\"}}, "
+        + "\"required\": [\"bin\"]}").rawSchema();
+
+    // A byte[] in a POJO, Map or Java array is validated as its base64 string
+    assertEquals("AQID", JsonSchema.validate(binSchema, new BinaryHolder()).get("bin").textValue());
+    Map<String, Object> map = new HashMap<>();
+    map.put("bin", new byte[] {1, 2, 3});
+    assertEquals("AQID", JsonSchema.validate(binSchema, map).get("bin").textValue());
+    org.everit.json.schema.Schema stringItems = new JsonSchema("{\"items\": {\"const\": \"AQID\"}}").rawSchema();
+    assertEquals(objectMapper.readTree("[\"AQID\"]"),
+        JsonSchema.validate(stringItems, new Object[] {new byte[] {1, 2, 3}}));
+
+    // A List is validated as an array, not as an empty object
+    assertEquals(objectMapper.readTree("[\"AQID\"]"),
+        JsonSchema.validate(stringItems, Collections.singletonList("AQID")));
+    assertThrows(ValidationException.class,
+        () -> JsonSchema.validate(stringItems, Collections.singletonList(1)));
+  }
+
+  @Test
+  public void testObjectDeserializersRejectNonObjects() {
+    ObjectMapper mapper = Jackson.newObjectMapper();
+    for (Class<?> type : Arrays.asList(JSONObject.class, JsonObject.class)) {
+      assertThrows(IllegalArgumentException.class,
+          () -> mapper.convertValue(Collections.singletonList(1), type));
+      assertThrows(IllegalArgumentException.class, () -> mapper.convertValue("s", type));
+    }
+  }
+
+  @Test
+  public void testRecordWithDefaultsToJsonSchemaDraft2020() throws Exception {
+    JsonSchema schema = new JsonSchema("{\"$schema\": "
+        + "\"https://json-schema.org/draft/2020-12/schema\", \"properties\": {\n"
+        + "     \"null\": {\"type\": \"null\", \"default\": null},\n"
+        + "     \"boolean\": {\"type\": \"boolean\", \"default\": true},\n"
+        + "     \"number\": {\"type\": \"number\", \"default\": 123},\n"
+        + "     \"string\": {\"type\": \"string\", \"default\": \"abc\"},\n"
+        + "     \"bigint\": {\"type\": \"integer\", \"default\": 123456789012345678901234567890},\n"
+        + "     \"decimal\": {\"type\": \"number\", \"default\": 1.25},\n"
+        + "     \"nested\": {\"type\": \"object\", \"properties\": {\n"
+        + "       \"inner\": {\"type\": \"string\", \"default\": \"def\"}}}\n"
+        + "  },\n"
+        + "  \"additionalProperties\": false\n"
+        + "}");
+
+    JsonNode envelope = (JsonNode) JsonSchemaUtils.toObject("{\"nested\": {}}", schema);
+    JsonNode result = (JsonNode) JsonSchemaUtils.getValue(envelope);
+    assertTrue(result.get("null").isNull());
+    assertTrue(result.get("boolean").booleanValue());
+    assertEquals(123, result.get("number").intValue());
+    assertEquals("abc", result.get("string").textValue());
+    assertEquals(new BigInteger("123456789012345678901234567890"),
+        result.get("bigint").bigIntegerValue());
+    assertEquals(1.25, result.get("decimal").doubleValue(), 0.0);
+    assertEquals("def", result.get("nested").get("inner").textValue());
+
+    // A float in the data is kept when defaults are filled in beside it
+    result = schema.validate(objectMapper.copy()
+        .enable(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS)
+        .readTree("{\"decimal\": 2.5}"));
+    assertEquals(new BigDecimal("2.5"), result.get("decimal").decimalValue());
+    assertEquals("abc", result.get("string").textValue());
+
+    // Key order and an explicit null are kept, with defaults appended
+    result = schema.validate(
+        objectMapper.readTree("{\"string\": \"s\", \"null\": null, \"boolean\": false}"));
+    List<String> names = new ArrayList<>();
+    result.fieldNames().forEachRemaining(names::add);
+    assertEquals(Arrays.asList("string", "null", "boolean", "number", "bigint", "decimal"), names);
+    assertTrue(result.get("null").isNull());
+
+    // With nothing to fill in, the same node is returned
+    JsonNode full = objectMapper.readTree("{\"null\": null, \"boolean\": false, \"number\": 1, "
+        + "\"string\": \"s\", \"bigint\": 1, \"decimal\": 1.5, \"nested\": {\"inner\": \"i\"}}");
+    assertSame(full, schema.validate(full));
   }
 
   @Test(expected = ValidationException.class)
@@ -830,6 +1002,43 @@ public class JsonSchemaTest {
     Metadata metadata = new Metadata(pathTags, null, null);
     resultSchema = resultSchema.copy(metadata, null);
     assertEquals(ImmutableSet.of("EXTERNAL"), resultSchema.tags());
+  }
+
+  @Test
+  public void testAddBeforeRemoveTags() {
+    String schemaString = "{\n" +
+      "  \"$schema\": \"http://json-schema.org/draft-07/schema#\",\n" +
+      "  \"title\": \"SampleRecord\",\n" +
+      "  \"type\": \"object\",\n" +
+      "  \"properties\": {\n" +
+      "    \"myfield1\": {\n" +
+      "      \"type\": \"string\",\n" +
+      "      \"confluent:tags\": [ \"EXISTING\" ]\n" +
+      "    }\n" +
+      "  }\n" +
+      "}";
+
+    JsonSchema schema = new JsonSchema(schemaString);
+    SchemaEntity fieldEntity = new SchemaEntity("object.myfield1",
+        SchemaEntity.EntityType.SR_FIELD);
+
+    // Use same tag "OVERLAP" in both add and remove, plus "EXISTING" in remove
+    Map<SchemaEntity, Set<String>> tagsToAdd = new HashMap<>();
+    tagsToAdd.put(fieldEntity, ImmutableSet.of("OVERLAP", "NEW"));
+    Map<SchemaEntity, Set<String>> tagsToRemove = new HashMap<>();
+    tagsToRemove.put(fieldEntity, ImmutableSet.of("OVERLAP", "EXISTING"));
+
+    // addBeforeRemove=true: add then remove, so OVERLAP is removed (remove wins)
+    ParsedSchema resultAddFirst = schema.copy(tagsToAdd, tagsToRemove, true);
+    Map<SchemaEntity, Set<String>> expectedAddFirst = new HashMap<>();
+    expectedAddFirst.put(fieldEntity, ImmutableSet.of("NEW"));
+    assertEquals(expectedAddFirst, resultAddFirst.inlineTaggedEntities());
+
+    // addBeforeRemove=false: remove then add, so OVERLAP is added (add wins)
+    ParsedSchema resultRemoveFirst = schema.copy(tagsToAdd, tagsToRemove, false);
+    Map<SchemaEntity, Set<String>> expectedRemoveFirst = new HashMap<>();
+    expectedRemoveFirst.put(fieldEntity, ImmutableSet.of("OVERLAP", "NEW"));
+    assertEquals(expectedRemoveFirst, resultRemoveFirst.inlineTaggedEntities());
   }
 
   @Test
@@ -2211,6 +2420,199 @@ public class JsonSchemaTest {
         + "}";
     JsonSchema jsonSchema = new JsonSchema(schemaString);
     assertNotNull(jsonSchema.rawSchema());
+  }
+
+  @Test
+  public void testLenientPolicyWithSimpleAllOf() {
+    String originalSchema = "{\n"
+        + "  \"type\": \"object\",\n"
+        + "  \"allOf\": [\n"
+        + "    {\"properties\": {\"name\": {\"type\": \"string\"}}, \"required\": [\"name\"]},\n"
+        + "    {\"properties\": {\"age\": {\"type\": \"number\"}}}\n"
+        + "  ]\n"
+        + "}";
+
+    // Add optional property to open content model in second subschema
+    String updatedSchema = "{\n"
+        + "  \"type\": \"object\",\n"
+        + "  \"allOf\": [\n"
+        + "    {\"properties\": {\"name\": {\"type\": \"string\"}}, \"required\": [\"name\"]},\n"
+        + "    {\"properties\": {\"age\": {\"type\": \"number\"}, \"email\": {\"type\": \"string\"}}}\n"
+        + "  ]\n"
+        + "}";
+
+    JsonSchema original = new JsonSchema(originalSchema);
+    JsonSchema updated = new JsonSchema(updatedSchema);
+
+    // Strict should reject
+    List<String> strictErrors = updated.isBackwardCompatible(CompatibilityPolicy.STRICT, original);
+    assertFalse("Strict policy should reject", strictErrors.isEmpty());
+
+    // Lenient should allow
+    List<String> lenientErrors = updated.isBackwardCompatible(CompatibilityPolicy.LENIENT, original);
+    assertTrue("Lenient policy should allow adding optional properties. Errors: " + lenientErrors,
+               lenientErrors.isEmpty());
+  }
+
+  // The following tests cover the {add,remove} x {optional,required} x {closed,open} matrix
+  // for backward compatibility under STRICT vs LENIENT policies.
+
+  @Test
+  public void testStrictVsLenientAddOptionalToClosedModel() {
+    String original = "{\"type\":\"object\","
+        + "\"properties\":{\"name\":{\"type\":\"string\"}},"
+        + "\"required\":[\"name\"],"
+        + "\"additionalProperties\":false}";
+    String updated = "{\"type\":\"object\","
+        + "\"properties\":{\"name\":{\"type\":\"string\"},\"email\":{\"type\":\"string\"}},"
+        + "\"required\":[\"name\"],"
+        + "\"additionalProperties\":false}";
+    assertCompatible(original, updated, CompatibilityPolicy.STRICT);
+    assertCompatible(original, updated, CompatibilityPolicy.LENIENT);
+  }
+
+  @Test
+  public void testStrictVsLenientAddOptionalToOpenModel() {
+    String original = "{\"type\":\"object\","
+        + "\"properties\":{\"name\":{\"type\":\"string\"}},"
+        + "\"required\":[\"name\"],"
+        + "\"additionalProperties\":true}";
+    String updated = "{\"type\":\"object\","
+        + "\"properties\":{\"name\":{\"type\":\"string\"},\"email\":{\"type\":\"string\"}},"
+        + "\"required\":[\"name\"],"
+        + "\"additionalProperties\":true}";
+    assertIncompatible(original, updated, CompatibilityPolicy.STRICT);
+    assertCompatible(original, updated, CompatibilityPolicy.LENIENT);
+  }
+
+  @Test
+  public void testStrictVsLenientRemoveOptionalFromClosedModel() {
+    String original = "{\"type\":\"object\","
+        + "\"properties\":{\"name\":{\"type\":\"string\"},\"email\":{\"type\":\"string\"}},"
+        + "\"required\":[\"name\"],"
+        + "\"additionalProperties\":false}";
+    String updated = "{\"type\":\"object\","
+        + "\"properties\":{\"name\":{\"type\":\"string\"}},"
+        + "\"required\":[\"name\"],"
+        + "\"additionalProperties\":false}";
+    assertIncompatible(original, updated, CompatibilityPolicy.STRICT);
+    assertCompatible(original, updated, CompatibilityPolicy.LENIENT);
+  }
+
+  @Test
+  public void testStrictVsLenientRemoveOptionalFromOpenModel() {
+    String original = "{\"type\":\"object\","
+        + "\"properties\":{\"name\":{\"type\":\"string\"},\"email\":{\"type\":\"string\"}},"
+        + "\"required\":[\"name\"],"
+        + "\"additionalProperties\":true}";
+    String updated = "{\"type\":\"object\","
+        + "\"properties\":{\"name\":{\"type\":\"string\"}},"
+        + "\"required\":[\"name\"],"
+        + "\"additionalProperties\":true}";
+    assertCompatible(original, updated, CompatibilityPolicy.STRICT);
+    assertCompatible(original, updated, CompatibilityPolicy.LENIENT);
+  }
+
+  @Test
+  public void testStrictVsLenientAddRequiredToClosedModel() {
+    String original = "{\"type\":\"object\","
+        + "\"properties\":{\"name\":{\"type\":\"string\"}},"
+        + "\"required\":[\"name\"],"
+        + "\"additionalProperties\":false}";
+    String updated = "{\"type\":\"object\","
+        + "\"properties\":{\"name\":{\"type\":\"string\"},\"email\":{\"type\":\"string\"}},"
+        + "\"required\":[\"name\",\"email\"],"
+        + "\"additionalProperties\":false}";
+    assertIncompatible(original, updated, CompatibilityPolicy.STRICT);
+    assertIncompatible(original, updated, CompatibilityPolicy.LENIENT);
+  }
+
+  @Test
+  public void testStrictVsLenientAddRequiredWithDefaultToClosedModel() {
+    String original = "{\"type\":\"object\","
+        + "\"properties\":{\"name\":{\"type\":\"string\"}},"
+        + "\"required\":[\"name\"],"
+        + "\"additionalProperties\":false}";
+    String updated = "{\"type\":\"object\","
+        + "\"properties\":{\"name\":{\"type\":\"string\"},"
+        + "\"email\":{\"type\":\"string\",\"default\":\"unknown\"}},"
+        + "\"required\":[\"name\",\"email\"],"
+        + "\"additionalProperties\":false}";
+    assertCompatible(original, updated, CompatibilityPolicy.STRICT);
+    assertCompatible(original, updated, CompatibilityPolicy.LENIENT);
+  }
+
+  @Test
+  public void testStrictVsLenientAddRequiredToOpenModel() {
+    String original = "{\"type\":\"object\","
+        + "\"properties\":{\"name\":{\"type\":\"string\"}},"
+        + "\"required\":[\"name\"],"
+        + "\"additionalProperties\":true}";
+    String updated = "{\"type\":\"object\","
+        + "\"properties\":{\"name\":{\"type\":\"string\"},\"email\":{\"type\":\"string\"}},"
+        + "\"required\":[\"name\",\"email\"],"
+        + "\"additionalProperties\":true}";
+    assertIncompatible(original, updated, CompatibilityPolicy.STRICT);
+    assertIncompatible(original, updated, CompatibilityPolicy.LENIENT);
+  }
+
+  @Test
+  public void testStrictVsLenientAddRequiredWithDefaultToOpenModel() {
+    String original = "{\"type\":\"object\","
+        + "\"properties\":{\"name\":{\"type\":\"string\"}},"
+        + "\"required\":[\"name\"],"
+        + "\"additionalProperties\":true}";
+    String updated = "{\"type\":\"object\","
+        + "\"properties\":{\"name\":{\"type\":\"string\"},"
+        + "\"email\":{\"type\":\"string\",\"default\":\"unknown\"}},"
+        + "\"required\":[\"name\",\"email\"],"
+        + "\"additionalProperties\":true}";
+    assertIncompatible(original, updated, CompatibilityPolicy.STRICT);
+    assertCompatible(original, updated, CompatibilityPolicy.LENIENT);
+  }
+
+  @Test
+  public void testStrictVsLenientRemoveRequiredFromClosedModel() {
+    String original = "{\"type\":\"object\","
+        + "\"properties\":{\"name\":{\"type\":\"string\"},\"email\":{\"type\":\"string\"}},"
+        + "\"required\":[\"name\",\"email\"],"
+        + "\"additionalProperties\":false}";
+    String updated = "{\"type\":\"object\","
+        + "\"properties\":{\"name\":{\"type\":\"string\"}},"
+        + "\"required\":[\"name\"],"
+        + "\"additionalProperties\":false}";
+    assertIncompatible(original, updated, CompatibilityPolicy.STRICT);
+    assertCompatible(original, updated, CompatibilityPolicy.LENIENT);
+  }
+
+  @Test
+  public void testStrictVsLenientRemoveRequiredFromOpenModel() {
+    String original = "{\"type\":\"object\","
+        + "\"properties\":{\"name\":{\"type\":\"string\"},\"email\":{\"type\":\"string\"}},"
+        + "\"required\":[\"name\",\"email\"],"
+        + "\"additionalProperties\":true}";
+    String updated = "{\"type\":\"object\","
+        + "\"properties\":{\"name\":{\"type\":\"string\"}},"
+        + "\"required\":[\"name\"],"
+        + "\"additionalProperties\":true}";
+    assertCompatible(original, updated, CompatibilityPolicy.STRICT);
+    assertCompatible(original, updated, CompatibilityPolicy.LENIENT);
+  }
+
+  private static void assertCompatible(
+      String originalSchema, String updatedSchema, CompatibilityPolicy policy) {
+    JsonSchema original = new JsonSchema(originalSchema);
+    JsonSchema updated = new JsonSchema(updatedSchema);
+    List<String> errors = updated.isBackwardCompatible(policy, original);
+    assertTrue(policy + " policy should accept change. Errors: " + errors, errors.isEmpty());
+  }
+
+  private static void assertIncompatible(
+      String originalSchema, String updatedSchema, CompatibilityPolicy policy) {
+    JsonSchema original = new JsonSchema(originalSchema);
+    JsonSchema updated = new JsonSchema(updatedSchema);
+    List<String> errors = updated.isBackwardCompatible(policy, original);
+    assertFalse(policy + " policy should reject change", errors.isEmpty());
   }
 
   static class TestObj {

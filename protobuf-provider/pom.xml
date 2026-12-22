@@ -6,7 +6,7 @@
     <parent>
         <groupId>io.confluent</groupId>
         <artifactId>kafka-schema-registry-parent</artifactId>
-        <version>7.9.12-0</version>
+        <version>8.0.10-0</version>
     </parent>
 
     <licenses>
@@ -25,6 +25,10 @@
     <artifactId>kafka-protobuf-provider</artifactId>
     <packaging>jar</packaging>
     <name>kafka-protobuf-provider</name>
+
+    <properties>
+        <java.version>11</java.version>
+    </properties>
 
     <dependencies>
         <dependency>
@@ -91,10 +95,6 @@
 
     <build>
         <plugins>
-            <plugin>
-                <groupId>com.github.os72</groupId>
-                <artifactId>protoc-jar-maven-plugin</artifactId>
-            </plugin>
             <plugin>
                 <groupId>com.diffplug.spotless</groupId>
                 <artifactId>spotless-maven-plugin</artifactId>

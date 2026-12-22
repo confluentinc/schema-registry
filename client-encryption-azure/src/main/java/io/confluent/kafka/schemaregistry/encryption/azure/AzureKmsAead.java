@@ -88,9 +88,24 @@ public final class AzureKmsAead implements Aead {
     this.clientFactory = clientFactory;
   }
 
+  // The scope makes the Key Vault requests of one encrypt or decrypt share one operation timeout.
   @Override
   public byte[] encrypt(final byte[] plaintext, final byte[] associatedData)
       throws GeneralSecurityException {
+    try (DeadlineRetryPolicy.OperationScope scope = DeadlineRetryPolicy.beginOperation()) {
+      return doEncrypt(plaintext);
+    }
+  }
+
+  @Override
+  public byte[] decrypt(final byte[] ciphertext, final byte[] associatedData)
+      throws GeneralSecurityException {
+    try (DeadlineRetryPolicy.OperationScope scope = DeadlineRetryPolicy.beginOperation()) {
+      return doDecrypt(ciphertext);
+    }
+  }
+
+  private byte[] doEncrypt(final byte[] plaintext) throws GeneralSecurityException {
     if (encryptTarget == null) {
       try {
         return defaultClient.encrypt(this.algorithm, plaintext).getCipherText();
@@ -132,9 +147,7 @@ public final class AzureKmsAead implements Aead {
     }
   }
 
-  @Override
-  public byte[] decrypt(final byte[] ciphertext, final byte[] associatedData)
-      throws GeneralSecurityException {
+  private byte[] doDecrypt(final byte[] ciphertext) throws GeneralSecurityException {
     CryptographyClient client = defaultClient;
     byte[] wrapped = ciphertext;
     String version = extractVersion(ciphertext);
@@ -198,28 +211,15 @@ public final class AzureKmsAead implements Aead {
    * lifetime, and old, un-prefixed ciphertext must remain decryptable.
    */
   private static String extractVersion(byte[] ciphertext) {
-    // hasPrefix compares the prefix range in place, avoiding an array copy on every call (this
-    // runs for every decrypt(), including the common case of legacy, un-prefixed ciphertext).
+    // Arrays.mismatch compares the prefix range in place, avoiding an array copy on every call
+    // (this runs for every decrypt(), including the common case of legacy, un-prefixed
+    // ciphertext).
     if (ciphertext.length < HEADER_LENGTH
-        || !hasPrefix(ciphertext)
+        || Arrays.mismatch(ciphertext, 0, PREFIX.length, PREFIX, 0, PREFIX.length) != -1
         || ciphertext[HEADER_LENGTH - 1] != ':') {
       return null;
     }
     return new String(
         ciphertext, PREFIX.length, VERSION_LENGTH, StandardCharsets.US_ASCII);
-  }
-
-  /**
-   * Returns true if the first {@code PREFIX.length} bytes of {@code ciphertext} equal
-   * {@code PREFIX}. Only called after confirming {@code ciphertext.length >= HEADER_LENGTH}, so
-   * this never reads out of bounds.
-   */
-  private static boolean hasPrefix(byte[] ciphertext) {
-    for (int i = 0; i < PREFIX.length; i++) {
-      if (ciphertext[i] != PREFIX[i]) {
-        return false;
-      }
-    }
-    return true;
   }
 }

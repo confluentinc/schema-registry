@@ -7,7 +7,7 @@
     <parent>
         <groupId>io.confluent</groupId>
         <artifactId>kafka-schema-registry-parent</artifactId>
-        <version>7.9.12-0</version>
+        <version>8.0.10-0</version>
     </parent>
 
     <licenses>
@@ -83,7 +83,6 @@
             <plugin>
                 <groupId>io.confluent</groupId>
                 <artifactId>kafka-connect-maven-plugin</artifactId>
-                <version>0.11.0</version>
                 <executions>
                     <execution>
                         <goals>
