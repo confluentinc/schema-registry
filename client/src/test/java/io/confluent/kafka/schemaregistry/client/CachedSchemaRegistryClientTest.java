@@ -35,6 +35,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
@@ -44,6 +45,7 @@ import org.apache.kafka.common.config.ConfigException;
 import io.confluent.kafka.schemaregistry.avro.AvroSchema;
 import io.confluent.kafka.schemaregistry.client.rest.exceptions.RestClientException;
 import io.confluent.kafka.schemaregistry.client.rest.entities.Schema;
+import io.confluent.kafka.schemaregistry.client.rest.entities.SchemaReference;
 import io.confluent.kafka.schemaregistry.client.rest.entities.SchemaString;
 import io.confluent.kafka.schemaregistry.client.rest.entities.Mode;
 import io.confluent.kafka.schemaregistry.client.rest.entities.requests.ModeUpdateRequest;
@@ -57,11 +59,13 @@ import static org.easymock.EasyMock.createNiceMock;
 import static org.easymock.EasyMock.eq;
 import static org.easymock.EasyMock.expect;
 import static org.easymock.EasyMock.expectLastCall;
+import static org.easymock.EasyMock.isNull;
 import static org.easymock.EasyMock.replay;
 import static org.easymock.EasyMock.reset;
 import static org.easymock.EasyMock.verify;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
 public class CachedSchemaRegistryClientTest {
@@ -69,6 +73,8 @@ public class CachedSchemaRegistryClientTest {
   private static final int CACHE_CAPACITY = 5;
   private static final String SCHEMA_STR_0 = avroSchemaString(0);
   private static final AvroSchema AVRO_SCHEMA_0 = avroSchema(0);
+  private static final AvroSchema AVRO_SCHEMA_0_WITH_METADATA =
+      AVRO_SCHEMA_0.copy(new Metadata(null, ImmutableMap.of("confluent:version", "1"), null), null);
   private static final AvroSchema SCHEMA_WITH_DECIMAL = new AvroSchema(
           "{\n"
               + "    \"type\": \"record\",\n"
@@ -240,6 +246,40 @@ public class CachedSchemaRegistryClientTest {
   }
 
   @Test
+  public void testRegisterFollowedByLookupWillSkipCache() throws Exception {
+    expect(restService.registerSchema(anyObject(RegisterSchemaRequest.class),
+        eq(SUBJECT_0), anyBoolean()))
+        .andReturn(new RegisterSchemaResponse(ID_25))
+        .once();
+    expect(restService.lookUpSubjectVersion(anyObject(RegisterSchemaRequest.class),
+        eq(SUBJECT_0), anyBoolean(), anyBoolean()))
+        .andReturn(new Schema(SUBJECT_0, ID_25))
+        .once();
+
+    replay(restService);
+
+    assertEquals(ID_25, client.register(SUBJECT_0, SCHEMA_WITH_DECIMAL, VERSION_1, ID_25));
+    assertEquals(ID_25, client.getIdWithResponse(SUBJECT_0, SCHEMA_WITH_DECIMAL, false).getId());
+
+    verify(restService);
+  }
+
+  @Test
+  public void testRegisterFollowedByIdLookupWillReturnRegisteredSchema() throws Exception {
+    expect(restService.registerSchema(anyObject(RegisterSchemaRequest.class),
+        eq(SUBJECT_0), anyBoolean()))
+        .andReturn(new RegisterSchemaResponse(new Schema(SUBJECT_0, 1, ID_25, AVRO_SCHEMA_0_WITH_METADATA)))
+        .once();
+
+    replay(restService);
+
+    assertEquals(ID_25, client.register(SUBJECT_0, AVRO_SCHEMA_0, VERSION_1, ID_25));
+    assertEquals(AVRO_SCHEMA_0_WITH_METADATA, client.getSchemaById(ID_25));
+
+    verify(restService);
+  }
+
+  @Test
   public void testRegisterOverCapacity() throws Exception {
     expect(restService.registerSchema(anyObject(RegisterSchemaRequest.class),
         anyString(), anyBoolean()))
@@ -284,6 +324,171 @@ public class CachedSchemaRegistryClientTest {
         AVRO_SCHEMA_0.rawSchema(),
         ((AvroSchema) client.getSchemaBySubjectAndId(SUBJECT_0, ID_25)).rawSchema()
     ); // hit the cache
+
+    verify(restService);
+  }
+
+  // A schema fetched by GUID reads its references in the context of the subject it is read
+  // under, which the GUID alone does not tell; the GUID is fetched once for every context.
+  @Test
+  public void testGuidReadsReferencesInTheSubjectsContext() throws Exception {
+    String inA = "{\"type\": \"record\", \"name\": \"Y\", "
+        + "\"fields\": [{\"name\": \"f\", \"type\": \"int\"}]}";
+    String inB = "{\"type\": \"record\", \"name\": \"Y\", "
+        + "\"fields\": [{\"name\": \"g\", \"type\": \"string\"}]}";
+    SchemaString x = new SchemaString("{\"type\": \"record\", \"name\": \"X\", "
+        + "\"fields\": [{\"name\": \"a\", \"type\": \"Y\"}]}");
+    x.setReferences(Collections.singletonList(new SchemaReference("Y", "y", 1)));
+    expect(restService.getByGuid("g1", null)).andReturn(x).once();
+    expect(restService.getVersion(":.a:y", 1, true))
+        .andReturn(new Schema(":.a:y", 1, 7, AvroSchema.TYPE, Collections.emptyList(), inA))
+        .anyTimes();
+    expect(restService.getVersion(":.b:y", 1, true))
+        .andReturn(new Schema(":.b:y", 1, 8, AvroSchema.TYPE, Collections.emptyList(), inB))
+        .anyTimes();
+    replay(restService);
+
+    AvroSchema a = (AvroSchema) client.getSchemaBySubjectAndGuid(":.a:x", "g1", null);
+    AvroSchema b = (AvroSchema) client.getSchemaBySubjectAndGuid(":.b:x", "g1", null);
+    assertNotNull(a.rawSchema().getField("a").schema().getField("f"));
+    assertNotNull(b.rawSchema().getField("a").schema().getField("g"));
+    verify(restService);
+  }
+
+  // A GUID read without a subject, as a deserializer does to name the subject from the schema,
+  // and then with one, is fetched once.
+  @Test
+  public void testGuidReadWithAndWithoutASubjectIsFetchedOnce() throws Exception {
+    expect(restService.getByGuid("g1", null)).andReturn(new SchemaString(SCHEMA_STR_0)).once();
+    replay(restService);
+
+    AvroSchema bare = (AvroSchema) client.getSchemaByGuid("g1", null);
+    AvroSchema named = (AvroSchema) client.getSchemaBySubjectAndGuid(SUBJECT_0, "g1", null);
+    assertEquals(AVRO_SCHEMA_0.rawSchema(), bare.rawSchema());
+    assertEquals(AVRO_SCHEMA_0.rawSchema(), named.rawSchema());
+    verify(restService);
+  }
+
+  // A GUID looked up under a subject of one context does not lend that context's parse to a
+  // read by GUID alone, which reads the references in the default context.
+  @Test
+  public void testGuidLookedUpInAContextIsReadAloneInTheDefaultContext() throws Exception {
+    String inA = "{\"type\": \"record\", \"name\": \"Y\", "
+        + "\"fields\": [{\"name\": \"f\", \"type\": \"int\"}]}";
+    String inDefault = "{\"type\": \"record\", \"name\": \"Y\", "
+        + "\"fields\": [{\"name\": \"g\", \"type\": \"string\"}]}";
+    String body = "{\"type\": \"record\", \"name\": \"X\", "
+        + "\"fields\": [{\"name\": \"a\", \"type\": \"Y\"}]}";
+    List<SchemaReference> refs = Collections.singletonList(new SchemaReference("Y", "y", 1));
+    Schema found = new Schema(":.a:x", 1, 5, AvroSchema.TYPE, refs, body);
+    found.setGuid("g1");
+    expect(restService.lookUpSubjectVersion(anyObject(RegisterSchemaRequest.class),
+        eq(":.a:x"), anyBoolean(), anyBoolean())).andReturn(found);
+    SchemaString x = new SchemaString(body);
+    x.setReferences(refs);
+    expect(restService.getByGuid("g1", null)).andReturn(x);
+    expect(restService.getVersion("y", 1, true))
+        .andReturn(new Schema("y", 1, 8, AvroSchema.TYPE, Collections.emptyList(), inDefault))
+        .anyTimes();
+    replay(restService);
+
+    AvroSchema xa = new AvroSchema(body, refs, Collections.singletonMap("Y", inA), null);
+    assertEquals("g1", client.getGuid(":.a:x", xa));
+    AvroSchema alone = (AvroSchema) client.getSchemaByGuid("g1", null);
+    assertNotNull(alone.rawSchema().getField("a").schema().getField("g"));
+    verify(restService);
+  }
+
+  // A read by GUID alone parses without holding the client's lock: another thread parsing the
+  // same schema, whose references it fetches under the lock, would otherwise wait forever.
+  @Test
+  public void testAGuidReadAloneDoesNotParseHoldingTheLock() throws Exception {
+    String y = "{\"type\": \"record\", \"name\": \"Y\", "
+        + "\"fields\": [{\"name\": \"f\", \"type\": \"int\"}]}";
+    String body = "{\"type\": \"record\", \"name\": \"X\", "
+        + "\"fields\": [{\"name\": \"a\", \"type\": \"Y\"}]}";
+    List<SchemaReference> refs = Collections.singletonList(new SchemaReference("Y", "y", 1));
+    SchemaString x = new SchemaString(body);
+    x.setReferences(refs);
+    FutureTask<ParsedSchema> other = new FutureTask<>(() -> client.parseSchemaOrElseThrow(
+        new Schema("x", null, null, AvroSchema.TYPE, refs, body)));
+    // While the GUID's fetch holds the lock, the other thread parses and waits for the lock.
+    expect(restService.getByGuid("g1", null)).andAnswer(() -> {
+      Thread parser = new Thread(other);
+      parser.setDaemon(true);
+      parser.start();
+      long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+      while (parser.getState() != Thread.State.BLOCKED) {
+        assertTrue(System.nanoTime() < deadline);
+        Thread.onSpinWait();
+      }
+      return x;
+    });
+    expect(restService.getVersion("y", 1, true))
+        .andReturn(new Schema("y", 1, 8, AvroSchema.TYPE, Collections.emptyList(), y))
+        .anyTimes();
+    replay(restService);
+
+    FutureTask<ParsedSchema> read = new FutureTask<>(() -> client.getSchemaByGuid("g1", null));
+    Thread reader = new Thread(read);
+    reader.setDaemon(true);
+    reader.start();
+    assertNotNull(read.get(30, TimeUnit.SECONDS));
+    assertNotNull(other.get(30, TimeUnit.SECONDS));
+  }
+
+  @Test
+  public void testGuidCache() throws Exception {
+    expect(restService.registerSchema(anyObject(RegisterSchemaRequest.class),
+        eq(SUBJECT_0), anyBoolean()))
+        .andReturn(new RegisterSchemaResponse(ID_25));
+
+    // Expect only one call to getId (the rest should hit the cache)
+
+    SchemaString result = new SchemaString(SCHEMA_STR_0);
+    String guid = new Schema(SUBJECT_0, 1, ID_25, result).getGuid();
+    expect(restService.getByGuid(guid, null)).andReturn(result);
+
+    expect(restService.lookUpSubjectVersion(anyObject(RegisterSchemaRequest.class),
+        eq(SUBJECT_0), anyBoolean(), anyBoolean()))
+        .andReturn(new Schema(SUBJECT_0, 1, ID_25, result))
+        .once();
+    replay(restService);
+
+    assertEquals(ID_25, client.register(SUBJECT_0, AVRO_SCHEMA_0));
+    assertEquals(
+        AVRO_SCHEMA_0.rawSchema(),
+        ((AvroSchema) client.getSchemaByGuid(guid, null)).rawSchema()
+    );
+    assertEquals(
+        AVRO_SCHEMA_0.rawSchema(),
+        ((AvroSchema) client.getSchemaByGuid(guid, null)).rawSchema()
+    ); // hit the cache
+
+    assertEquals(guid, client.getGuid(SUBJECT_0, AVRO_SCHEMA_0));
+    assertEquals(guid, client.getGuid(SUBJECT_0, AVRO_SCHEMA_0)); // Hit cache
+
+    verify(restService);
+  }
+
+  @Test
+  public void testGetGuidWithNoGuidInResponseThrows() throws Exception {
+    // A stored schema without a body comes back without a guid; nothing is cached, so the
+    // registry is asked again
+    expect(restService.lookUpSubjectVersion(anyObject(RegisterSchemaRequest.class),
+        eq(SUBJECT_0), anyBoolean(), anyBoolean()))
+        .andReturn(new Schema(SUBJECT_0, 1, ID_25))
+        .times(2);
+    replay(restService);
+
+    for (int i = 0; i < 2; i++) {
+      try {
+        client.getGuid(SUBJECT_0, AVRO_SCHEMA_0);
+        fail("Expected an IOException for a missing guid");
+      } catch (IOException e) {
+        assertTrue(e.getMessage().contains("no guid"));
+      }
+    }
 
     verify(restService);
   }
@@ -618,6 +823,29 @@ public class CachedSchemaRegistryClientTest {
   }
 
   @Test
+  public void testGetSchemaEntities() throws Exception {
+    List<Schema> schemas = IntStream.range(0, 3)
+        .mapToObj(idx -> new Schema(
+                SUBJECT_0 + idx,
+                idx + 1,
+                idx + 25,
+                AvroSchema.TYPE,
+                Collections.emptyList(),
+                avroSchemaString(idx)
+          )
+        ).collect(Collectors.toList());
+
+    expect(restService.getSchemas(SUBJECT_0, true, false)).andReturn(schemas).times(2);
+
+    replay(restService);
+
+    // Unparsed and uncached, so each call asks the registry.
+    assertEquals(schemas, client.getSchemaEntities(SUBJECT_0, true, false));
+    assertEquals(schemas, client.getSchemaEntities(SUBJECT_0, true, false));
+    verify(restService);
+  }
+
+  @Test
   public void testLatestVersionCache() throws Exception {
     Map<String, Object> configs = new HashMap<>();
     configs.put(SchemaRegistryClientConfig.LATEST_CACHE_TTL_CONFIG, 60L);
@@ -836,6 +1064,21 @@ public class CachedSchemaRegistryClientTest {
     fakeTicker.advance(2, TimeUnit.SECONDS);
     Thread.sleep(100);
     client.getId(SUBJECT_0, AVRO_SCHEMA_0);
+  }
+
+  @Test
+  public void testGetSchemaMetadataInAFormatFindsADeletedVersion() throws Exception {
+    expect(restService.getVersion(anyObject(), eq(SUBJECT_0), eq(VERSION_1), eq("logical"),
+        eq(true), isNull()))
+        .andReturn(SCHEMA_DETAILS);
+
+    replay(restService);
+
+    SchemaMetadata metadata = client.getSchemaMetadata(SUBJECT_0, VERSION_1, "logical", true);
+    assertEquals(ID_25, metadata.getId());
+    assertEquals(SCHEMA_STR_0, metadata.getSchema());
+
+    verify(restService);
   }
 
   @Test

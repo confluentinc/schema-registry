@@ -39,6 +39,9 @@ public class JSONObjectDeserializer extends StdDeserializer<JSONObject> {
     JsonToken t = p.getCurrentToken();
     if (t == JsonToken.START_OBJECT) {
       t = p.nextToken();
+    } else if (t != JsonToken.FIELD_NAME && t != JsonToken.END_OBJECT) {
+      // Reject arrays and scalars, as the array deserializers do, rather than returning {}
+      return (JSONObject) ctxt.handleUnexpectedToken(handledType(), p);
     }
     for (; t == JsonToken.FIELD_NAME; t = p.nextToken()) {
       String fieldName = p.getCurrentName();
@@ -78,7 +81,7 @@ public class JSONObjectDeserializer extends StdDeserializer<JSONObject> {
             // Note: added conversion of byte[]
             Object o = p.getEmbeddedObject();
             if (o instanceof byte[]) {
-              o = p.getText();
+              o = ctxt.getBase64Variant().encode((byte[]) o);
             }
             ob.put(fieldName, o);
             continue;

@@ -22,7 +22,9 @@ import static io.confluent.kafka.schemaregistry.rules.RuleBase.DEFAULT_NAME;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 import static org.mockito.ArgumentMatchers.any;
@@ -36,6 +38,7 @@ import com.fasterxml.jackson.annotation.JsonSubTypes;
 import com.fasterxml.jackson.annotation.JsonTypeInfo;
 import com.fasterxml.jackson.annotation.JsonTypeInfo.As;
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSortedSet;
@@ -54,6 +57,7 @@ import io.confluent.kafka.schemaregistry.avro.AvroSchema;
 import io.confluent.kafka.schemaregistry.avro.AvroSchemaProvider;
 import io.confluent.kafka.schemaregistry.client.SchemaRegistryClient;
 import io.confluent.kafka.schemaregistry.client.SchemaRegistryClientFactory;
+import io.confluent.kafka.schemaregistry.client.rest.entities.ExecutionEnvironment;
 import io.confluent.kafka.schemaregistry.client.rest.entities.Metadata;
 import io.confluent.kafka.schemaregistry.client.rest.entities.Rule;
 import io.confluent.kafka.schemaregistry.client.rest.entities.RuleSet;
@@ -62,16 +66,20 @@ import io.confluent.kafka.schemaregistry.json.JsonSchemaProvider;
 import io.confluent.kafka.schemaregistry.protobuf.ProtobufSchema;
 import io.confluent.kafka.schemaregistry.protobuf.ProtobufSchemaProvider;
 import io.confluent.kafka.schemaregistry.rules.RuleBase;
+import io.confluent.kafka.schemaregistry.rules.RuleException;
 import io.confluent.kafka.schemaregistry.rules.WidgetBytesProto.PiiBytes;
 import io.confluent.kafka.schemaregistry.rules.WidgetBytesProto.WidgetBytes;
 import io.confluent.kafka.schemaregistry.rules.WidgetProto.Pii;
 import io.confluent.kafka.schemaregistry.rules.WidgetProto.Widget;
 import io.confluent.kafka.schemaregistry.testutil.FakeClock;
 import io.confluent.kafka.schemaregistry.testutil.MockSchemaRegistry;
+import io.confluent.kafka.schemaregistry.type.Variant;
+import io.confluent.kafka.schemaregistry.type.VariantUtils;
 import io.confluent.kafka.serializers.AbstractKafkaSchemaSerDe;
 import io.confluent.kafka.serializers.AbstractKafkaSchemaSerDeConfig;
 import io.confluent.kafka.serializers.KafkaAvroDeserializer;
 import io.confluent.kafka.serializers.KafkaAvroSerializer;
+import io.confluent.kafka.serializers.KafkaAvroSerializerConfig;
 import io.confluent.kafka.serializers.json.KafkaJsonSchemaDeserializer;
 import io.confluent.kafka.serializers.json.KafkaJsonSchemaSerializer;
 import io.confluent.kafka.serializers.protobuf.KafkaProtobufDeserializer;
@@ -88,11 +96,13 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.stream.Collectors;
+import io.confluent.avro.type.VariantConversion;
+import org.apache.avro.Conversion;
 import org.apache.avro.Schema;
-import org.apache.avro.Schema.Parser;
 import org.apache.avro.generic.GenericData;
 import org.apache.avro.generic.GenericRecord;
 import org.apache.avro.generic.IndexedRecord;
+import org.apache.avro.specific.SpecificRecordBase;
 import org.apache.kafka.common.errors.SerializationException;
 import org.apache.kafka.common.header.internals.RecordHeaders;
 import org.junit.After;
@@ -108,7 +118,7 @@ public abstract class FieldEncryptionExecutorTest {
     }
   }
 
-  protected final FieldEncryptionProperties fieldEncryptionProps;
+  protected final EncryptionProperties fieldEncryptionProps;
   protected final SchemaRegistryClient schemaRegistry;
   protected final DekRegistryClient dekRegistry;
   protected final KafkaAvroSerializer avroSerializer;
@@ -125,14 +135,14 @@ public abstract class FieldEncryptionExecutorTest {
   protected final KafkaJsonSchemaSerializer<AnnotatedOldWidget> jsonSchemaSerializer2;
   protected final KafkaJsonSchemaSerializer<Employee> jsonSchemaSerializer3;
   protected final KafkaJsonSchemaSerializer<SampleEvent> jsonSchemaSerializer4;
+  protected final KafkaJsonSchemaSerializer<JsonNode> jsonSchemaSerializer5;
   protected final KafkaJsonSchemaDeserializer<JsonNode> jsonSchemaDeserializer;
   protected final KafkaProtobufSerializer<Widget> protobufSerializer;
   protected final KafkaProtobufSerializer<WidgetBytes> protobufSerializerBytes;
+  protected final KafkaProtobufSerializer<DynamicMessage> protobufSerializerDynamic;
   protected final KafkaProtobufDeserializer<DynamicMessage> protobufDeserializer;
   protected final KafkaAvroSerializer badSerializer;
   protected final KafkaAvroDeserializer badDeserializer;
-  protected final KafkaAvroSerializer goodDekSerializer;
-  protected final KafkaAvroSerializer badDekSerializer;
   protected final String topic;
   protected final FakeClock fakeClock = new FakeClock();
 
@@ -162,7 +172,7 @@ public abstract class FieldEncryptionExecutorTest {
     avroDeserializer = new KafkaAvroDeserializer(schemaRegistry, clientProps);
 
     List<String> qualifiedRuleNames = ImmutableList.of("test-key:rule1", "test-value:rule1");
-    FieldEncryptionProperties qualifiedFieldEncryptionProps =
+    EncryptionProperties qualifiedFieldEncryptionProps =
         getFieldEncryptionProperties(qualifiedRuleNames, FieldEncryptionExecutor.class);
     Map<String, Object> qualifiedClientProps = qualifiedFieldEncryptionProps.getClientProperties("mock://");
     avroKeySerializer = new KafkaAvroSerializer();
@@ -188,10 +198,12 @@ public abstract class FieldEncryptionExecutorTest {
     jsonSchemaSerializer2 = new KafkaJsonSchemaSerializer<>(schemaRegistry, clientProps);
     jsonSchemaSerializer3 = new KafkaJsonSchemaSerializer<>(schemaRegistry, clientProps);
     jsonSchemaSerializer4 = new KafkaJsonSchemaSerializer<>(schemaRegistry, clientProps);
+    jsonSchemaSerializer5 = new KafkaJsonSchemaSerializer<>(schemaRegistry, clientProps);
     jsonSchemaDeserializer = new KafkaJsonSchemaDeserializer<>(schemaRegistry, clientProps);
 
     protobufSerializer = new KafkaProtobufSerializer<>(schemaRegistry, clientProps);
     protobufSerializerBytes = new KafkaProtobufSerializer<>(schemaRegistry, clientProps);
+    protobufSerializerDynamic = new KafkaProtobufSerializer<>(schemaRegistry, clientProps);
     protobufDeserializer = new KafkaProtobufDeserializer<>(schemaRegistry, clientProps);
 
     Map<String, Object> badClientProps = new HashMap<>(clientProps);
@@ -199,17 +211,9 @@ public abstract class FieldEncryptionExecutorTest {
     badClientProps.put(AbstractKafkaSchemaSerDeConfig.RULE_SERVICE_LOADER_ENABLE, false);
     badSerializer = new KafkaAvroSerializer(schemaRegistry, badClientProps);
     badDeserializer = new KafkaAvroDeserializer(schemaRegistry, badClientProps);
-
-    FieldEncryptionProperties goodDekProps = getFieldEncryptionProperties(ruleNames, GoodDekGenerator.class);
-    Map<String, Object> goodDekClientProps = goodDekProps.getClientProperties("mock://");
-    goodDekSerializer = new KafkaAvroSerializer(schemaRegistry, goodDekClientProps);
-
-    FieldEncryptionProperties badDekProps = getFieldEncryptionProperties(ruleNames, BadDekGenerator.class);
-    Map<String, Object> badDekClientProps = badDekProps.getClientProperties("mock://");
-    badDekSerializer = new KafkaAvroSerializer(schemaRegistry, badDekClientProps);
   }
 
-  protected abstract FieldEncryptionProperties getFieldEncryptionProperties(
+  protected abstract EncryptionProperties getFieldEncryptionProperties(
       List<String> ruleNames, Class<?> ruleExecutor);
 
   protected Cryptor addSpyToCryptor(AbstractKafkaSchemaSerDe serde) throws Exception {
@@ -224,7 +228,7 @@ public abstract class FieldEncryptionExecutorTest {
       executor = (FieldEncryptionExecutor) executorsByType.entrySet().iterator().next().getValue();
     }
     if (executor != null) {
-      Map<DekFormat, Cryptor> cryptors = executor.getCryptors();
+      Map<DekFormat, Cryptor> cryptors = executor.getEncryptionExecutor().getCryptors();
       Cryptor spy = spy(new Cryptor(dekFormat));
       cryptors.put(dekFormat, spy);
       return spy;
@@ -256,7 +260,7 @@ public abstract class FieldEncryptionExecutorTest {
     }
     if (executor != null) {
       // Check for existing cryptor
-      Map<DekFormat, Cryptor> cryptors = executor.getCryptors();
+      Map<DekFormat, Cryptor> cryptors = executor.getEncryptionExecutor().getCryptors();
       Cryptor cryptor = cryptors.get(dekFormat);
       if (cryptor != null) {
         return cryptor;
@@ -278,7 +282,7 @@ public abstract class FieldEncryptionExecutorTest {
         (FieldEncryptionExecutor) executors.get(FieldEncryptionExecutor.TYPE).entrySet()
             .iterator().next().getValue();
     if (executor != null) {
-      Map<DekFormat, Cryptor> cryptors = executor.getCryptors();
+      Map<DekFormat, Cryptor> cryptors = executor.getEncryptionExecutor().getCryptors();
       Cryptor spy = spy(new Cryptor(dekFormat));
       doThrow(new GeneralSecurityException()).when(spy).encrypt(any(), any(), any());
       doThrow(new GeneralSecurityException()).when(spy).decrypt(any(), any(), any());
@@ -422,6 +426,32 @@ public abstract class FieldEncryptionExecutorTest {
   }
 
   @Test
+  public void testKafkaAvroNonsharedKekPassthrough() throws Exception {
+    IndexedRecord avroRecord = createUserRecord();
+    AvroSchema avroSchema = new AvroSchema(createUserSchema());
+    Rule rule = new Rule("rule1", null, null, null,
+        FieldEncryptionExecutor.TYPE, ImmutableSortedSet.of("PII"), null, null, null, null, false);
+    RuleSet ruleSet = new RuleSet(Collections.emptyList(), ImmutableList.of(rule));
+    Metadata metadata = getMetadata("kek1");
+    avroSchema = avroSchema.copy(metadata, ruleSet);
+    schemaRegistry.register(topic + "-value", avroSchema);
+    dekRegistry.createKek("kek1", fieldEncryptionProps.getKmsType(),
+        fieldEncryptionProps.getKmsKeyId(), null, null, false);
+
+    RecordHeaders headers = new RecordHeaders();
+    byte[] bytes = avroSerializer.serialize(topic, headers, avroRecord);
+
+    Map<String, Object> passthroughProps = fieldEncryptionProps.getClientProperties("mock://");
+    passthroughProps.put(EncryptionExecutor.ENCRYPT_NONSHARED_KEK_PASSTHROUGH, "true");
+    KafkaAvroDeserializer passthroughDeserializer =
+        new KafkaAvroDeserializer(schemaRegistry, passthroughProps);
+
+    GenericRecord record = (GenericRecord) passthroughDeserializer.deserialize(
+        topic, headers, bytes);
+    assertNotEquals("testUser", record.get("name").toString());
+  }
+
+  @Test
   public void testKafkaAvroSerializerF1() throws Exception {
     IndexedRecord avroRecord = createF1Record();
     AvroSchema avroSchema = new AvroSchema(createF1Schema());
@@ -442,6 +472,121 @@ public abstract class FieldEncryptionExecutorTest {
     verify(cryptor, times(expectedEncryptions)).decrypt(any(), any(), any());
     assertEquals("hello world", record.get("f1"));
 
+  }
+
+  @Test
+  public void testKafkaAvroSerializerEnableAtNone() throws Exception {
+    // Set enableAt to NONE, encryption should be skipped
+    IndexedRecord avroRecord = createUserRecord();
+    AvroSchema avroSchema = new AvroSchema(createUserSchema());
+    Rule rule = new Rule("rule1", null, null, null,
+        FieldEncryptionExecutor.TYPE, ImmutableSortedSet.of("PII"), null, null, null, null, false);
+    RuleSet ruleSet = new RuleSet(Collections.emptyList(), ImmutableList.of(rule),
+        Collections.emptyList(), ExecutionEnvironment.NONE);
+    Metadata metadata = getMetadata("kek1");
+    avroSchema = avroSchema.copy(metadata, ruleSet);
+    schemaRegistry.register(topic + "-value", avroSchema);
+
+    int expectedEncryptions = 0;  // No encryption should happen
+    RecordHeaders headers = new RecordHeaders();
+    Cryptor cryptor = addSpyToCryptor(avroSerializer);
+    byte[] bytes = avroSerializer.serialize(topic, headers, avroRecord);
+    verify(cryptor, times(expectedEncryptions)).encrypt(any(), any(), any());
+    cryptor = addSpyToCryptor(avroDeserializer);
+    GenericRecord record = (GenericRecord) avroDeserializer.deserialize(topic, headers, bytes);
+    verify(cryptor, times(expectedEncryptions)).decrypt(any(), any(), any());
+    // Value should NOT be encrypted since rule was skipped
+    assertEquals("testUser", record.get("name").toString());
+  }
+
+  @Test
+  public void testKafkaAvroSerializerEnableAtGatewayNotRun() throws Exception {
+    // Set enableAt to GATEWAY, but don't configure execution.environment
+    // The default execution environment is CLIENT, so the rule should be skipped
+    IndexedRecord avroRecord = createUserRecord();
+    AvroSchema avroSchema = new AvroSchema(createUserSchema());
+    Rule rule = new Rule("rule1", null, null, null,
+        FieldEncryptionExecutor.TYPE, ImmutableSortedSet.of("PII"), null, null, null, null, false);
+    RuleSet ruleSet = new RuleSet(Collections.emptyList(), ImmutableList.of(rule),
+        Collections.emptyList(), ExecutionEnvironment.GATEWAY);
+    Metadata metadata = getMetadata("kek1");
+    avroSchema = avroSchema.copy(metadata, ruleSet);
+    schemaRegistry.register(topic + "-value", avroSchema);
+
+    int expectedEncryptions = 0;  // No encryption should happen
+    RecordHeaders headers = new RecordHeaders();
+    Cryptor cryptor = addSpyToCryptor(avroSerializer);
+    byte[] bytes = avroSerializer.serialize(topic, headers, avroRecord);
+    verify(cryptor, times(expectedEncryptions)).encrypt(any(), any(), any());
+    cryptor = addSpyToCryptor(avroDeserializer);
+    GenericRecord record = (GenericRecord) avroDeserializer.deserialize(topic, headers, bytes);
+    verify(cryptor, times(expectedEncryptions)).decrypt(any(), any(), any());
+    // Value should NOT be encrypted since rule was skipped
+    assertEquals("testUser", record.get("name").toString());
+  }
+
+  @Test
+  public void testKafkaAvroSerializerEnableAtGatewayWithGateway() throws Exception {
+    // Set enableAt to GATEWAY and also set execution.environment to GATEWAY
+    // The rule should be executed
+    IndexedRecord avroRecord = createUserRecord();
+    AvroSchema avroSchema = new AvroSchema(createUserSchema());
+    Rule rule = new Rule("rule1", null, null, null,
+        FieldEncryptionExecutor.TYPE, ImmutableSortedSet.of("PII"), null, null, null, null, false);
+    RuleSet ruleSet = new RuleSet(Collections.emptyList(), ImmutableList.of(rule),
+        Collections.emptyList(), ExecutionEnvironment.GATEWAY);
+    Metadata metadata = getMetadata("kek1");
+    avroSchema = avroSchema.copy(metadata, ruleSet);
+    schemaRegistry.register(topic + "-value", avroSchema);
+
+    // Create serializers with execution.environment set to GATEWAY
+    Map<String, Object> gatewayClientProps = fieldEncryptionProps.getClientProperties("mock://");
+    gatewayClientProps.put(CLOCK, fakeClock);
+    gatewayClientProps.put(AbstractKafkaSchemaSerDeConfig.EXECUTION_ENVIRONMENT, "GATEWAY");
+    KafkaAvroSerializer gatewaySerializer = new KafkaAvroSerializer(schemaRegistry, gatewayClientProps);
+    KafkaAvroDeserializer gatewayDeserializer = new KafkaAvroDeserializer(schemaRegistry, gatewayClientProps);
+
+    int expectedEncryptions = 1;  // Encryption should happen
+    RecordHeaders headers = new RecordHeaders();
+    Cryptor cryptor = addSpyToCryptor(gatewaySerializer);
+    byte[] bytes = gatewaySerializer.serialize(topic, headers, avroRecord);
+    verify(cryptor, times(expectedEncryptions)).encrypt(any(), any(), any());
+    cryptor = addSpyToCryptor(gatewayDeserializer);
+    GenericRecord record = (GenericRecord) gatewayDeserializer.deserialize(topic, headers, bytes);
+    verify(cryptor, times(expectedEncryptions)).decrypt(any(), any(), any());
+    assertEquals("testUser", record.get("name"));
+  }
+
+  @Test
+  public void testKafkaAvroSerializerEnableAtAllWithGateway() throws Exception {
+    // Set enableAt to ALL and also set execution.environment to GATEWAY
+    // The rule should be executed since ALL matches any environment
+    IndexedRecord avroRecord = createUserRecord();
+    AvroSchema avroSchema = new AvroSchema(createUserSchema());
+    Rule rule = new Rule("rule1", null, null, null,
+        FieldEncryptionExecutor.TYPE, ImmutableSortedSet.of("PII"), null, null, null, null, false);
+    RuleSet ruleSet = new RuleSet(Collections.emptyList(), ImmutableList.of(rule),
+        Collections.emptyList(), ExecutionEnvironment.ALL);
+    Metadata metadata = getMetadata("kek1");
+    avroSchema = avroSchema.copy(metadata, ruleSet);
+    schemaRegistry.register(topic + "-value", avroSchema);
+
+    // Create serializers with execution.environment set to GATEWAY
+    Map<String, Object> gatewayClientProps = fieldEncryptionProps.getClientProperties("mock://");
+    gatewayClientProps.put(CLOCK, fakeClock);
+    gatewayClientProps.put(AbstractKafkaSchemaSerDeConfig.EXECUTION_ENVIRONMENT, "GATEWAY");
+    KafkaAvroSerializer gatewaySerializer = new KafkaAvroSerializer(schemaRegistry, gatewayClientProps);
+    KafkaAvroDeserializer gatewayDeserializer = new KafkaAvroDeserializer(schemaRegistry, gatewayClientProps);
+
+    int expectedEncryptions = 1;  // Encryption should happen
+    RecordHeaders headers = new RecordHeaders();
+    Cryptor cryptor = addSpyToCryptor(gatewaySerializer);
+    byte[] bytes = gatewaySerializer.serialize(topic, headers, avroRecord);
+    verify(cryptor, times(expectedEncryptions)).encrypt(any(), any(), any());
+    cryptor = addSpyToCryptor(gatewayDeserializer);
+    GenericRecord record = (GenericRecord) gatewayDeserializer.deserialize(topic, headers, bytes);
+    verify(cryptor, times(expectedEncryptions)).decrypt(any(), any(), any());
+    assertEquals("testUser", record.get("name"));
   }
 
   @Test
@@ -1336,6 +1481,303 @@ public abstract class FieldEncryptionExecutorTest {
   }
 
   @Test
+  public void testKafkaAvroSerializerVariant() throws Exception {
+    String userSchema = "{\"namespace\": \"example.avro\", \"type\": \"record\", "
+        + "\"name\": \"User\","
+        + "\"fields\": ["
+        + "{\"name\": \"payload\", \"confluent:tags\": [\"PII\"], \"type\": "
+        + "{\"type\": \"record\", \"name\": \"confluent.type.Variant\", "
+        + "\"logicalType\": \"variant\", \"fields\": ["
+        + "{\"name\": \"metadata\", \"type\": \"bytes\"},"
+        + "{\"name\": \"value\", \"type\": \"bytes\"}]}}"
+        + "]}";
+    Schema schema = new Schema.Parser().parse(userSchema);
+    GenericRecord variant = new GenericData.Record(schema.getField("payload").schema());
+    variant.put("metadata", ByteBuffer.wrap(new byte[] {1, 0, 0}));
+    variant.put("value", ByteBuffer.wrap(new byte[] {0}));
+    GenericRecord avroRecord = new GenericData.Record(schema);
+    avroRecord.put("payload", variant);
+    AvroSchema avroSchema = new AvroSchema(schema);
+    Rule rule = new Rule("rule1", null, null, null,
+        FieldEncryptionExecutor.TYPE, ImmutableSortedSet.of("PII"), null, null, null, null, false);
+    RuleSet ruleSet = new RuleSet(Collections.emptyList(), ImmutableList.of(rule));
+    Metadata metadata = getMetadata("kek1");
+    avroSchema = avroSchema.copy(metadata, ruleSet);
+    schemaRegistry.register(topic + "-value", avroSchema);
+
+    int expectedEncryptions = 2;
+    RecordHeaders headers = new RecordHeaders();
+    Cryptor cryptor = addSpyToCryptor(avroSerializer);
+    byte[] bytes = avroSerializer.serialize(topic, headers, avroRecord);
+    verify(cryptor, times(expectedEncryptions)).encrypt(any(), any(), any());
+    cryptor = addSpyToCryptor(avroDeserializer);
+    GenericRecord record = (GenericRecord) avroDeserializer.deserialize(topic, headers, bytes);
+    verify(cryptor, times(expectedEncryptions)).decrypt(any(), any(), any());
+    GenericRecord payload = (GenericRecord) record.get("payload");
+    assertEquals(ByteBuffer.wrap(new byte[] {1, 0, 0}), payload.get("metadata"));
+    assertEquals(ByteBuffer.wrap(new byte[] {0}), payload.get("value"));
+  }
+
+  @Test
+  public void testKafkaAvroSerializerVariantInUnion() throws Exception {
+    String userSchema = "{\"namespace\": \"example.avro\", \"type\": \"record\", "
+        + "\"name\": \"User\","
+        + "\"fields\": ["
+        + "{\"name\": \"payload\", \"confluent:tags\": [\"PII\"], \"type\": [\"null\", \"string\", "
+        + "{\"type\": \"record\", \"name\": \"confluent.type.Variant\", "
+        + "\"logicalType\": \"variant\", \"fields\": ["
+        + "{\"name\": \"metadata\", \"type\": \"bytes\"},"
+        + "{\"name\": \"value\", \"type\": \"bytes\"}]}]}"
+        + "]}";
+    Schema schema = new Schema.Parser().parse(userSchema);
+    GenericRecord variant =
+        new GenericData.Record(schema.getField("payload").schema().getTypes().get(2));
+    variant.put("metadata", ByteBuffer.wrap(new byte[] {1, 0, 0}));
+    variant.put("value", ByteBuffer.wrap(new byte[] {0}));
+    GenericRecord avroRecord = new GenericData.Record(schema);
+    avroRecord.put("payload", variant);
+    AvroSchema avroSchema = new AvroSchema(schema);
+    Rule rule = new Rule("rule1", null, null, null,
+        FieldEncryptionExecutor.TYPE, ImmutableSortedSet.of("PII"), null, null, null, null, false);
+    RuleSet ruleSet = new RuleSet(Collections.emptyList(), ImmutableList.of(rule));
+    Metadata metadata = getMetadata("kek1");
+    avroSchema = avroSchema.copy(metadata, ruleSet);
+    schemaRegistry.register(topic + "-value", avroSchema);
+
+    int expectedEncryptions = 2;
+    RecordHeaders headers = new RecordHeaders();
+    Cryptor cryptor = addSpyToCryptor(avroSerializer);
+    byte[] bytes = avroSerializer.serialize(topic, headers, avroRecord);
+    verify(cryptor, times(expectedEncryptions)).encrypt(any(), any(), any());
+    cryptor = addSpyToCryptor(avroDeserializer);
+    GenericRecord record = (GenericRecord) avroDeserializer.deserialize(topic, headers, bytes);
+    verify(cryptor, times(expectedEncryptions)).decrypt(any(), any(), any());
+    GenericRecord payload = (GenericRecord) record.get("payload");
+    assertEquals(ByteBuffer.wrap(new byte[] {1, 0, 0}), payload.get("metadata"));
+    assertEquals(ByteBuffer.wrap(new byte[] {0}), payload.get("value"));
+  }
+
+  private static final String VARIANT_SCHEMA =
+      "{\"type\": \"record\", \"name\": \"confluent.type.Variant\", "
+          + "\"logicalType\": \"variant\", \"fields\": ["
+          + "{\"name\": \"metadata\", \"type\": \"bytes\"},"
+          + "{\"name\": \"value\", \"type\": \"bytes\"}]}";
+
+  private static Variant newVariant() {
+    return VariantUtils.fromJson("{\"name\":\"alice\"}");
+  }
+
+  private static GenericRecord rawVariant(Schema schema, Variant variant) {
+    GenericRecord record = new GenericData.Record(schema);
+    record.put("metadata", variant.getMetadataBuffer().duplicate());
+    record.put("value", variant.getValueBuffer().duplicate());
+    return record;
+  }
+
+  // Serializer and deserializer properties with avro.use.logical.type.converters on
+  private Map<String, Object> convertersProps() throws Exception {
+    Map<String, Object> props = fieldEncryptionProps.getClientProperties("mock://");
+    props.put(CLOCK, fakeClock);
+    props.put(KafkaAvroSerializerConfig.AVRO_USE_LOGICAL_TYPE_CONVERTERS_CONFIG, true);
+    return props;
+  }
+
+  private Schema registerWithPiiRule(String fields) throws Exception {
+    AvroSchema avroSchema = new AvroSchema("{\"namespace\": \"example.avro\", "
+        + "\"type\": \"record\", \"name\": \"User\", \"fields\": [" + fields + "]}");
+    Rule rule = new Rule("rule1", null, null, null,
+        FieldEncryptionExecutor.TYPE, ImmutableSortedSet.of("PII"), null, null, null, null, false);
+    RuleSet ruleSet = new RuleSet(Collections.emptyList(), ImmutableList.of(rule));
+    avroSchema = avroSchema.copy(getMetadata("kek1"), ruleSet);
+    schemaRegistry.register(topic + "-value", avroSchema);
+    return avroSchema.rawSchema();
+  }
+
+  @Test
+  public void testKafkaAvroSerializerVariantWithConverters() throws Exception {
+    Schema schema = registerWithPiiRule("{\"name\": \"payload\", "
+        + "\"confluent:tags\": [\"PII\"], \"type\": " + VARIANT_SCHEMA + "}");
+    KafkaAvroSerializer serializer = new KafkaAvroSerializer(schemaRegistry, convertersProps());
+    KafkaAvroDeserializer deserializer =
+        new KafkaAvroDeserializer(schemaRegistry, convertersProps());
+    Variant variant = newVariant();
+    GenericRecord avroRecord = new GenericData.Record(schema);
+    avroRecord.put("payload", variant);
+
+    int expectedEncryptions = 2;
+    RecordHeaders headers = new RecordHeaders();
+    Cryptor cryptor = addSpyToCryptor(serializer);
+    byte[] bytes = serializer.serialize(topic, headers, avroRecord);
+    verify(cryptor, times(expectedEncryptions)).encrypt(any(), any(), any());
+    // The caller's own Variant is not overwritten with ciphertext
+    assertEquals(newVariant(), variant);
+    cryptor = addSpyToCryptor(deserializer);
+    GenericRecord record = (GenericRecord) deserializer.deserialize(topic, headers, bytes);
+    verify(cryptor, times(expectedEncryptions)).decrypt(any(), any(), any());
+    assertEquals(newVariant(), record.get("payload"));
+  }
+
+  @Test
+  public void testKafkaAvroSerializerVariantContainersWithConverters() throws Exception {
+    Schema schema = registerWithPiiRule("{\"name\": \"inUnion\", "
+        + "\"confluent:tags\": [\"PII\"], \"type\": [\"null\", \"string\", "
+        + VARIANT_SCHEMA + "]},"
+        + "{\"name\": \"inArray\", \"confluent:tags\": [\"PII\"], \"type\": "
+        + "{\"type\": \"array\", \"items\": \"confluent.type.Variant\"}},"
+        + "{\"name\": \"inMap\", \"confluent:tags\": [\"PII\"], \"type\": "
+        + "{\"type\": \"map\", \"values\": \"confluent.type.Variant\"}}");
+    KafkaAvroSerializer serializer = new KafkaAvroSerializer(schemaRegistry, convertersProps());
+    KafkaAvroDeserializer deserializer =
+        new KafkaAvroDeserializer(schemaRegistry, convertersProps());
+    GenericRecord avroRecord = new GenericData.Record(schema);
+    avroRecord.put("inUnion", newVariant());
+    avroRecord.put("inArray", new ArrayList<>(ImmutableList.of(newVariant(), newVariant())));
+    avroRecord.put("inMap", new HashMap<>(ImmutableMap.of("k", newVariant())));
+
+    // metadata and value of each of the four variants
+    int expectedEncryptions = 8;
+    RecordHeaders headers = new RecordHeaders();
+    Cryptor cryptor = addSpyToCryptor(serializer);
+    byte[] bytes = serializer.serialize(topic, headers, avroRecord);
+    verify(cryptor, times(expectedEncryptions)).encrypt(any(), any(), any());
+    cryptor = addSpyToCryptor(deserializer);
+    GenericRecord record = (GenericRecord) deserializer.deserialize(topic, headers, bytes);
+    verify(cryptor, times(expectedEncryptions)).decrypt(any(), any(), any());
+    assertEquals(newVariant(), record.get("inUnion"));
+    assertEquals(ImmutableList.of(newVariant(), newVariant()), record.get("inArray"));
+    Map<?, ?> map = (Map<?, ?>) record.get("inMap");
+    assertEquals(1, map.size());
+    assertEquals(newVariant(), map.values().iterator().next());
+  }
+
+  @Test
+  public void testKafkaAvroDeserializerVariantWithConverters() throws Exception {
+    // Written without converters, as a raw record; read with them
+    Schema schema = registerWithPiiRule("{\"name\": \"payload\", "
+        + "\"confluent:tags\": [\"PII\"], \"type\": " + VARIANT_SCHEMA + "}");
+    KafkaAvroDeserializer deserializer =
+        new KafkaAvroDeserializer(schemaRegistry, convertersProps());
+    GenericRecord avroRecord = new GenericData.Record(schema);
+    avroRecord.put("payload", rawVariant(schema.getField("payload").schema(), newVariant()));
+
+    RecordHeaders headers = new RecordHeaders();
+    byte[] bytes = avroSerializer.serialize(topic, headers, avroRecord);
+    Cryptor cryptor = addSpyToCryptor(deserializer);
+    GenericRecord record = (GenericRecord) deserializer.deserialize(topic, headers, bytes);
+    verify(cryptor, times(2)).decrypt(any(), any(), any());
+    assertEquals(newVariant(), record.get("payload"));
+  }
+
+  @Test
+  public void testKafkaAvroSerializerUntaggedVariantWithConverters() throws Exception {
+    Schema schema = registerWithPiiRule(
+        "{\"name\": \"name\", \"type\": \"string\", \"confluent:tags\": [\"PII\"]},"
+        + "{\"name\": \"payload\", \"type\": " + VARIANT_SCHEMA + "}");
+    KafkaAvroSerializer serializer = new KafkaAvroSerializer(schemaRegistry, convertersProps());
+    KafkaAvroDeserializer deserializer =
+        new KafkaAvroDeserializer(schemaRegistry, convertersProps());
+    Variant variant = newVariant();
+    GenericRecord avroRecord = new GenericData.Record(schema);
+    avroRecord.put("name", "testUser");
+    avroRecord.put("payload", variant);
+
+    int expectedEncryptions = 1;
+    RecordHeaders headers = new RecordHeaders();
+    Cryptor cryptor = addSpyToCryptor(serializer);
+    byte[] bytes = serializer.serialize(topic, headers, avroRecord);
+    verify(cryptor, times(expectedEncryptions)).encrypt(any(), any(), any());
+    // An unchanged Variant stays the caller's own object
+    assertTrue(avroRecord.get("payload") == variant);
+    cryptor = addSpyToCryptor(deserializer);
+    GenericRecord record = (GenericRecord) deserializer.deserialize(topic, headers, bytes);
+    verify(cryptor, times(expectedEncryptions)).decrypt(any(), any(), any());
+    assertEquals("testUser", record.get("name").toString());
+    assertEquals(newVariant(), record.get("payload"));
+  }
+
+  @Test
+  public void testKafkaAvroDeserializerInvalidVariantWithConverters() throws Exception {
+    Schema schema = registerWithPiiRule("{\"name\": \"payload\", "
+        + "\"confluent:tags\": [\"PII\"], \"type\": " + VARIANT_SCHEMA + "}");
+    KafkaAvroDeserializer deserializer =
+        new KafkaAvroDeserializer(schemaRegistry, convertersProps());
+    // Metadata version 0 is not a valid variant, and still is not once decrypted
+    GenericRecord invalid = new GenericData.Record(schema.getField("payload").schema());
+    invalid.put("metadata", ByteBuffer.wrap(new byte[] {0, 0, 0}));
+    invalid.put("value", ByteBuffer.wrap(new byte[] {0}));
+    GenericRecord avroRecord = new GenericData.Record(schema);
+    avroRecord.put("payload", invalid);
+
+    RecordHeaders headers = new RecordHeaders();
+    byte[] bytes = avroSerializer.serialize(topic, headers, avroRecord);
+    SerializationException e = assertThrows(SerializationException.class,
+        () -> deserializer.deserialize(topic, headers, bytes));
+    Throwable cause = e;
+    while (cause.getCause() != null) {
+      cause = cause.getCause();
+    }
+    assertTrue(cause.getMessage(),
+        cause.getMessage().contains("Unsupported variant metadata version"));
+  }
+
+  @Test
+  public void testKafkaAvroSerializerReflectionVariantWithConverters() throws Exception {
+    AvroSchema avroSchema = new AvroSchema("{\"type\": \"record\", \"name\": \"VariantHolder\", "
+        + "\"namespace\": \"io.confluent.kafka.schemaregistry.encryption."
+        + "FieldEncryptionExecutorTest\", \"fields\": [{\"name\": \"payload\", "
+        + "\"confluent:tags\": [\"PII\"], \"type\": " + VARIANT_SCHEMA + "}]}");
+    Rule rule = new Rule("rule1", null, null, null,
+        FieldEncryptionExecutor.TYPE, ImmutableSortedSet.of("PII"), null, null, null, null, false);
+    RuleSet ruleSet = new RuleSet(Collections.emptyList(), ImmutableList.of(rule));
+    avroSchema = avroSchema.copy(getMetadata("kek1"), ruleSet);
+    schemaRegistry.register(topic + "-value", avroSchema);
+    Map<String, Object> reflectionProps = convertersProps();
+    reflectionProps.put(AbstractKafkaSchemaSerDeConfig.SCHEMA_REFLECTION_CONFIG, "true");
+    KafkaAvroSerializer serializer = new KafkaAvroSerializer(schemaRegistry, reflectionProps);
+    KafkaAvroDeserializer deserializer =
+        new KafkaAvroDeserializer(schemaRegistry, convertersProps());
+    // A field declared as Variant can hold nothing else, so the Variant itself is encrypted
+    VariantHolder holder = new VariantHolder();
+    holder.payload = newVariant();
+
+    int expectedEncryptions = 2;
+    RecordHeaders headers = new RecordHeaders();
+    Cryptor cryptor = addSpyToCryptor(serializer);
+    byte[] bytes = serializer.serialize(topic, headers, holder);
+    verify(cryptor, times(expectedEncryptions)).encrypt(any(), any(), any());
+    cryptor = addSpyToCryptor(deserializer);
+    GenericRecord record = (GenericRecord) deserializer.deserialize(topic, headers, bytes);
+    verify(cryptor, times(expectedEncryptions)).decrypt(any(), any(), any());
+    assertEquals(newVariant(), record.get("payload"));
+  }
+
+  @Test
+  public void testKafkaAvroSerializerSpecificVariantWithConverters() throws Exception {
+    AvroSchema avroSchema = new AvroSchema(SpecificVariantHolder.SCHEMA$);
+    Rule rule = new Rule("rule1", null, null, null,
+        FieldEncryptionExecutor.TYPE, ImmutableSortedSet.of("PII"), null, null, null, null, false);
+    RuleSet ruleSet = new RuleSet(Collections.emptyList(), ImmutableList.of(rule));
+    avroSchema = avroSchema.copy(getMetadata("kek1"), ruleSet);
+    schemaRegistry.register(topic + "-value", avroSchema);
+    KafkaAvroSerializer serializer = new KafkaAvroSerializer(schemaRegistry, convertersProps());
+    KafkaAvroDeserializer deserializer =
+        new KafkaAvroDeserializer(schemaRegistry, convertersProps());
+    // A field declared as Variant can hold nothing else, so the Variant itself is encrypted
+    SpecificVariantHolder holder = new SpecificVariantHolder();
+    holder.put(0, newVariant());
+
+    int expectedEncryptions = 2;
+    RecordHeaders headers = new RecordHeaders();
+    Cryptor cryptor = addSpyToCryptor(serializer);
+    byte[] bytes = serializer.serialize(topic, headers, holder);
+    verify(cryptor, times(expectedEncryptions)).encrypt(any(), any(), any());
+    cryptor = addSpyToCryptor(deserializer);
+    GenericRecord record = (GenericRecord) deserializer.deserialize(topic, headers, bytes);
+    verify(cryptor, times(expectedEncryptions)).decrypt(any(), any(), any());
+    assertEquals(newVariant(), record.get("payload"));
+  }
+
+  @Test
   public void testKafkaJsonSchemaSerializer() throws Exception {
     OldWidget widget = new OldWidget("alice");
     widget.setSize(123);
@@ -1623,6 +2065,549 @@ public abstract class FieldEncryptionExecutorTest {
   }
 
   @Test
+  public void testKafkaJsonSchemaSerializerOneOfWithInt() throws Exception {
+    String json = "{\n"
+        + "    \"id\": \"123\",\n"
+        + "    \"stringOrInt\": 12\n"
+        + "}";
+    JsonNode data = new ObjectMapper().readTree(json);
+
+    String schemaStr = "{\n" +
+        "  \"$schema\": \"http://json-schema.org/draft-07/schema#\",\n" +
+        "  \"additionalProperties\": false,\n" +
+        "  \"properties\": {\n" +
+        "    \"id\": {\n" +
+        "      \"type\": \"string\"\n" +
+        "    },\n" +
+        "    \"stringOrInt\": {\n" +
+        "      \"confluent:tags\": [\n" +
+        "        \"PII\"\n" +
+        "      ],\n" +
+        "      \"anyOf\": [\n" +
+        "        {\n" +
+        "          \"type\": \"string\"\n" +
+        "        },\n" +
+        "        {\n" +
+        "          \"type\": \"integer\"\n" +
+        "        },\n" +
+        "        {\n" +
+        "          \"type\": \"null\"\n" +
+        "        }\n" +
+        "      ]\n" +
+        "    }\n" +
+        "  },\n" +
+        "  \"title\": \"StringOrInt\",\n" +
+        "  \"type\": \"object\"\n" +
+        "}";
+
+    JsonSchema jsonSchema = new JsonSchema(schemaStr);
+    Rule rule = new Rule("rule1", null, null, null,
+        FieldEncryptionExecutor.TYPE, ImmutableSortedSet.of("PII"), null, null, null, null, false);
+    RuleSet ruleSet = new RuleSet(Collections.emptyList(), Collections.singletonList(rule));
+    Metadata metadata = getMetadata("kek1");
+    jsonSchema = jsonSchema.copy(metadata, ruleSet);
+    schemaRegistry.register(topic + "-value", jsonSchema);
+
+    int expectedEncryptions = 0;
+    RecordHeaders headers = new RecordHeaders();
+    Cryptor cryptor = addSpyToCryptor(jsonSchemaSerializer3);
+    byte[] bytes = jsonSchemaSerializer5.serialize(topic, headers, data);
+    verify(cryptor, times(expectedEncryptions)).encrypt(any(), any(), any());
+    cryptor = addSpyToCryptor(jsonSchemaDeserializer);
+    Object obj = jsonSchemaDeserializer.deserialize(topic, headers, bytes);
+    verify(cryptor, times(expectedEncryptions)).decrypt(any(), any(), any());
+
+    assertTrue(
+        "Returned object should be a JsonNode ",
+        JsonNode.class.isInstance(obj)
+    );
+    assertEquals(
+        "Returned value should be the int",
+        12,
+        ((JsonNode)obj).get("stringOrInt").intValue()
+    );
+  }
+
+  @Test(expected = SerializationException.class)
+  public void testKafkaJsonSchemaSerializerNullableInt() throws Exception {
+    String json = "{\n"
+        + "    \"id\": \"123\",\n"
+        + "    \"stringOrInt\": 12\n"
+        + "}";
+    JsonNode data = new ObjectMapper().readTree(json);
+
+    String schemaStr = "{\n" +
+        "  \"$schema\": \"http://json-schema.org/draft-07/schema#\",\n" +
+        "  \"additionalProperties\": false,\n" +
+        "  \"properties\": {\n" +
+        "    \"id\": {\n" +
+        "      \"type\": \"string\"\n" +
+        "    },\n" +
+        "    \"stringOrInt\": {\n" +
+        "      \"confluent:tags\": [\n" +
+        "        \"PII\"\n" +
+        "      ],\n" +
+        "      \"anyOf\": [\n" +
+        "        {\n" +
+        "          \"type\": \"integer\"\n" +
+        "        },\n" +
+        "        {\n" +
+        "          \"type\": \"null\"\n" +
+        "        }\n" +
+        "      ]\n" +
+        "    }\n" +
+        "  },\n" +
+        "  \"title\": \"StringOrInt\",\n" +
+        "  \"type\": \"object\"\n" +
+        "}";
+
+    JsonSchema jsonSchema = new JsonSchema(schemaStr);
+    Rule rule = new Rule("rule1", null, null, null,
+        FieldEncryptionExecutor.TYPE, ImmutableSortedSet.of("PII"), null, null, null, null, false);
+    RuleSet ruleSet = new RuleSet(Collections.emptyList(), Collections.singletonList(rule));
+    Metadata metadata = getMetadata("kek1");
+    jsonSchema = jsonSchema.copy(metadata, ruleSet);
+    schemaRegistry.register(topic + "-value", jsonSchema);
+
+    int expectedEncryptions = 0;
+    RecordHeaders headers = new RecordHeaders();
+    Cryptor cryptor = addSpyToCryptor(jsonSchemaSerializer3);
+    jsonSchemaSerializer5.serialize(topic, headers, data);
+  }
+
+  @Test
+  public void testKafkaJsonSchemaSerializerVariant() throws Exception {
+    String json = "{\n"
+        + "    \"payload\": {\"name\": \"alice\"}\n"
+        + "}";
+    JsonNode data = new ObjectMapper().readTree(json);
+
+    String schemaStr = "{\n" +
+        "  \"$schema\": \"http://json-schema.org/draft-07/schema#\",\n" +
+        "  \"properties\": {\n" +
+        "    \"payload\": {\n" +
+        "      \"confluent:tags\": [\n" +
+        "        \"PII\"\n" +
+        "      ]\n" +
+        "    }\n" +
+        "  },\n" +
+        "  \"title\": \"Doc\",\n" +
+        "  \"type\": \"object\"\n" +
+        "}";
+
+    JsonSchema jsonSchema = new JsonSchema(schemaStr);
+    Rule rule = new Rule("rule1", null, null, null,
+        FieldEncryptionExecutor.TYPE, ImmutableSortedSet.of("PII"), null, null, null, null, false);
+    RuleSet ruleSet = new RuleSet(Collections.emptyList(), Collections.singletonList(rule));
+    Metadata metadata = getMetadata("kek1");
+    jsonSchema = jsonSchema.copy(metadata, ruleSet);
+    schemaRegistry.register(topic + "-value", jsonSchema);
+
+    RecordHeaders headers = new RecordHeaders();
+    try {
+      jsonSchemaSerializer5.serialize(topic, headers, data);
+      fail();
+    } catch (Exception e) {
+      assertTrue(e instanceof SerializationException);
+    }
+  }
+
+  private static String variantSchema(String profileSchema) {
+    return "{\"type\": \"object\", \"properties\": {"
+        + "\"id\": {\"type\": \"string\"}, \"profile\": " + profileSchema + "}}";
+  }
+
+  private byte[] serializeWithVariantEncryption(String profileSchema, String tag, String message)
+      throws Exception {
+    return serializeWithEncryption(variantSchema(profileSchema), tag, message);
+  }
+
+  private byte[] serializeWithEncryption(String schemaStr, String tag, String message)
+      throws Exception {
+    JsonSchema jsonSchema = new JsonSchema(schemaStr);
+    Rule rule = new Rule("rule1", null, null, null,
+        FieldEncryptionExecutor.TYPE, ImmutableSortedSet.of(tag), null, null, null, null, false);
+    RuleSet ruleSet = new RuleSet(Collections.emptyList(), Collections.singletonList(rule));
+    jsonSchema = jsonSchema.copy(getMetadata("kek1"), ruleSet);
+    schemaRegistry.register(topic + "-value", jsonSchema);
+    return jsonSchemaSerializer5.serialize(
+        topic, new RecordHeaders(), new ObjectMapper().readTree(message));
+  }
+
+  private void assertVariantEncryptionRejected(String profileSchema, String profile) {
+    SerializationException e = assertThrows(SerializationException.class,
+        () -> serializeWithVariantEncryption(
+            profileSchema, "PII", "{\"id\": \"1\", \"profile\": " + profile + "}"));
+    assertTypeNotSupported(e, "ANY");
+  }
+
+  private static void assertTypeNotSupported(Exception e, String type) {
+    Throwable cause = e;
+    while (cause != null && !(cause instanceof RuleException)) {
+      cause = cause.getCause();
+    }
+    assertNotNull(cause);
+    assertTrue(cause.getMessage(),
+        cause.getMessage().contains("Type '" + type + "' not supported for encryption"));
+  }
+
+  @Test
+  public void testKafkaJsonSchemaSerializerNullableVariant() throws Exception {
+    // The nullable shape Flink emits for VARIANT
+    String schema = "{\"anyOf\": [{\"type\": \"null\"}, {}], \"confluent:tags\": [\"PII\"]}";
+    String[] profiles = {"{\"ssn\": \"123-45-6789\"}", "\"123-45-6789\"", "42", "[1]"};
+    for (String profile : profiles) {
+      assertVariantEncryptionRejected(schema, profile);
+    }
+  }
+
+  @Test
+  public void testKafkaJsonSchemaSerializerVariantInTaggedObject() throws Exception {
+    assertVariantEncryptionRejected(
+        "{\"type\": \"object\", \"confluent:tags\": [\"PII\"], \"properties\": "
+            + "{\"name\": {\"type\": \"string\"}, \"extra\": {}}}",
+        "{\"name\": \"bob\", \"extra\": {\"ssn\": \"123-45-6789\"}}");
+  }
+
+  @Test
+  public void testKafkaJsonSchemaSerializerVariantInTaggedArray() throws Exception {
+    assertVariantEncryptionRejected(
+        "{\"type\": \"array\", \"confluent:tags\": [\"PII\"], \"items\": {}}",
+        "[{\"ssn\": \"123-45-6789\"}]");
+  }
+
+  @Test
+  public void testKafkaJsonSchemaSerializerVariantInCombined() throws Exception {
+    assertVariantEncryptionRejected(
+        "{\"anyOf\": [{}, {\"type\": \"string\"}], \"confluent:tags\": [\"PII\"]}",
+        "{\"ssn\": \"123-45-6789\"}");
+  }
+
+  @Test
+  public void testKafkaJsonSchemaSerializerEmptyConjunct() throws Exception {
+    String message = "{\"id\": \"1\", \"profile\": \"secret\"}";
+    Cryptor cryptor = addSpyToCryptor(jsonSchemaSerializer5);
+    byte[] bytes = serializeWithVariantEncryption(
+        "{\"allOf\": [{}, {\"type\": \"string\"}], \"confluent:tags\": [\"PII\"]}",
+        "PII", message);
+    verify(cryptor, times(1)).encrypt(any(), any(), any());
+    assertEquals(new ObjectMapper().readTree(message),
+        jsonSchemaDeserializer.deserialize(topic, new RecordHeaders(), bytes));
+  }
+
+  @Test
+  public void testKafkaJsonSchemaSerializerEmptyConjunctByReference() throws Exception {
+    String schemaStr = "{\"type\": \"object\", \"definitions\": {\"Any\": {}}, "
+        + "\"properties\": {\"id\": {\"type\": \"string\"}, \"profile\": "
+        + "{\"allOf\": [{\"$ref\": \"#/definitions/Any\"}, {\"type\": \"string\"}], "
+        + "\"confluent:tags\": [\"PII\"]}}}";
+    String message = "{\"id\": \"1\", \"profile\": \"secret\"}";
+    Cryptor cryptor = addSpyToCryptor(jsonSchemaSerializer5);
+    byte[] bytes = serializeWithEncryption(schemaStr, "PII", message);
+    verify(cryptor, times(1)).encrypt(any(), any(), any());
+    assertEquals(new ObjectMapper().readTree(message),
+        jsonSchemaDeserializer.deserialize(topic, new RecordHeaders(), bytes));
+  }
+
+  @Test
+  public void testKafkaJsonSchemaSerializerVariantAllOfNotNull() throws Exception {
+    // Neither conjunct gives a type, so the field is still a variant
+    assertVariantEncryptionRejected(
+        "{\"allOf\": [{}, {\"not\": {\"type\": \"null\"}}], \"confluent:tags\": [\"PII\"]}",
+        "{\"ssn\": \"123-45-6789\"}");
+  }
+
+  private void assertEncryptionRejected(String profileSchema, String profile, String type) {
+    SerializationException e = assertThrows(SerializationException.class,
+        () -> serializeWithVariantEncryption(
+            profileSchema, "PII", "{\"id\": \"1\", \"profile\": " + profile + "}"));
+    assertTypeNotSupported(e, type);
+  }
+
+  // The profile is encrypted, the given number of times, and reads back as it was written
+  private void assertProfileRoundTrips(String profileSchema, String profile, int encryptions)
+      throws Exception {
+    String message = "{\"id\": \"1\", \"profile\": " + profile + "}";
+    Cryptor cryptor = addSpyToCryptor(jsonSchemaSerializer5);
+    byte[] bytes = serializeWithVariantEncryption(profileSchema, "PII", message);
+    verify(cryptor, times(encryptions)).encrypt(any(), any(), any());
+    assertEquals(new ObjectMapper().readTree(message),
+        jsonSchemaDeserializer.deserialize(topic, new RecordHeaders(), bytes));
+  }
+
+  @Test
+  public void testKafkaJsonSchemaSerializerTypelessArrayKeyword() throws Exception {
+    // With no type, minItems loads as an array schema with no items
+    String schema = "{\"minItems\": 1, \"confluent:tags\": [\"PII\"]}";
+    assertEncryptionRejected(schema, "[\"secret\"]", "ARRAY");
+  }
+
+  @Test
+  public void testKafkaJsonSchemaSerializerTypelessObjectKeyword() throws Exception {
+    // With no type, minProperties loads as an object schema with no properties
+    String schema = "{\"minProperties\": 1, \"confluent:tags\": [\"PII\"]}";
+    assertEncryptionRejected(schema, "{\"ssn\": \"secret\"}", "MAP");
+  }
+
+  @Test
+  public void testKafkaJsonSchemaSerializerArrayWithoutItems() throws Exception {
+    // No schema is declared for the items, so the array is rejected whole
+    String schema = "{\"type\": \"array\", \"confluent:tags\": [\"PII\"]}";
+    assertEncryptionRejected(schema, "[\"secret\"]", "ARRAY");
+    assertProfileRoundTrips(schema, "[]", 0);
+  }
+
+  @Test
+  public void testKafkaJsonSchemaSerializerTupleArrayRejected() throws Exception {
+    // A tuple is not walked, so it is rejected whole, as an array without items is
+    String schema = "{\"type\": \"array\", \"items\": [{\"type\": \"string\"}], "
+        + "\"confluent:tags\": [\"PII\"]}";
+    assertEncryptionRejected(schema, "[\"secret\"]", "ARRAY");
+  }
+
+  @Test
+  public void testKafkaJsonSchemaSerializerArrayAdditionalItemsWithoutTuple() throws Exception {
+    // additionalItems means nothing without a tuple, so it gives the elements no type
+    String schema = "{\"type\": \"array\", \"additionalItems\": {\"type\": \"string\"}, "
+        + "\"confluent:tags\": [\"PII\"]}";
+    assertEncryptionRejected(schema, "[42]", "ARRAY");
+  }
+
+  @Test
+  public void testKafkaJsonSchemaSerializerNullableArrayWithoutItems() throws Exception {
+    String schema = "{\"anyOf\": [{\"type\": \"null\"}, {\"type\": \"array\"}], "
+        + "\"confluent:tags\": [\"PII\"]}";
+    assertEncryptionRejected(schema, "[\"secret\"]", "ARRAY");
+  }
+
+  @Test
+  public void testKafkaJsonSchemaSerializerUntaggedArrayWithoutItems() throws Exception {
+    // An array the rule does not name is left exactly as it is
+    assertProfileRoundTrips("{\"type\": \"array\"}",
+        "[1, null, \"x\", [\"a\", [2]], {\"k\": [true, null]}]", 0);
+  }
+
+  @Test
+  public void testKafkaJsonSchemaSerializerUntaggedTupleArray() throws Exception {
+    assertProfileRoundTrips("{\"type\": \"array\", \"items\": [{\"type\": \"array\", "
+        + "\"items\": {\"type\": \"string\"}}, {}]}", "[[\"a\", \"b\"], null]", 0);
+  }
+
+  @Test
+  public void testKafkaJsonSchemaSerializerArrayOfArrays() throws Exception {
+    // A nested array is written back as an array, not as the string of a list
+    assertProfileRoundTrips("{\"type\": \"array\", \"items\": {\"type\": \"array\", "
+        + "\"items\": {\"type\": \"string\"}}, \"confluent:tags\": [\"PII\"]}",
+        "[[\"a\", \"b\"], [], [\"c\"]]", 3);
+  }
+
+  @Test
+  public void testKafkaJsonSchemaSerializerUntaggedArrayOfArrays() throws Exception {
+    assertProfileRoundTrips("{\"type\": \"array\", \"items\": {\"type\": \"array\", "
+        + "\"items\": {\"type\": \"string\"}}}", "[[\"a\", \"b\"], [\"c\"]]", 0);
+  }
+
+  @Test
+  public void testKafkaJsonSchemaSerializerNullArrayElement() throws Exception {
+    assertProfileRoundTrips("{\"type\": \"array\", \"items\": {\"type\": "
+        + "[\"string\", \"null\"]}, \"confluent:tags\": [\"PII\"]}",
+        "[\"secret\", null]", 1);
+  }
+
+  @Test
+  public void testKafkaJsonSchemaSerializerUnionWithConstraintOnlyArrayBranch()
+      throws Exception {
+    // The branch with no items to walk does not stop the other from encrypting the strings
+    assertProfileRoundTrips("{\"anyOf\": [{\"type\": \"array\", \"items\": "
+        + "{\"type\": \"string\"}}, {\"minItems\": 1}], \"confluent:tags\": [\"PII\"]}",
+        "[\"secret\"]", 1);
+  }
+
+  @Test
+  public void testKafkaJsonSchemaSerializerObjectWithoutProperties() throws Exception {
+    // No property is declared to walk, so the object is rejected whole
+    String schema = "{\"type\": \"object\", \"confluent:tags\": [\"PII\"]}";
+    assertEncryptionRejected(schema, "{\"ssn\": \"secret\"}", "MAP");
+    assertProfileRoundTrips(schema, "{}", 0);
+  }
+
+  @Test
+  public void testKafkaJsonSchemaSerializerMapOfStrings() throws Exception {
+    String schema = "{\"type\": \"object\", \"additionalProperties\": {\"type\": \"string\"}, "
+        + "\"confluent:tags\": [\"PII\"]}";
+    assertEncryptionRejected(schema, "{\"k\": \"secret\"}", "MAP");
+  }
+
+  @Test
+  public void testKafkaJsonSchemaSerializerConstraintOnlyArrayConjunct() throws Exception {
+    // A conjunct with only a constraint is skipped when another declares the items
+    String schema = "{\"allOf\": [{\"type\": \"array\", \"items\": {\"type\": \"string\"}}, "
+        + "{\"minItems\": 1}], \"confluent:tags\": [\"PII\"]}";
+    assertProfileRoundTrips(schema, "[\"secret\"]", 1);
+  }
+
+  @Test
+  public void testKafkaJsonSchemaSerializerConstraintOnlyObjectConjunct() throws Exception {
+    // A conjunct with only a constraint is skipped when another declares the properties
+    String schemaStr = "{\"type\": \"object\", \"definitions\": {\"Address\": "
+        + "{\"type\": \"object\", \"properties\": {\"street\": {\"type\": \"string\"}}}}, "
+        + "\"properties\": {\"id\": {\"type\": \"string\"}, \"profile\": "
+        + "{\"allOf\": [{\"$ref\": \"#/definitions/Address\"}, {\"required\": [\"street\"]}], "
+        + "\"confluent:tags\": [\"PII\"]}}}";
+    String message = "{\"id\": \"1\", \"profile\": {\"street\": \"secret\"}}";
+    Cryptor cryptor = addSpyToCryptor(jsonSchemaSerializer5);
+    byte[] bytes = serializeWithEncryption(schemaStr, "PII", message);
+    verify(cryptor, times(1)).encrypt(any(), any(), any());
+    assertEquals(new ObjectMapper().readTree(message),
+        jsonSchemaDeserializer.deserialize(topic, new RecordHeaders(), bytes));
+  }
+
+  @Test
+  public void testKafkaJsonSchemaSerializerStringWithNot() throws Exception {
+    // A not beside a type is skipped, and so is a not branch when another branch has the type
+    assertProfileRoundTrips("{\"type\": \"string\", \"not\": {\"const\": \"x\"}, "
+        + "\"confluent:tags\": [\"PII\"]}", "\"secret\"", 1);
+  }
+
+  @Test
+  public void testKafkaJsonSchemaSerializerUnionWithNotBranch() throws Exception {
+    assertProfileRoundTrips("{\"anyOf\": [{\"type\": \"string\"}, "
+        + "{\"not\": {\"type\": \"string\"}}, {\"minItems\": 1}], "
+        + "\"confluent:tags\": [\"PII\"]}", "\"secret\"", 1);
+  }
+
+  @Test
+  public void testKafkaJsonSchemaSerializerTypelessKeywordsWithString() throws Exception {
+    // A string keyword still types a string, whatever other keywords are beside it
+    assertProfileRoundTrips("{\"minLength\": 3, \"minItems\": 1, "
+        + "\"confluent:tags\": [\"PII\"]}", "\"secret\"", 1);
+  }
+
+  @Test
+  public void testKafkaJsonSchemaSerializerStringWithNestedNot() throws Exception {
+    // A nested conjunction that holds only a not has nothing to walk
+    assertProfileRoundTrips("{\"type\": \"string\", \"allOf\": [{\"not\": {\"const\": \"x\"}}], "
+        + "\"confluent:tags\": [\"PII\"]}", "\"secret\"", 1);
+  }
+
+  @Test
+  public void testKafkaJsonSchemaSerializerStringWithNestedNotBranches() throws Exception {
+    assertProfileRoundTrips("{\"type\": \"string\", \"anyOf\": [{\"not\": {\"const\": \"x\"}}, "
+        + "{\"not\": {\"const\": \"y\"}}], \"confluent:tags\": [\"PII\"]}", "\"secret\"", 1);
+  }
+
+  @Test
+  public void testKafkaJsonSchemaSerializerNestedConstraintOnlyConjunct() throws Exception {
+    assertProfileRoundTrips("{\"allOf\": [{\"type\": \"string\"}, {\"allOf\": "
+        + "[{\"not\": {\"const\": \"x\"}}, {\"minItems\": 1}]}], "
+        + "\"confluent:tags\": [\"PII\"]}", "\"secret\"", 1);
+  }
+
+  @Test
+  public void testKafkaJsonSchemaSerializerObjectWithConditionals() throws Exception {
+    // Conditionals in an allOf beside the properties do not stop them being walked
+    assertProfileRoundTrips("{\"type\": \"object\", \"properties\": "
+        + "{\"a\": {\"type\": \"string\"}}, \"allOf\": [{\"if\": {\"properties\": "
+        + "{\"a\": {\"const\": \"x\"}}}, \"then\": {\"required\": [\"a\"]}}], "
+        + "\"confluent:tags\": [\"PII\"]}", "{\"a\": \"secret\"}", 1);
+  }
+
+  @Test
+  public void testKafkaJsonSchemaSerializerArrayOfObjectsWithRequiredBranches() throws Exception {
+    // Branches that only require a property have nothing to walk
+    assertProfileRoundTrips("{\"type\": \"array\", \"items\": {\"type\": \"object\", "
+        + "\"properties\": {\"a\": {\"type\": \"string\"}, \"b\": {\"type\": \"string\"}}, "
+        + "\"anyOf\": [{\"required\": [\"a\"]}, {\"required\": [\"b\"]}]}, "
+        + "\"confluent:tags\": [\"PII\"]}", "[{\"a\": \"secret\", \"b\": \"other\"}]", 2);
+  }
+
+  @Test
+  public void testKafkaJsonSchemaSerializerObjectUnderArrayKeywords() throws Exception {
+    // An object is not an array, though every tree node can be iterated
+    assertProfileRoundTrips("{\"items\": {\"type\": \"string\"}}", "{\"ssn\": \"secret\"}", 0);
+  }
+
+  @Test
+  public void testKafkaJsonSchemaSerializerFreeFormObjectByReference() throws Exception {
+    String schema = "{\"type\": \"object\", \"definitions\": {\"f\": {\"type\": \"object\"}}, "
+        + "\"properties\": {\"id\": {\"type\": \"string\"}, \"profile\": "
+        + "{\"$ref\": \"#/definitions/f\", \"confluent:tags\": [\"PII\"]}}}";
+    SerializationException e = assertThrows(SerializationException.class,
+        () -> serializeWithEncryption(
+            schema, "PII", "{\"id\": \"1\", \"profile\": {\"ssn\": \"secret\"}}"));
+    assertTypeNotSupported(e, "MAP");
+  }
+
+  @Test
+  public void testKafkaJsonSchemaSerializerNestedEmptyBranch() throws Exception {
+    // An empty schema nested in a branch is still reached, as one that is a branch itself is
+    assertEncryptionRejected("{\"anyOf\": [{\"type\": \"object\", \"properties\": "
+        + "{\"label\": {\"type\": \"string\"}}}, {\"anyOf\": [{}, {\"not\": "
+        + "{\"type\": \"null\"}}]}], \"confluent:tags\": [\"PII\"]}",
+        "{\"label\": \"public\", \"ssn\": \"secret\"}", "ANY");
+  }
+
+  @Test
+  public void testKafkaJsonSchemaSerializerNestedEmptyConjunct() throws Exception {
+    assertEncryptionRejected("{\"allOf\": [{\"type\": \"string\"}, {\"allOf\": [{}]}], "
+        + "\"confluent:tags\": [\"PII\"]}", "\"secret\"", "ANY");
+  }
+
+  @Test
+  public void testKafkaJsonSchemaSerializerJavaArrayWithoutItems() throws Exception {
+    // A bean's array is rejected as a list is
+    SerializationException e = assertThrows(SerializationException.class,
+        () -> serializeArrayHolder("{\"type\": \"array\", \"confluent:tags\": [\"PII\"]}"));
+    assertTypeNotSupported(e, "ARRAY");
+  }
+
+  @Test
+  public void testKafkaJsonSchemaSerializerUntaggedJavaArrayWithoutItems() throws Exception {
+    byte[] bytes = serializeArrayHolder("{\"type\": \"array\"}");
+    JsonNode read = (JsonNode) jsonSchemaDeserializer.deserialize(topic, new RecordHeaders(), bytes);
+    assertEquals(new ObjectMapper().readTree("[\"secret\"]"), read.get("profile"));
+  }
+
+  @Test
+  public void testKafkaJsonSchemaSerializerJavaArrayUnderObjectKeywords() throws Exception {
+    // A bean's array is not an object, so object keywords with no type leave it alone
+    byte[] bytes = serializeArrayHolder("{\"minProperties\": 1, \"confluent:tags\": [\"PII\"]}");
+    JsonNode read = (JsonNode) jsonSchemaDeserializer.deserialize(topic, new RecordHeaders(), bytes);
+    assertEquals(new ObjectMapper().readTree("[\"secret\"]"), read.get("profile"));
+  }
+
+  @SuppressWarnings("unchecked")
+  private byte[] serializeArrayHolder(String profileSchema) throws Exception {
+    JsonSchema jsonSchema = new JsonSchema(variantSchema(profileSchema));
+    Rule rule = new Rule("rule1", null, null, null,
+        FieldEncryptionExecutor.TYPE, ImmutableSortedSet.of("PII"), null, null, null, null, false);
+    RuleSet ruleSet = new RuleSet(Collections.emptyList(), Collections.singletonList(rule));
+    jsonSchema = jsonSchema.copy(getMetadata("kek1"), ruleSet);
+    schemaRegistry.register(topic + "-value", jsonSchema);
+    KafkaJsonSchemaSerializer<Object> serializer =
+        (KafkaJsonSchemaSerializer<Object>) (KafkaJsonSchemaSerializer<?>) jsonSchemaSerializer;
+    return serializer.serialize(topic, new RecordHeaders(), new ArrayHolder());
+  }
+
+  @Test
+  public void testKafkaJsonSchemaSerializerVariantNullAllowed() throws Exception {
+    String message = "{\"id\": \"1\", \"profile\": null}";
+    byte[] bytes = serializeWithVariantEncryption(
+        "{\"confluent:tags\": [\"PII\"]}", "PII", message);
+    assertEquals(new ObjectMapper().readTree(message),
+        jsonSchemaDeserializer.deserialize(topic, new RecordHeaders(), bytes));
+  }
+
+  @Test
+  public void testKafkaJsonSchemaSerializerVariantWithOtherTagAllowed() throws Exception {
+    String message = "{\"id\": \"1\", \"profile\": {\"ssn\": \"123-45-6789\"}}";
+    byte[] bytes = serializeWithVariantEncryption(
+        "{\"confluent:tags\": [\"PII\"]}", "PII2", message);
+    assertEquals(new ObjectMapper().readTree(message),
+        jsonSchemaDeserializer.deserialize(topic, new RecordHeaders(), bytes));
+  }
+
+  @Test
   public void testKafkaJsonSchemaSerializerMissingProperty() throws Exception {
     Address address = new Address();
     address.doornumber = 1234;
@@ -1851,6 +2836,106 @@ public abstract class FieldEncryptionExecutorTest {
   }
 
   @Test
+  public void testKafkaProtobufSerializerVariant() throws Exception {
+    String schemaString = "syntax = \"proto3\";\n"
+        + "package test;\n"
+        + "import \"confluent/meta.proto\";\n"
+        + "import \"confluent/type/variant.proto\";\n"
+        + "message Doc {\n"
+        + "  confluent.type.Variant payload = 1 [(confluent.field_meta) = { tags: [\"PII\"] }];\n"
+        + "}\n";
+    ProtobufSchema protobufSchema = new ProtobufSchema(schemaString);
+    Descriptor docDesc = protobufSchema.toDescriptor();
+    Descriptor variantDesc = docDesc.findFieldByName("payload").getMessageType();
+    DynamicMessage variant = DynamicMessage.newBuilder(variantDesc)
+        .setField(variantDesc.findFieldByName("metadata"), ByteString.copyFrom(new byte[] {1, 0, 0}))
+        .setField(variantDesc.findFieldByName("value"), ByteString.copyFrom(new byte[] {0}))
+        .build();
+    DynamicMessage doc = DynamicMessage.newBuilder(docDesc)
+        .setField(docDesc.findFieldByName("payload"), variant)
+        .build();
+    Rule rule = new Rule("rule1", null, null, null,
+        FieldEncryptionExecutor.TYPE, ImmutableSortedSet.of("PII"), null, null, null, null, false);
+    RuleSet ruleSet = new RuleSet(Collections.emptyList(), Collections.singletonList(rule));
+    Metadata metadata = getMetadata("kek1");
+    protobufSchema = protobufSchema.copy(metadata, ruleSet);
+    schemaRegistry.register(topic + "-value", protobufSchema);
+
+    int expectedEncryptions = 2;
+    RecordHeaders headers = new RecordHeaders();
+    Cryptor cryptor = addSpyToCryptor(protobufSerializerDynamic);
+    byte[] bytes = protobufSerializerDynamic.serialize(topic, headers, doc);
+    verify(cryptor, times(expectedEncryptions)).encrypt(any(), any(), any());
+    cryptor = addSpyToCryptor(protobufDeserializer);
+    DynamicMessage obj = protobufDeserializer.deserialize(topic, headers, bytes);
+    verify(cryptor, times(expectedEncryptions)).decrypt(any(), any(), any());
+    Descriptor dynamicDesc = obj.getDescriptorForType();
+    DynamicMessage payload = (DynamicMessage) obj.getField(dynamicDesc.findFieldByName("payload"));
+    Descriptor payloadDesc = payload.getDescriptorForType();
+    assertEquals(ByteString.copyFrom(new byte[] {1, 0, 0}),
+        payload.getField(payloadDesc.findFieldByName("metadata")));
+    assertEquals(ByteString.copyFrom(new byte[] {0}),
+        payload.getField(payloadDesc.findFieldByName("value")));
+  }
+
+  @Test
+  public void testKafkaProtobufSerializerVariantInContainers() throws Exception {
+    String schemaString = "syntax = \"proto3\";\n"
+        + "package test;\n"
+        + "import \"confluent/meta.proto\";\n"
+        + "import \"confluent/type/variant.proto\";\n"
+        + "message Doc {\n"
+        + "  repeated confluent.type.Variant items = 1"
+        + " [(confluent.field_meta) = { tags: [\"PII\"] }];\n"
+        + "  map<string, confluent.type.Variant> by_key = 2"
+        + " [(confluent.field_meta) = { tags: [\"PII\"] }];\n"
+        + "}\n";
+    ProtobufSchema protobufSchema = new ProtobufSchema(schemaString);
+    Descriptor docDesc = protobufSchema.toDescriptor();
+    Descriptor variantDesc = docDesc.findFieldByName("items").getMessageType();
+    DynamicMessage variant = DynamicMessage.newBuilder(variantDesc)
+        .setField(variantDesc.findFieldByName("metadata"), ByteString.copyFrom(new byte[] {1, 0, 0}))
+        .setField(variantDesc.findFieldByName("value"), ByteString.copyFrom(new byte[] {0}))
+        .build();
+    Descriptor entryDesc = docDesc.findFieldByName("by_key").getMessageType();
+    DynamicMessage entry = DynamicMessage.newBuilder(entryDesc)
+        .setField(entryDesc.findFieldByName("key"), "k")
+        .setField(entryDesc.findFieldByName("value"), variant)
+        .build();
+    DynamicMessage doc = DynamicMessage.newBuilder(docDesc)
+        .addRepeatedField(docDesc.findFieldByName("items"), variant)
+        .addRepeatedField(docDesc.findFieldByName("by_key"), entry)
+        .build();
+    Rule rule = new Rule("rule1", null, null, null,
+        FieldEncryptionExecutor.TYPE, ImmutableSortedSet.of("PII"), null, null, null, null, false);
+    RuleSet ruleSet = new RuleSet(Collections.emptyList(), Collections.singletonList(rule));
+    protobufSchema = protobufSchema.copy(getMetadata("kek1"), ruleSet);
+    schemaRegistry.register(topic + "-value", protobufSchema);
+
+    // metadata and value of the list element and of the map value
+    int expectedEncryptions = 4;
+    RecordHeaders headers = new RecordHeaders();
+    Cryptor cryptor = addSpyToCryptor(protobufSerializerDynamic);
+    byte[] bytes = protobufSerializerDynamic.serialize(topic, headers, doc);
+    verify(cryptor, times(expectedEncryptions)).encrypt(any(), any(), any());
+    cryptor = addSpyToCryptor(protobufDeserializer);
+    DynamicMessage obj = protobufDeserializer.deserialize(topic, headers, bytes);
+    verify(cryptor, times(expectedEncryptions)).decrypt(any(), any(), any());
+    Descriptor dynamicDesc = obj.getDescriptorForType();
+    DynamicMessage item = (DynamicMessage)
+        ((List<?>) obj.getField(dynamicDesc.findFieldByName("items"))).get(0);
+    DynamicMessage mapEntry = (DynamicMessage)
+        ((List<?>) obj.getField(dynamicDesc.findFieldByName("by_key"))).get(0);
+    DynamicMessage mapValue = (DynamicMessage)
+        mapEntry.getField(mapEntry.getDescriptorForType().findFieldByName("value"));
+    for (DynamicMessage v : ImmutableList.of(item, mapValue)) {
+      Descriptor d = v.getDescriptorForType();
+      assertEquals(ByteString.copyFrom(new byte[] {1, 0, 0}), v.getField(d.findFieldByName("metadata")));
+      assertEquals(ByteString.copyFrom(new byte[] {0}), v.getField(d.findFieldByName("value")));
+    }
+  }
+
+  @Test
   public void testNoEncryptionsDueToData() throws Exception {
     IndexedRecord avroRecord = createUserRecord();
     AvroSchema avroSchema = new AvroSchema(createUserSchema());
@@ -2006,50 +3091,6 @@ public abstract class FieldEncryptionExecutorTest {
     assertNotEquals("testUser", record.get("name").toString()); // still encrypted
   }
 
-  @Test
-  public void testGoodDekGenerator() throws Exception {
-    IndexedRecord avroRecord = createUserRecord();
-    AvroSchema avroSchema = new AvroSchema(createUserSchema());
-    Rule rule = new Rule("rule1", null, null, null,
-        FieldEncryptionExecutor.TYPE, ImmutableSortedSet.of("PII"), null, null, null, null, false);
-    RuleSet ruleSet = new RuleSet(Collections.emptyList(), ImmutableList.of(rule));
-    Metadata metadata = getMetadata("kek1");
-    avroSchema = avroSchema.copy(metadata, ruleSet);
-    schemaRegistry.register(topic + "-value", avroSchema);
-
-
-    int expectedEncryptions = 1;
-    RecordHeaders headers = new RecordHeaders();
-    Cryptor cryptor = addSpyToCryptor(goodDekSerializer);
-    byte[] bytes = goodDekSerializer.serialize(topic, headers, avroRecord);
-    verify(cryptor, times(expectedEncryptions)).encrypt(any(), any(), any());
-    cryptor = addSpyToCryptor(avroDeserializer);
-    GenericRecord record = (GenericRecord) avroDeserializer.deserialize(topic, headers, bytes);
-    verify(cryptor, times(expectedEncryptions)).decrypt(any(), any(), any());
-    assertEquals("testUser", record.get("name"));
-  }
-
-  @Test
-  public void testBadDekGenerator() throws Exception {
-    IndexedRecord avroRecord = createUserRecord();
-    AvroSchema avroSchema = new AvroSchema(createUserSchema());
-    Rule rule = new Rule("rule1", null, null, null,
-        FieldEncryptionExecutor.TYPE, ImmutableSortedSet.of("PII"), null, null, null, null, false);
-    RuleSet ruleSet = new RuleSet(Collections.emptyList(), ImmutableList.of(rule));
-    Metadata metadata = getMetadata("kek1");
-    avroSchema = avroSchema.copy(metadata, ruleSet);
-    schemaRegistry.register(topic + "-value", avroSchema);
-
-
-    RecordHeaders headers = new RecordHeaders();
-    try {
-      badDekSerializer.serialize(topic, headers, avroRecord);
-      fail();
-    } catch (Exception e) {
-      assertTrue(e instanceof SerializationException);
-    }
-  }
-
   protected Metadata getMetadata(String kekName) {
     return getMetadata(kekName, null);
   }
@@ -2067,6 +3108,63 @@ public abstract class FieldEncryptionExecutorTest {
 
   protected Metadata getMetadata(Map<String, String> properties) {
     return new Metadata(Collections.emptyMap(), properties, Collections.emptySet());
+  }
+
+  public static class VariantHolder {
+    public Variant payload;
+  }
+
+  // A minimal generated-style record, as the Avro compiler would emit with a variant conversion
+  public static class SpecificVariantHolder extends SpecificRecordBase {
+    public static final Schema SCHEMA$ = new AvroSchema("{\"type\": \"record\", "
+        + "\"name\": \"SpecificVariantHolder\", \"namespace\": \"io.confluent.kafka."
+        + "schemaregistry.encryption.FieldEncryptionExecutorTest\", \"fields\": ["
+        + "{\"name\": \"payload\", \"confluent:tags\": [\"PII\"], \"type\": "
+        + VARIANT_SCHEMA + "}]}").rawSchema();
+    private static final Conversion<?>[] CONVERSIONS =
+        new Conversion<?>[] {new VariantConversion()};
+    private Variant payload;
+
+    @Override
+    public Schema getSchema() {
+      return SCHEMA$;
+    }
+
+    @Override
+    public Conversion<?> getConversion(int field) {
+      return CONVERSIONS[field];
+    }
+
+    @Override
+    public Object get(int field) {
+      return payload;
+    }
+
+    @Override
+    public void put(int field, Object value) {
+      payload = (Variant) value;
+    }
+  }
+
+  public static class ArrayHolder {
+    private String id = "1";
+    private String[] profile = {"secret"};
+
+    public String getId() {
+      return id;
+    }
+
+    public void setId(String id) {
+      this.id = id;
+    }
+
+    public String[] getProfile() {
+      return profile;
+    }
+
+    public void setProfile(String[] profile) {
+      this.profile = profile;
+    }
   }
 
   public static class OldWidget {
@@ -2291,24 +3389,6 @@ public abstract class FieldEncryptionExecutorTest {
     @Override
     public int hashCode() {
       return Objects.hash(annotatedPii);
-    }
-  }
-
-  public static class GoodDekGenerator extends FieldEncryptionExecutor {
-
-    @Override
-    protected byte[] generateDek(DekFormat dekFormat) throws GeneralSecurityException {
-      // generate a valid dek
-      return new byte[32];
-    }
-  }
-
-  public static class BadDekGenerator extends FieldEncryptionExecutor {
-
-    @Override
-    protected byte[] generateDek(DekFormat dekFormat) throws GeneralSecurityException {
-      // generate an invalid dek
-      return new byte[15];
     }
   }
 

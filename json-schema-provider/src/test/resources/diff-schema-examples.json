@@ -389,6 +389,188 @@
     "compatible": false
   },
   {
+    "description": "A const is the same as an enum of its one value",
+    "original_schema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "properties": {
+        "foo": {
+          "const": "red"
+        }
+      }
+    },
+    "update_schema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "properties": {
+        "foo": {
+          "enum": [
+            "red"
+          ]
+        }
+      }
+    },
+    "changes": [],
+    "compatible": true
+  },
+  {
+    "description": "An enum of one value is the same as a const of it",
+    "original_schema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "properties": {
+        "foo": {
+          "enum": [
+            "red"
+          ]
+        }
+      }
+    },
+    "update_schema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "properties": {
+        "foo": {
+          "const": "red"
+        }
+      }
+    },
+    "changes": [],
+    "compatible": true
+  },
+  {
+    "description": "A const widened to an enum of more values is compatible",
+    "original_schema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "properties": {
+        "foo": {
+          "const": "red"
+        }
+      }
+    },
+    "update_schema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "properties": {
+        "foo": {
+          "enum": [
+            "red",
+            "blue"
+          ]
+        }
+      }
+    },
+    "changes": [
+      "ENUM_ARRAY_EXTENDED #/properties/foo/enum"
+    ],
+    "compatible": true
+  },
+  {
+    "description": "An enum narrowed to a const of one of its values is incompatible",
+    "original_schema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "properties": {
+        "foo": {
+          "enum": [
+            "red",
+            "blue"
+          ]
+        }
+      }
+    },
+    "update_schema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "properties": {
+        "foo": {
+          "const": "red"
+        }
+      }
+    },
+    "changes": [
+      "ENUM_ARRAY_NARROWED #/properties/foo/enum"
+    ],
+    "compatible": false
+  },
+  {
+    "description": "A const changed to an enum of another value is incompatible",
+    "original_schema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "properties": {
+        "foo": {
+          "const": "red"
+        }
+      }
+    },
+    "update_schema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "properties": {
+        "foo": {
+          "enum": [
+            "blue"
+          ]
+        }
+      }
+    },
+    "changes": [
+      "ENUM_ARRAY_CHANGED #/properties/foo/enum"
+    ],
+    "compatible": false
+  },
+  {
+    "description": "A const made nullable as an enum is compatible",
+    "original_schema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "properties": {
+        "foo": {
+          "const": "red"
+        }
+      }
+    },
+    "update_schema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "properties": {
+        "foo": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "enum": [
+                "red"
+              ]
+            }
+          ]
+        }
+      }
+    },
+    "changes": [
+      "SUM_TYPE_EXTENDED #/properties/foo"
+    ],
+    "compatible": true
+  },
+  {
+    "description": "An object const is the same as an enum of that object",
+    "original_schema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "properties": {
+        "foo": {
+          "const": {
+            "a": 1
+          }
+        }
+      }
+    },
+    "update_schema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "properties": {
+        "foo": {
+          "enum": [
+            {
+              "a": 1
+            }
+          ]
+        }
+      }
+    },
+    "changes": [],
+    "compatible": true
+  },
+  {
     "description": "Detect incompatible changes to enum schema",
     "original_schema": {
       "allOf": [
@@ -531,10 +713,11 @@
       }
     },
     "changes": [
-      "PROPERTY_ADDED_TO_OPEN_CONTENT_MODEL #/properties/bar",
+      "OPTIONAL_PROPERTY_ADDED_TO_OPEN_CONTENT_MODEL #/properties/bar",
       "PROPERTY_REMOVED_FROM_OPEN_CONTENT_MODEL #/properties/foo"
     ],
-    "compatible": false
+    "compatible": false,
+    "compatible_lenient": true
   },
   {
     "description": "Detect change type of properties",
@@ -877,9 +1060,10 @@
       }
     },
     "changes": [
-      "PROPERTY_ADDED_TO_OPEN_CONTENT_MODEL #/properties/bar"
+      "OPTIONAL_PROPERTY_ADDED_TO_OPEN_CONTENT_MODEL #/properties/bar"
     ],
-    "compatible": false
+    "compatible": false,
+    "compatible_lenient": true
   },
   {
     "description": "Detect changes to composed schema type",
@@ -1149,9 +1333,10 @@
       ]
     },
     "changes": [
-      "REQUIRED_ATTRIBUTE_REMOVED #/required/foo"
+      "REQUIRED_ATTRIBUTE_REMOVED #/required/foo",
+      "REQUIRED_ATTRIBUTE_ADDED #/required/bar"
     ],
-    "compatible": true
+    "compatible": false
   },
   {
     "description": "Detect removed maxProperties",
@@ -1649,7 +1834,8 @@
     "changes": [
       "ADDITIONAL_PROPERTIES_REMOVED #/additionalProperties"
     ],
-    "compatible": false
+    "compatible": false,
+    "compatible_lenient": true
   },
   {
     "description": "Detect narrowing changes to additional properties schema",
@@ -1664,7 +1850,8 @@
     "changes": [
       "ADDITIONAL_PROPERTIES_NARROWED #/additionalProperties"
     ],
-    "compatible": false
+    "compatible": false,
+    "compatible_lenient": true
   },
   {
     "description": "Detect adding empty schema to open content model",
@@ -2184,6 +2371,155 @@
     },
     "changes": [
       "OPTIONAL_PROPERTY_ADDED_TO_UNOPEN_CONTENT_MODEL #/properties/bar"
+    ],
+    "compatible": true
+  },
+  {
+    "description": "Detect required added for property not declared in either schema",
+    "original_schema": {
+      "properties": {
+        "foo": {
+          "type": "string"
+        }
+      }
+    },
+    "update_schema": {
+      "properties": {
+        "foo": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "bar"
+      ]
+    },
+    "changes": [
+      "REQUIRED_ATTRIBUTE_ADDED #/required/bar"
+    ],
+    "compatible": false
+  },
+  {
+    "description": "Detect required removed for property not declared in either schema",
+    "original_schema": {
+      "properties": {
+        "foo": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "bar"
+      ]
+    },
+    "update_schema": {
+      "properties": {
+        "foo": {
+          "type": "string"
+        }
+      }
+    },
+    "changes": [
+      "REQUIRED_ATTRIBUTE_REMOVED #/required/bar"
+    ],
+    "compatible": true
+  },
+  {
+    "description": "Detect required added for property removed from the update schema",
+    "original_schema": {
+      "properties": {
+        "foo": {
+          "type": "string"
+        }
+      }
+    },
+    "update_schema": {
+      "required": [
+        "foo"
+      ]
+    },
+    "changes": [
+      "REQUIRED_ATTRIBUTE_ADDED #/required/foo",
+      "PROPERTY_REMOVED_FROM_OPEN_CONTENT_MODEL #/properties/foo"
+    ],
+    "compatible": false
+  },
+  {
+    "description": "Detect required property with empty schema added to open content model",
+    "original_schema": {
+      "properties": {
+        "foo": {
+          "type": "string"
+        }
+      }
+    },
+    "update_schema": {
+      "properties": {
+        "foo": {
+          "type": "string"
+        },
+        "bar": {}
+      },
+      "required": [
+        "bar"
+      ]
+    },
+    "changes": [
+      "REQUIRED_PROPERTY_ADDED_TO_OPEN_CONTENT_MODEL #/properties/bar"
+    ],
+    "compatible": false
+  },
+  {
+    "description": "Detect required property with empty schema and default added to open content model",
+    "original_schema": {
+      "properties": {
+        "foo": {
+          "type": "string"
+        }
+      }
+    },
+    "update_schema": {
+      "properties": {
+        "foo": {
+          "type": "string"
+        },
+        "bar": {
+          "default": 1
+        }
+      },
+      "required": [
+        "bar"
+      ]
+    },
+    "changes": [
+      "REQUIRED_PROPERTY_WITH_DEFAULT_ADDED_TO_OPEN_CONTENT_MODEL #/properties/bar"
+    ],
+    "compatible": false,
+    "compatible_lenient": true
+  },
+  {
+    "description": "Detect empty schema added for property that is already required",
+    "original_schema": {
+      "properties": {
+        "foo": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "bar"
+      ]
+    },
+    "update_schema": {
+      "properties": {
+        "foo": {
+          "type": "string"
+        },
+        "bar": {}
+      },
+      "required": [
+        "bar"
+      ]
+    },
+    "changes": [
+      "PROPERTY_WITH_EMPTY_SCHEMA_ADDED_TO_OPEN_CONTENT_MODEL #/properties/bar"
     ],
     "compatible": true
   }

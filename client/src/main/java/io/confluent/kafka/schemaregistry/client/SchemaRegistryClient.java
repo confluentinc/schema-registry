@@ -19,11 +19,18 @@ package io.confluent.kafka.schemaregistry.client;
 import static io.confluent.kafka.schemaregistry.utils.QualifiedSubject.DEFAULT_TENANT;
 
 import com.google.common.base.Ticker;
+import io.confluent.kafka.schemaregistry.client.rest.entities.Association;
 import io.confluent.kafka.schemaregistry.client.rest.entities.Config;
 import io.confluent.kafka.schemaregistry.client.rest.entities.Metadata;
 import io.confluent.kafka.schemaregistry.client.rest.entities.RuleSet;
 import io.confluent.kafka.schemaregistry.client.rest.entities.SchemaRegistryDeployment;
 import io.confluent.kafka.schemaregistry.client.rest.entities.SchemaRegistryServerVersion;
+import io.confluent.kafka.schemaregistry.client.rest.entities.requests.AssociationBatchGetRequest;
+import io.confluent.kafka.schemaregistry.client.rest.entities.requests.AssociationBatchRequest;
+import io.confluent.kafka.schemaregistry.client.rest.entities.requests.AssociationBatchResponse;
+import io.confluent.kafka.schemaregistry.client.rest.entities.requests.AssociationCreateOrUpdateRequest;
+import io.confluent.kafka.schemaregistry.client.rest.entities.requests.AssociationResponse;
+import io.confluent.kafka.schemaregistry.client.rest.entities.requests.RegisterSchemaRequest;
 import io.confluent.kafka.schemaregistry.client.rest.entities.requests.RegisterSchemaResponse;
 import java.io.Closeable;
 import java.io.IOException;
@@ -73,6 +80,11 @@ public interface SchemaRegistryClient extends Closeable, SchemaVersionFetcher {
     );
   }
 
+  default ParsedSchema parseSchemaOrElseThrow(Schema schema) throws IOException {
+    return parseSchema(schema)
+        .orElseThrow(() -> new IOException("Invalid schema of type " + schema.getSchemaType()));
+  }
+
   /**
    * @deprecated use {@link #register(String, ParsedSchema)} instead;
    *     for example, you can convert a {@link Schema} into a {@link ParsedSchema}
@@ -119,6 +131,12 @@ public interface SchemaRegistryClient extends Closeable, SchemaVersionFetcher {
     throw new UnsupportedOperationException();
   }
 
+  default RegisterSchemaResponse registerWithRequestResponse(
+      String subject, RegisterSchemaRequest request, boolean normalize)
+      throws IOException, RestClientException {
+    throw new UnsupportedOperationException();
+  }
+
   /**
    * @deprecated use {@link #getSchemaById(int)} instead
    */
@@ -160,7 +178,39 @@ public interface SchemaRegistryClient extends Closeable, SchemaVersionFetcher {
   public ParsedSchema getSchemaBySubjectAndId(String subject, int id)
       throws IOException, RestClientException;
 
+  default Schema getSchemaEntityBySubjectAndId(String subject, int id)
+      throws IOException, RestClientException {
+    throw new UnsupportedOperationException();
+  }
+
+  default ParsedSchema getSchemaByGuid(String guid, String format)
+      throws IOException, RestClientException {
+    throw new UnsupportedOperationException();
+  }
+
+  /**
+   * The schema with the given GUID, its references read in the given subject's context, where the
+   * GUID is taken to have been written: a reference subject without a context is resolved in its
+   * referrer's, which a GUID alone does not tell.
+   */
+  default ParsedSchema getSchemaBySubjectAndGuid(String subject, String guid, String format)
+      throws IOException, RestClientException {
+    return getSchemaByGuid(guid, format);
+  }
+
   public default List<ParsedSchema> getSchemas(
+      String subjectPrefix,
+      boolean lookupDeletedSchema,
+      boolean latestOnly)
+      throws IOException, RestClientException {
+    throw new UnsupportedOperationException();
+  }
+
+  /**
+   * Returns the schemas of the subjects starting with {@code subjectPrefix}, as
+   * {@link #getSchemas} does, but unparsed, with the subject and version of each.
+   */
+  default List<Schema> getSchemaEntities(
       String subjectPrefix,
       boolean lookupDeletedSchema,
       boolean latestOnly)
@@ -183,10 +233,37 @@ public interface SchemaRegistryClient extends Closeable, SchemaVersionFetcher {
   public SchemaMetadata getLatestSchemaMetadata(String subject)
       throws IOException, RestClientException;
 
+  /**
+   * Returns the latest schema rendered in {@code format}, which the registry interprets -- the
+   * formats a schema can be rendered in depend on its type.
+   */
+  default SchemaMetadata getLatestSchemaMetadata(String subject, String format)
+      throws IOException, RestClientException {
+    throw new UnsupportedOperationException();
+  }
+
   public SchemaMetadata getSchemaMetadata(String subject, int version)
       throws IOException, RestClientException;
 
+  /**
+   * Returns a version of a schema rendered in {@code format}, which the registry interprets --
+   * the formats a schema can be rendered in depend on its type.
+   */
+  default SchemaMetadata getSchemaMetadata(String subject, int version, String format)
+      throws IOException, RestClientException {
+    throw new UnsupportedOperationException();
+  }
+
   default SchemaMetadata getSchemaMetadata(String subject, int version,
+      boolean lookupDeletedSchema) throws IOException, RestClientException {
+    throw new UnsupportedOperationException();
+  }
+
+  /**
+   * As {@link #getSchemaMetadata(String, int, String)}, finding a soft-deleted version too if
+   * {@code lookupDeletedSchema}.
+   */
+  default SchemaMetadata getSchemaMetadata(String subject, int version, String format,
       boolean lookupDeletedSchema) throws IOException, RestClientException {
     throw new UnsupportedOperationException();
   }
@@ -233,6 +310,12 @@ public interface SchemaRegistryClient extends Closeable, SchemaVersionFetcher {
 
   default List<String> testCompatibilityVerbose(
       String subject, ParsedSchema schema, boolean normalize)
+      throws IOException, RestClientException {
+    throw new UnsupportedOperationException();
+  }
+
+  default List<String> testCompatibilityVerboseWithRequest(
+      String subject, RegisterSchemaRequest request, boolean normalize)
       throws IOException, RestClientException {
     throw new UnsupportedOperationException();
   }
@@ -298,7 +381,7 @@ public interface SchemaRegistryClient extends Closeable, SchemaVersionFetcher {
     throw new UnsupportedOperationException();
   }
 
-  default SchemaRegistryDeployment getSchemaRegistryDeployment() 
+  default SchemaRegistryDeployment getSchemaRegistryDeployment()
       throws IOException, RestClientException {
     throw new UnsupportedOperationException();
   }
@@ -329,6 +412,29 @@ public interface SchemaRegistryClient extends Closeable, SchemaVersionFetcher {
   int getId(String subject, ParsedSchema schema) throws IOException, RestClientException;
 
   default int getId(String subject, ParsedSchema schema, boolean normalize)
+      throws IOException, RestClientException {
+    throw new UnsupportedOperationException();
+  }
+
+  default String getGuid(String subject, ParsedSchema schema)
+      throws IOException, RestClientException {
+    return getGuid(subject, schema, false);
+  }
+
+  default String getGuid(
+      String subject, ParsedSchema schema, boolean normalize)
+      throws IOException, RestClientException {
+    throw new UnsupportedOperationException();
+  }
+
+  default RegisterSchemaResponse getIdWithResponse(
+      String subject, ParsedSchema schema, boolean normalize)
+      throws IOException, RestClientException {
+    throw new UnsupportedOperationException();
+  }
+
+  default RegisterSchemaResponse getIdWithRequestResponse(
+      String subject, RegisterSchemaRequest request, boolean normalize)
       throws IOException, RestClientException {
     throw new UnsupportedOperationException();
   }
@@ -388,4 +494,62 @@ public interface SchemaRegistryClient extends Closeable, SchemaVersionFetcher {
 
   @Override
   default void close() throws IOException {}
+
+  public default AssociationResponse createAssociation(
+      AssociationCreateOrUpdateRequest request)
+      throws IOException, RestClientException {
+    throw new UnsupportedOperationException();
+  }
+
+  public default AssociationResponse createOrUpdateAssociation(
+          AssociationCreateOrUpdateRequest request)
+          throws IOException, RestClientException {
+    throw new UnsupportedOperationException();
+  }
+
+  public default List<Association> getAssociationsBySubject(String subject,
+                                                            String resourceType,
+                                                            List<String> associationTypes,
+                                                            String lifecycle,
+                                                            int offset, int limit)
+          throws IOException, RestClientException {
+    throw new UnsupportedOperationException();
+  }
+
+  public default List<Association> getAssociationsByResourceId(String resourceId,
+                                                               String resourceType,
+                                                               List<String> associationTypes,
+                                                               String lifecycle,
+                                                               int offset, int limit)
+          throws IOException, RestClientException {
+    throw new UnsupportedOperationException();
+  }
+
+  public default List<Association> getAssociationsByResourceName(String resourceName,
+      String resourceNamespace,
+      String resourceType,
+      List<String> associationTypes,
+      String lifecycle,
+      int offset, int limit)
+      throws IOException, RestClientException {
+    throw new UnsupportedOperationException();
+  }
+
+  public default void deleteAssociations(String resourceId, String resourceType,
+                                         List<String> associationTypes, boolean cascadeLifecycle)
+          throws IOException, RestClientException {
+    throw new UnsupportedOperationException();
+  }
+
+  public default AssociationBatchResponse batchGetAssociations(
+      boolean includeSchemas, AssociationBatchGetRequest request)
+      throws IOException, RestClientException {
+    throw new UnsupportedOperationException();
+  }
+
+  public default AssociationBatchResponse mutateAssociations(
+      String context, Boolean dryRun, AssociationBatchRequest request)
+      throws IOException, RestClientException {
+    throw new UnsupportedOperationException();
+  }
 }

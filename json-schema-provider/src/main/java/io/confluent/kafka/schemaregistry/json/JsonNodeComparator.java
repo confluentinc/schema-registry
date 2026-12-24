@@ -96,12 +96,13 @@ public class JsonNodeComparator implements Comparator<JsonNode> {
   }
 
   private Schema load(JsonNode node) throws JsonProcessingException {
-    if (branches == null) {
-      return loadStandalone(node);
-    }
-    // Boolean nodes are shared singletons, so resolve them as the loaded graph does everywhere
+    // Boolean nodes are shared singletons, so resolve them as the loaded graph does everywhere;
+    // they are not objects, so the standalone loader cannot parse them either
     if (node.isBoolean()) {
       return node.booleanValue() ? TrueSchema.builder().build() : FalseSchema.builder().build();
+    }
+    if (branches == null) {
+      return loadStandalone(node);
     }
     if (loaded == null) {
       loaded = new IdentityHashMap<>(branches.get());

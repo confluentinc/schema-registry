@@ -52,10 +52,14 @@ import com.github.erosb.jsonsKema.SchemaLoaderConfig;
 import com.github.erosb.jsonsKema.URLQueryingSchemaClient;
 import com.github.erosb.jsonsKema.UnknownSource;
 import com.github.erosb.jsonsKema.ValidationFailure;
+import com.github.erosb.jsonsKema.ValidationResult;
 import com.github.erosb.jsonsKema.Validator;
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.cache.Cache;
+import com.google.common.cache.CacheBuilder;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Lists;
+import io.confluent.kafka.schemaregistry.CompatibilityPolicy;
 import io.confluent.kafka.schemaregistry.ParsedSchema;
 import io.confluent.kafka.schemaregistry.client.rest.entities.Metadata;
 import io.confluent.kafka.schemaregistry.client.rest.entities.RuleKind;
@@ -63,21 +67,25 @@ import io.confluent.kafka.schemaregistry.client.rest.entities.RuleSet;
 import io.confluent.kafka.schemaregistry.client.rest.entities.SchemaEntity;
 import io.confluent.kafka.schemaregistry.client.rest.entities.SchemaReference;
 import io.confluent.kafka.schemaregistry.json.diff.Difference;
+import io.confluent.kafka.schemaregistry.json.diff.InvalidReferenceException;
 import io.confluent.kafka.schemaregistry.json.diff.SchemaDiff;
 import io.confluent.kafka.schemaregistry.json.jackson.Jackson;
 import io.confluent.kafka.schemaregistry.json.schema.SchemaTranslator;
 import io.confluent.kafka.schemaregistry.rules.FieldTransform;
+import io.confluent.kafka.schemaregistry.rules.ValidationRule;
+import io.confluent.kafka.schemaregistry.rules.ValidationRuleError;
+import io.confluent.kafka.schemaregistry.rules.ValidationRuleExecutor;
 import io.confluent.kafka.schemaregistry.rules.RuleConditionException;
 import io.confluent.kafka.schemaregistry.rules.RuleContext;
 import io.confluent.kafka.schemaregistry.rules.RuleContext.FieldContext;
 import io.confluent.kafka.schemaregistry.rules.RuleContext.Type;
 import io.confluent.kafka.schemaregistry.rules.RuleException;
-import io.confluent.kafka.schemaregistry.utils.BoundedConcurrentHashMap;
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.UncheckedIOException;
+import java.lang.reflect.Array;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.net.URI;
@@ -88,6 +96,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -100,15 +109,18 @@ import java.util.Set;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.stream.Collectors;
+import org.apache.kafka.common.errors.SerializationException;
 import org.everit.json.schema.ArraySchema;
 import org.everit.json.schema.BooleanSchema;
 import org.everit.json.schema.CombinedSchema;
+import org.everit.json.schema.CombinedSchema.ValidationCriterion;
 import org.everit.json.schema.ConditionalSchema;
 import org.everit.json.schema.ConstSchema;
 import org.everit.json.schema.EmptySchema;
 import org.everit.json.schema.EnumSchema;
 import org.everit.json.schema.FalseSchema;
 import org.everit.json.schema.NotSchema;
+import org.everit.json.schema.NullSchema;
 import org.everit.json.schema.NumberSchema;
 import org.everit.json.schema.ObjectSchema;
 import org.everit.json.schema.ReferenceSchema;
@@ -169,13 +181,17 @@ public class JsonSchema implements ParsedSchema {
   private static final int NO_HASHCODE = Integer.MIN_VALUE;
   private static final int DEFAULT_CACHE_CAPACITY = 1000;
 
-  private static final ObjectMapper objectMapper = Jackson.newObjectMapper();
-  private static final ObjectMapper objectMapperWithOrderedProps = Jackson.newObjectMapper(true);
+  protected static final ObjectMapper objectMapper = Jackson.newObjectMapper();
+  protected static final ObjectMapper objectMapperWithOrderedProps = Jackson.newObjectMapper(true);
 
-  private static final Map<String, Map<String, BeanPropertyWriter>> beanGetters =
-      new BoundedConcurrentHashMap<>(DEFAULT_CACHE_CAPACITY);
-  private static final Map<String, Map<String, SettableBeanProperty>> beanSetters =
-      new BoundedConcurrentHashMap<>(DEFAULT_CACHE_CAPACITY);
+  private static final Cache<String, Map<String, BeanPropertyWriter>> beanGetters =
+      CacheBuilder.newBuilder()
+          .maximumSize(DEFAULT_CACHE_CAPACITY)
+          .build();
+  private static final Cache<String, Map<String, SettableBeanProperty>> beanSetters =
+      CacheBuilder.newBuilder()
+          .maximumSize(DEFAULT_CACHE_CAPACITY)
+          .build();
 
   // prepopulate the draft 2019-09 metaschemas, as the json-sKema library
   // only prepopulates the draft 2020-12 metaschemas
@@ -331,7 +347,7 @@ public class JsonSchema implements ParsedSchema {
       this.ignoreModernDialects = false;
       this.blockRemoteRefs = blockRemoteRefs;
     } catch (IOException e) {
-      throw new IllegalArgumentException("Invalid JSON " + schemaString, e);
+      throw new IllegalArgumentException("Invalid JSON schema", e);
     }
   }
 
@@ -351,11 +367,10 @@ public class JsonSchema implements ParsedSchema {
       this.ignoreModernDialects = false;
       this.blockRemoteRefs = false;
     } catch (IOException e) {
-      throw new IllegalArgumentException("Invalid JSON " + schemaObj, e);
+      throw new IllegalArgumentException("Invalid JSON schema", e);
     }
   }
 
-  // CHECKSTYLE_RULES.OFF: ParameterNumber
   private JsonSchema(
       JsonNode jsonNode,
       com.github.erosb.jsonsKema.Schema skemaObj,
@@ -369,7 +384,6 @@ public class JsonSchema implements ParsedSchema {
       String canonicalString,
       boolean blockRemoteRefs
   ) {
-    // CHECKSTYLE_RULES.ON: ParameterNumber
     this.jsonNode = jsonNode;
     this.skemaObj = skemaObj;
     this.schemaObj = schemaObj;
@@ -437,9 +451,16 @@ public class JsonSchema implements ParsedSchema {
   @Override
   public ParsedSchema copy(Map<SchemaEntity, Set<String>> tagsToAdd,
                            Map<SchemaEntity, Set<String>> tagsToRemove) {
+    return copy(tagsToAdd, tagsToRemove, true);
+  }
+
+  @Override
+  public ParsedSchema copy(Map<SchemaEntity, Set<String>> tagsToAdd,
+                           Map<SchemaEntity, Set<String>> tagsToRemove,
+                           boolean addBeforeRemove) {
     JsonSchema schemaCopy = this.copy();
     JsonNode original = schemaCopy.toJsonNode().deepCopy();
-    modifySchemaTags(original, tagsToAdd, tagsToRemove);
+    modifySchemaTags(original, tagsToAdd, tagsToRemove, addBeforeRemove);
     return new JsonSchema(
       original,
       null,
@@ -483,6 +504,11 @@ public class JsonSchema implements ParsedSchema {
       // Use double-checked locking to avoid unnecessary synchronization
       synchronized (this) {
         if (schemaObj == null) {
+          // Bail before kicking off a parse if the request has already been interrupted (e.g. by
+          // the request timeout). The parse itself runs inside the third-party loaders, which are
+          // not cooperative — see JsonSchemaCancellation — so this guards the lead-in, while the
+          // request timeout remains the backstop for a parse already in flight.
+          JsonSchemaCancellation.throwIfInterrupted();
           if (!jsonNode.isObject() && !jsonNode.isBoolean()) {
             // A JSON Schema document must be an object or a boolean.
             throw new IllegalArgumentException(
@@ -500,13 +526,13 @@ public class JsonSchema implements ParsedSchema {
                 case DRAFT_2020_12:
                 case DRAFT_2019_09:
                   if (ignoreModernDialects) {
-                    loadPreviousDraft(spec);
+                    schemaObj = loadPreviousDraft(spec);
                   } else {
-                    loadLatestDraft();
+                    schemaObj = loadLatestDraft();
                   }
                   break;
                 default:
-                  loadPreviousDraft(spec);
+                  schemaObj = loadPreviousDraft(spec);
                   break;
               }
             }
@@ -524,17 +550,33 @@ public class JsonSchema implements ParsedSchema {
     return prepopulatedMetaSchemas;
   }
 
-  private void loadLatestDraft() throws URISyntaxException {
+  protected void setSkemaObj(com.github.erosb.jsonsKema.Schema skemaObj) {
+    this.skemaObj = skemaObj;
+  }
+
+  protected Schema loadLatestDraft() throws URISyntaxException, IOException {
     Map<URI, String> mappings = new HashMap<>(getPrepopulatedMappings());
     // Also make the older draft 4/6/7 meta-schemas resolvable locally, so a (modern) schema that
     // $refs an older meta-schema does not trigger an external HTTP fetch.
     mappings.putAll(previousDraftMetaSchemas);
+    URI base = URI.create(DEFAULT_BASE_URI);
     for (Map.Entry<String, String> dep : resolvedReferences.entrySet()) {
+      // Bridge top-level `definitions` entries into `$defs` so json-sKema (which
+      // only walks `$defs`) can resolve a `$ref: "#/$defs/X"` regardless of which
+      // bucket the body lives in. The original content is left untouched in
+      // resolvedReferences; only the in-memory copy passed to the loader is augmented.
+      String content = mergeDefBuckets(dep.getValue(), "definitions", "$defs");
       URI uri = new URI(dep.getKey());
-      mappings.put(uri, dep.getValue());
+      mappings.put(uri, content);
+      // Also register under the base-resolved absolute URI. json-sKema resolves a
+      // cross-document ref like `$ref: "external.json#/$defs/X"` against the document
+      // base (`mem://input`) before looking it up, producing
+      // `mem://input/external.json`. Without this entry, the relative form above
+      // wouldn't be matched and the ref would fail to resolve.
+      mappings.put(base.resolve(dep.getKey()), content);
       if (!uri.isAbsolute() && !dep.getKey().startsWith(".")) {
         // For backward compatibility
-        mappings.put(new URI("./" + dep.getKey()), dep.getValue());
+        mappings.put(new URI("./" + dep.getKey()), content);
       }
     }
     SchemaLoaderConfig config;
@@ -546,27 +588,97 @@ public class JsonSchema implements ParsedSchema {
       com.github.erosb.jsonsKema.SchemaClient schemaClient = new MemoizingSchemaClient(
           new PrepopulatedSchemaClient(
               new ClassPathAwareSchemaClient(new NoHttpSkemaClient()), mappings));
-      config = new SchemaLoaderConfig(schemaClient, URI.create(DEFAULT_BASE_URI), mappings);
+      config = new SchemaLoaderConfig(schemaClient, base, mappings);
     } else {
       config = SchemaLoaderConfig.createDefaultConfig(mappings);
     }
-    JsonValue schemaJson = objectMapper.convertValue(jsonNode, JsonObject.class);
-    skemaObj = new com.github.erosb.jsonsKema.SchemaLoader(schemaJson, config).load();
-    SchemaTranslator.SchemaContext ctx = skemaObj.accept(new SchemaTranslator());
+    // Apply the same bridge to the root document so refs like `#/$defs/X` resolve
+    // when the body lives in `definitions`.
+    String rootJson = mergeDefBuckets(
+        objectMapper.writeValueAsString(jsonNode), "definitions", "$defs");
+    JsonValue schemaJson = new com.github.erosb.jsonsKema.JsonParser(rootJson, base).parse();
+    com.github.erosb.jsonsKema.Schema skemaObj =
+        new com.github.erosb.jsonsKema.SchemaLoader(schemaJson, config).load();
+    String rootId = null;
+    JsonNode idNode = jsonNode.get("$id");
+    if (idNode != null && idNode.isTextual()) {
+      rootId = idNode.asText();
+    }
+    SchemaTranslator.SchemaContext ctx = skemaObj.accept(new SchemaTranslator(base, rootId));
     assert ctx != null;
     ctx.close();
-    schemaObj = ctx.schema();
+    setSkemaObj(skemaObj);
+    return ctx.schema();
   }
 
-  private void loadPreviousDraft(SpecificationVersion spec)
+  /**
+   * Copies any top-level entries under {@code fromKey} into {@code toKey}.
+   *
+   * <p>Used by both load paths to bridge {@code definitions} entries into {@code $defs} so
+   * that {@code $ref: "#/$defs/X"} resolves regardless of which bucket the body lives in.
+   * The keys are parameterized to keep the helper algorithmically symmetric and easy to test
+   * in isolation; in production both call sites pass {@code ("definitions", "$defs")}.
+   *
+   * <p>Existing {@code toKey} entries take precedence on key collision (the target keyword
+   * wins). Returns the original string when:
+   * <ul>
+   *   <li>{@code json} is null or empty,</li>
+   *   <li>{@code json} parses to a non-object (e.g. a boolean schema),</li>
+   *   <li>{@code fromKey} is absent, its value is not an object, or its value is empty,</li>
+   *   <li>{@code toKey} is present but not an object (preserved rather than overwritten),</li>
+   *   <li>parsing fails (best-effort fallback).</li>
+   * </ul>
+   *
+   * <p>Top-level only — nested {@code definitions}/{@code $defs} inside subschemas are not
+   * bridged.
+   */
+  static String mergeDefBuckets(String json, String fromKey, String toKey) {
+    if (json == null || json.isEmpty()) {
+      return json;
+    }
+    try {
+      JsonNode root = objectMapper.readTree(json);
+      if (!root.isObject()) {
+        return json;
+      }
+      JsonNode source = root.get(fromKey);
+      if (source == null || !source.isObject() || source.size() == 0) {
+        // Nothing to copy — return as-is to avoid creating a stray empty target.
+        return json;
+      }
+      // Preserve a non-object target unchanged rather than overwriting it.
+      JsonNode existingTarget = root.get(toKey);
+      if (existingTarget != null && !existingTarget.isObject()) {
+        return json;
+      }
+      ObjectNode mut = (ObjectNode) root;
+      ObjectNode target = existingTarget != null
+          ? (ObjectNode) existingTarget
+          : mut.putObject(toKey);
+      java.util.Iterator<Map.Entry<String, JsonNode>> it = source.fields();
+      while (it.hasNext()) {
+        Map.Entry<String, JsonNode> entry = it.next();
+        if (!target.has(entry.getKey())) {
+          target.set(entry.getKey(), entry.getValue());
+        }
+      }
+      return objectMapper.writeValueAsString(mut);
+    } catch (IOException e) {
+      return json;
+    }
+  }
+
+  protected Schema loadPreviousDraft(SpecificationVersion spec)
       throws JsonProcessingException {
     SchemaLoader.SchemaLoaderBuilder builder = SchemaLoader.builder()
         .useDefaults(true).draftV7Support();
     configureEveritLoader(builder, spec);
-    JSONObject jsonObject = objectMapper.treeToValue(jsonNode, JSONObject.class);
+    String rootJson = mergeDefBuckets(
+        objectMapper.writeValueAsString(jsonNode), "definitions", "$defs");
+    JSONObject jsonObject = new JSONObject(rootJson);
     builder.schemaJson(jsonObject);
     SchemaLoader loader = builder.build();
-    schemaObj = loader.load().build();
+    return loader.load().build();
   }
 
   private SpecificationVersion specVersion() {
@@ -629,8 +741,18 @@ public class JsonSchema implements ParsedSchema {
       builder.schemaClient(schemaClient);
     }
     for (Map.Entry<String, String> dep : resolvedReferences.entrySet()) {
+      // Bridge top-level `definitions` into `$defs` so a `$ref: "#/$defs/X"`
+      // resolves via Everit's literal JSON Pointer fallback even when the
+      // schema author placed the body under draft-7's native `definitions`
+      // bucket. The asymmetric direction (definitions → $defs, not the
+      // reverse) makes `$defs` the canonical "forgiving" ref form across both
+      // drafts: a `$ref: "#/$defs/X"` always finds its target, regardless of
+      // which bucket the body actually lives in. The original content in
+      // resolvedReferences is left untouched; only the in-memory copy passed
+      // to the loader is augmented.
+      String content = mergeDefBuckets(dep.getValue(), "definitions", "$defs");
       URI child = ReferenceResolver.resolve(idUri, dep.getKey());
-      builder.registerSchemaByURI(child, parser.apply(dep.getValue()));
+      builder.registerSchemaByURI(child, parser.apply(content));
     }
   }
 
@@ -774,12 +896,6 @@ public class JsonSchema implements ParsedSchema {
     public InputStream get(URI uri) {
       checkNotBlocked(uri);
       return delegate.get(uri);
-    }
-
-    @Override
-    public com.github.erosb.jsonsKema.IJsonValue getParsed(URI uri) {
-      checkNotBlocked(uri);
-      return delegate.getParsed(uri);
     }
 
     private static void checkNotBlocked(URI uri) {
@@ -951,34 +1067,31 @@ public class JsonSchema implements ParsedSchema {
   public static JsonNode validate(com.github.erosb.jsonsKema.Schema schema, JsonNode value)
       throws JsonProcessingException, ValidationException {
     Validator validator = Validator.forSchema(schema);
-    JsonValue primitiveValue = null;
+    JsonValue instance;
     if (value instanceof BinaryNode) {
-      primitiveValue = new JsonString(value.asText(), UnknownSource.INSTANCE);
+      instance = new JsonString(value.asText(), UnknownSource.INSTANCE);
     } else if (value instanceof BooleanNode) {
-      primitiveValue = new JsonBoolean(value.asBoolean(), UnknownSource.INSTANCE);
+      instance = new JsonBoolean(value.asBoolean(), UnknownSource.INSTANCE);
     } else if (value instanceof NullNode) {
-      primitiveValue = new JsonNull(UnknownSource.INSTANCE);
+      instance = new JsonNull(UnknownSource.INSTANCE);
     } else if (value instanceof NumericNode) {
-      primitiveValue = new JsonNumber(value.numberValue(), UnknownSource.INSTANCE);
+      instance = new JsonNumber(value.numberValue(), UnknownSource.INSTANCE);
     } else if (value instanceof TextNode) {
-      primitiveValue = new JsonString(value.asText(), UnknownSource.INSTANCE);
-    }
-    ValidationFailure failure;
-    if (primitiveValue != null) {
-      failure = validator.validate(primitiveValue);
+      instance = new JsonString(value.asText(), UnknownSource.INSTANCE);
+    } else if (value instanceof ArrayNode) {
+      instance = objectMapper.convertValue(value, JsonArray.class);
     } else {
-      JsonValue jsonObject;
-      if (value instanceof ArrayNode) {
-        jsonObject = objectMapper.convertValue(value, JsonArray.class);
-      } else {
-        jsonObject = objectMapper.convertValue(value, JsonObject.class);
-      }
-      failure = validator.validate(jsonObject);
+      instance = objectMapper.convertValue(value, JsonObject.class);
     }
+    // Fill in defaults for missing properties, as the Everit loader does with useDefaults(true)
+    ValidationResult result = validator.validateWithDefaults(instance);
+    ValidationFailure failure = result.getFailure();
     if (failure != null) {
       throw new ValidationException(failure.toString());
     }
-    return value;
+    // The same instance comes back when no default was applied
+    return result.getInstance() == instance
+        ? value : objectMapper.convertValue(result.getInstance(), JsonNode.class);
   }
 
   public static JsonNode validate(Schema schema, Object value)
@@ -1008,7 +1121,7 @@ public class JsonSchema implements ParsedSchema {
         jsonObject = objectMapper.treeToValue(((ArrayNode) value), JSONArray.class);
       } else if (value instanceof JsonNode) {
         jsonObject = objectMapper.treeToValue(((JsonNode) value), JSONObject.class);
-      } else if (value.getClass().isArray()) {
+      } else if (value.getClass().isArray() || value instanceof Collection) {
         jsonObject = objectMapper.convertValue(value, JSONArray.class);
       } else {
         jsonObject = objectMapper.convertValue(value, JSONObject.class);
@@ -1026,25 +1139,41 @@ public class JsonSchema implements ParsedSchema {
   }
 
   @Override
-  public List<String> isBackwardCompatible(ParsedSchema previousSchema) {
+  public List<String> isBackwardCompatible(
+      CompatibilityPolicy policy, ParsedSchema previousSchema) {
     if (!schemaType().equals(previousSchema.schemaType())) {
-      return Lists.newArrayList("Incompatible because of different schema type");
+      return Lists.newArrayList("{errorType:\"DIFFERENT_SCHEMA_TYPE\", description:\""
+              + "Incompatible because of different schema type\", additionalInfo:\"\"}");
     }
+    Set<Difference.Type> compatibleChanges = policy == CompatibilityPolicy.LENIENT
+        ? SchemaDiff.COMPATIBLE_CHANGES_LENIENT
+        : SchemaDiff.COMPATIBLE_CHANGES_STRICT;
     final List<Difference> differences;
     try {
-      differences =
-              SchemaDiff.compare(((JsonSchema) previousSchema).rawSchema(), rawSchema());
+      differences = SchemaDiff.compare(
+          compatibleChanges,
+          ((JsonSchema) previousSchema).rawSchema(),
+          rawSchema());
+    } catch (InvalidReferenceException e) {
+      // mutable: the FULL compatibility check appends to the returned list
+      List<String> errors = new ArrayList<>();
+      errors.add("{errorType:\"INVALID_REFERENCE\", description:\""
+              + e.getMessage().replace("\\", "\\\\").replace("\"", "\\\"").replace("%", "%%")
+              + "\", additionalInfo:\"\"}");
+      return errors;
     } catch (RuntimeException e) {
       if (isRemoteRefBlocked(e)) {
         // mutable: the FULL compatibility check appends to the returned list
         List<String> errors = new ArrayList<>();
-        errors.add("A previous schema version contains an unsupported external reference");
+        errors.add("{errorType:\"UNSUPPORTED_EXTERNAL_REFERENCE\", description:\""
+                + "A previous schema version contains an unsupported external reference\", "
+                + "additionalInfo:\"\"}");
         return errors;
       }
       throw e;
     }
     final List<Difference> incompatibleDiffs = differences.stream()
-        .filter(diff -> !SchemaDiff.COMPATIBLE_CHANGES.contains(diff.getType()))
+        .filter(diff -> !compatibleChanges.contains(diff.getType()))
         .collect(Collectors.toList());
     boolean isCompatible = incompatibleDiffs.isEmpty();
     if (!isCompatible) {
@@ -1056,6 +1185,11 @@ public class JsonSchema implements ParsedSchema {
     } else {
       return new ArrayList<>();
     }
+  }
+
+  @Override
+  public List<String> isBackwardCompatible(ParsedSchema previousSchema) {
+    return isBackwardCompatible(CompatibilityPolicy.STRICT, previousSchema);
   }
 
   @Override
@@ -1131,6 +1265,7 @@ public class JsonSchema implements ParsedSchema {
 
   private Object toTransformedMessage(
       RuleContext ctx, Schema schema, String path, Object message, FieldTransform transform) {
+    JsonSchemaCancellation.throwIfInterrupted();
     FieldContext fieldCtx = ctx.currentField();
     if (schema == null) {
       return message;
@@ -1144,34 +1279,51 @@ public class JsonSchema implements ParsedSchema {
       CombinedSchema.ValidationCriterion criterion = combinedSchema.getCriterion();
       Collection<Schema> subschemas = combinedSchema.getSubschemas();
       if (criterion.equals(CombinedSchema.ALL_CRITERION)) {
+        // A conjunct that declares nothing to walk adds no constraint the walk can use, so it
+        // is skipped when another conjunct is concrete; otherwise it is walked.
+        boolean typed = subschemas.stream().anyMatch(JsonSchema::isConcrete);
         for (Schema subschema : subschemas) {
+          if (typed && (isEmptySchema(subschema) || hasNothingToWalk(subschema))) {
+            continue;
+          }
           message = toTransformedMessage(ctx, subschema, path, message, transform);
         }
         return message;
       }
       JsonNode jsonNode = objectMapper.convertValue(message, JsonNode.class);
+      List<Schema> valid = new ArrayList<>();
       for (Schema subschema : subschemas) {
-        boolean valid = false;
         try {
           validate(subschema, jsonNode);
-          valid = true;
+          valid.add(subschema);
         } catch (Exception e) {
           // noop
         }
-        if (valid) {
-          message = toTransformedMessage(ctx, subschema, path, message, transform);
-          if (criterion.equals(CombinedSchema.ONE_CRITERION)) {
-            return message;
-          }
+      }
+      // A valid branch with nothing to walk is skipped when another valid branch is concrete
+      boolean typed = valid.stream().anyMatch(JsonSchema::isConcrete);
+      for (Schema subschema : valid) {
+        if (typed && hasNothingToWalk(subschema)) {
+          continue;
+        }
+        message = toTransformedMessage(ctx, subschema, path, message, transform);
+        if (criterion.equals(CombinedSchema.ONE_CRITERION)) {
+          return message;
         }
       }
       return message;
     } else if (schema instanceof ArraySchema) {
-      if (!(message instanceof Iterable)) {
+      Schema subschema = ((ArraySchema) schema).getAllItemSchema();
+      if (subschema == null) {
+        // No schema is declared for every item, so a rule gets a non-empty array whole
+        return isNonEmptyArray(message)
+            ? transformLeaf(ctx, fieldCtx, message, transform)
+            : message;
+      }
+      if (!isArray(message)) {
         log.warn("Object does not match an array schema");
         return message;
       }
-      Schema subschema = ((ArraySchema)schema).getAllItemSchema();
       List<Object> result = new ArrayList<>();
       int i = 0;
       for (Object o : (Iterable<?>) message) {
@@ -1182,6 +1334,12 @@ public class JsonSchema implements ParsedSchema {
     } else if (schema instanceof ObjectSchema) {
       if (message == null) {
         return null;
+      }
+      if (isMap((ObjectSchema) schema)) {
+        // No property is declared to walk, so a rule gets a non-empty object whole
+        return isObject(message) && !isEmptyObject(message)
+            ? transformLeaf(ctx, fieldCtx, message, transform)
+            : message;
       }
       Map<String, Schema> propertySchemas = ((ObjectSchema) schema).getPropertySchemas();
       for (Map.Entry<String, Schema> entry : propertySchemas.entrySet()) {
@@ -1214,27 +1372,65 @@ public class JsonSchema implements ParsedSchema {
       return toTransformedMessage(ctx, ((ReferenceSchema)schema).getReferredSchema(),
           path, message, transform);
     } else if (schema instanceof ConditionalSchema
-        || schema instanceof EmptySchema
         || schema instanceof FalseSchema
         || schema instanceof NotSchema) {
       return message;
     } else {
-      if (fieldCtx != null) {
-        try {
-          Set<String> ruleTags = ctx.rule().getTags();
-          if (ruleTags.isEmpty()) {
-            return transform.transform(ctx, fieldCtx, message);
-          } else {
-            if (!RuleContext.disjoint(fieldCtx.getTags(), ruleTags)) {
-              return transform.transform(ctx, fieldCtx, message);
-            }
-          }
-        } catch (RuleException e) {
-          throw new RuntimeException(e);
-        }
-      }
-      return message;
+      // An empty schema lands here too, as Type.ANY, so an executor can reject it.
+      return transformLeaf(ctx, fieldCtx, message, transform);
     }
+  }
+
+  private static Object transformLeaf(
+      RuleContext ctx, FieldContext fieldCtx, Object message, FieldTransform transform) {
+    if (fieldCtx != null) {
+      try {
+        Set<String> ruleTags = ctx.rule().getTags();
+        if (ruleTags.isEmpty()) {
+          return transform.transform(ctx, fieldCtx, message);
+        } else {
+          if (!RuleContext.disjoint(fieldCtx.getTags(), ruleTags)) {
+            return transform.transform(ctx, fieldCtx, message);
+          }
+        }
+      } catch (RuleException e) {
+        throw new RuntimeException(e);
+      }
+    }
+    return message;
+  }
+
+  private static boolean isEmptyObject(Object value) {
+    if (value instanceof ObjectNode) {
+      return ((ObjectNode) value).isEmpty();
+    }
+    return value instanceof Map && ((Map<?, ?>) value).isEmpty();
+  }
+
+  // An object node, a map or a bean, as opposed to a scalar or an array
+  private static boolean isObject(Object value) {
+    if (value instanceof JsonNode) {
+      return value instanceof ObjectNode;
+    }
+    if (value instanceof CharSequence || value instanceof Number || value instanceof Boolean) {
+      return false;
+    }
+    return !(value instanceof Iterable || value.getClass().isArray() || value instanceof Enum);
+  }
+
+  // Every tree node is iterable, so a tree value is an array only if it is an array node
+  private static boolean isArray(Object value) {
+    return value instanceof JsonNode
+        ? ((JsonNode) value).isArray()
+        : value instanceof Iterable;
+  }
+
+  // A tree array, a collection or a Java array of a bean, with an element in it
+  private static boolean isNonEmptyArray(Object value) {
+    if (value != null && value.getClass().isArray() && !(value instanceof byte[])) {
+      return Array.getLength(value) > 0;
+    }
+    return isArray(value) && ((Iterable<?>) value).iterator().hasNext();
   }
 
   private Object getValue(Object message) {
@@ -1251,6 +1447,238 @@ public class JsonSchema implements ParsedSchema {
     }
   }
 
+  /**
+   * Walk {@code message} against this schema and evaluate every inline
+   * {@code confluent:rules} CHECK constraint encountered, collecting all
+   * failures into the returned list. Read-only — does not modify the
+   * message.
+   *
+   * <p>Two kinds of rules are evaluated:
+   * <ul>
+   *   <li><b>Object-level</b> ({@code confluent:rules} on an
+   *       {@link ObjectSchema}) — {@code this} = the object value.</li>
+   *   <li><b>Property-level</b> ({@code confluent:rules} on a property's
+   *       schema) — {@code this} = the property value. Honors the
+   *       column-level skip-on-null contract: when the property value is
+   *       {@code null} (or the property is absent), property-level rules
+   *       are skipped.</li>
+   * </ul>
+   *
+   * <p>Failures are appended to the returned list with their dotted-path
+   * location (e.g. {@code $.addr.zip}, {@code $.tags[3]}). The walk
+   * continues after each failure so callers see the full set rather than
+   * only the first.
+   */
+  @Override
+  public List<ValidationRuleError> validateMessage(
+      ValidationRuleExecutor executor, Object message) {
+    return validateMessage(executor, message, false);
+  }
+
+  @Override
+  public List<ValidationRuleError> validateMessage(
+      ValidationRuleExecutor executor, Object message, boolean failFast) {
+    List<ValidationRuleError> violations = new ArrayList<>();
+    if (executor == null || message == null) {
+      return violations;
+    }
+    toValidatedMessage(rawSchema(), "$", message, executor, failFast, violations);
+    return violations;
+  }
+
+  /**
+   * Mirrors {@link #toTransformedMessage}'s instanceof dispatch on the
+   * org.everit {@link Schema} subtypes:
+   * <ul>
+   *   <li>{@link CombinedSchema} — for {@code allOf}, walk each
+   *       subschema; for {@code oneOf}/{@code anyOf}, validate against
+   *       each subschema and walk into matching ones.</li>
+   *   <li>{@link ArraySchema} — recurse on each element with {@code [i]}
+   *       path.</li>
+   *   <li>{@link ObjectSchema} — iterate properties and recurse on each
+   *       property value.</li>
+   *   <li>{@link ReferenceSchema} — resolve to the referred schema and
+   *       recurse.</li>
+   *   <li>{@link ConditionalSchema}, {@link EmptySchema},
+   *       {@link FalseSchema}, {@link NotSchema} — no-op (return).</li>
+   *   <li>otherwise (primitive) — no-op.</li>
+   * </ul>
+   *
+   * <p>Rules are evaluated once per location the walk reaches, before the
+   * dispatch below, so that a schema declaring rules is charged exactly
+   * once whether it is reached as the root, as a property value, or as an
+   * array element.
+   */
+  private void toValidatedMessage(
+      Schema schema, String path, Object message,
+      ValidationRuleExecutor executor, boolean failFast, List<ValidationRuleError> out) {
+    JsonSchemaCancellation.throwIfInterrupted();
+    if (schema == null) {
+      return;
+    }
+    message = getValue(message);
+    // Skip-on-null: an absent or null value does not invoke the executor,
+    // and there is nothing below it to walk.
+    if (message == null) {
+      return;
+    }
+    // Rules declared at this level: this = the value at this location, hint
+    // = its class. This is the only place rules are read: a property's
+    // schema and the schema the walk recurses into for that property are
+    // the same Schema, so evaluating them in the property loop as well
+    // would charge every rule on an object-valued property twice.
+    for (ValidationRule rule : readRulesProp(schema)) {
+      evaluateOne(rule, message.getClass(), message, path, executor, out);
+      if (failFast && !out.isEmpty()) {
+        return;
+      }
+    }
+    if (schema instanceof CombinedSchema) {
+      CombinedSchema combinedSchema = (CombinedSchema) schema;
+      CombinedSchema.ValidationCriterion criterion = combinedSchema.getCriterion();
+      Collection<Schema> subschemas = combinedSchema.getSubschemas();
+      if (criterion.equals(CombinedSchema.ALL_CRITERION)) {
+        for (Schema subschema : subschemas) {
+          toValidatedMessage(subschema, path, message, executor, failFast, out);
+          if (failFast && !out.isEmpty()) {
+            return;
+          }
+        }
+        return;
+      }
+      JsonNode jsonNode;
+      try {
+        jsonNode = objectMapper.convertValue(message, JsonNode.class);
+      } catch (IllegalArgumentException e) {
+        // Can't introspect this message — skip oneOf/anyOf branch selection at this
+        // node. Structural JSON validation (if enabled) will have already surfaced
+        // the underlying serialization issue with a clearer error.
+        return;
+      }
+      for (Schema subschema : subschemas) {
+        boolean valid = false;
+        try {
+          validate(subschema, jsonNode);
+          valid = true;
+        } catch (Exception e) {
+          // noop
+        }
+        if (valid) {
+          toValidatedMessage(subschema, path, message, executor, failFast, out);
+          if (criterion.equals(CombinedSchema.ONE_CRITERION)) {
+            return;
+          }
+          if (failFast && !out.isEmpty()) {
+            return;
+          }
+        }
+      }
+      return;
+    } else if (schema instanceof ArraySchema) {
+      if (!(message instanceof Iterable)) {
+        return;
+      }
+      Schema subschema = ((ArraySchema) schema).getAllItemSchema();
+      int i = 0;
+      for (Object element : (Iterable<?>) message) {
+        toValidatedMessage(subschema, path + "[" + i + "]", element, executor, failFast, out);
+        if (failFast && !out.isEmpty()) {
+          return;
+        }
+        i++;
+      }
+      return;
+    } else if (schema instanceof ObjectSchema) {
+      Map<String, Schema> propertySchemas = ((ObjectSchema) schema).getPropertySchemas();
+      for (Map.Entry<String, Schema> entry : propertySchemas.entrySet()) {
+        String propertyName = entry.getKey();
+        Schema propertySchema = entry.getValue();
+        String fullName = path + "." + propertyName;
+        // ctx is unused by getBeanGetter/Setter — pass null safely.
+        PropertyAccessor propertyAccessor =
+            getPropertyAccessor(null, message, propertyName);
+        if (propertyAccessor == null) {
+          continue;
+        }
+        // The recursive call normalizes the value and skips a null one, so a
+        // property that is absent or null invokes no rules.
+        Object propertyValue = propertyAccessor.getPropertyValue();
+        toValidatedMessage(propertySchema, fullName, propertyValue, executor, failFast, out);
+        if (failFast && !out.isEmpty()) {
+          return;
+        }
+      }
+      return;
+    } else if (schema instanceof ReferenceSchema) {
+      toValidatedMessage(((ReferenceSchema) schema).getReferredSchema(),
+          path, message, executor, failFast, out);
+      return;
+    } else if (schema instanceof ConditionalSchema
+        || schema instanceof EmptySchema
+        || schema instanceof FalseSchema
+        || schema instanceof NotSchema) {
+      return;
+    }
+    // Primitive leaf — nothing below it to walk; its own rules were
+    // evaluated above.
+  }
+
+  /**
+   * Read the {@code confluent:rules} property off a schema's unprocessed
+   * properties map. Empty / missing / malformed entries return an empty
+   * list. The loader attaches the keyword to exactly one {@link Schema} per
+   * JSON node — for a {@code "type"} array, to the enclosing
+   * {@link CombinedSchema} rather than to the synthesized members — so a
+   * single read per location covers every declaration site.
+   */
+  private static List<ValidationRule> readRulesProp(Schema schema) {
+    Map<String, Object> unprocessed = schema.getUnprocessedProperties();
+    if (unprocessed == null) {
+      return Collections.emptyList();
+    }
+    Object propValue = unprocessed.get("confluent:rules");
+    if (!(propValue instanceof List<?>)) {
+      return Collections.emptyList();
+    }
+    List<ValidationRule> rules = new ArrayList<>();
+    for (Object entry : (List<?>) propValue) {
+      if (entry instanceof Map) {
+        Map<?, ?> m = (Map<?, ?>) entry;
+        rules.add(new ValidationRule(
+            (String) m.get("name"),
+            (String) m.get("doc"),
+            (String) m.get("expr"),
+            (String) m.get("sql")));
+      }
+    }
+    return rules;
+  }
+
+  private static void evaluateOne(
+      ValidationRule rule, Object schemaHint, Object value,
+      String path, ValidationRuleExecutor executor,
+      List<ValidationRuleError> out) {
+    try {
+      Object result = executor.execute(rule, schemaHint, value);
+      if (result instanceof Boolean) {
+        if (Boolean.FALSE.equals(result)) {
+          out.add(new ValidationRuleError(rule, path, null, null));
+        }
+      } else if (result instanceof String) {
+        String msg = (String) result;
+        if (!msg.isEmpty()) {
+          out.add(new ValidationRuleError(rule, path, msg, null));
+        }
+      } else {
+        throw new SerializationException(
+            "Validation rule '" + rule.getName() + "' resolved to an unexpected type: "
+                + (result == null ? "null" : result.getClass().getName()));
+      }
+    } catch (RuleException e) {
+      out.add(new ValidationRuleError(rule, path, null, e));
+    }
+  }
+
   private RuleContext.Type getType(Schema schema) {
     if (schema instanceof ObjectSchema) {
       return isMap((ObjectSchema) schema) ? Type.MAP : Type.RECORD;
@@ -1259,6 +1687,14 @@ public class JsonSchema implements ParsedSchema {
     } else if (schema instanceof ArraySchema) {
       return Type.ARRAY;
     } else if (schema instanceof CombinedSchema) {
+      // Check if the schema is a nullable type
+      ValidationCriterion criterion = ((CombinedSchema) schema).getCriterion();
+      Collection<Schema> subschemas = ((CombinedSchema) schema).getSubschemas();
+      if (!criterion.equals(CombinedSchema.ALL_CRITERION)
+          && subschemas.size() == 2
+          && subschemas.stream().anyMatch(s -> s instanceof NullSchema)) {
+        return Type.NULLABLE;
+      }
       return Type.COMBINED;
     } else if (schema instanceof StringSchema) {
       return Type.STRING;
@@ -1267,9 +1703,76 @@ public class JsonSchema implements ParsedSchema {
       return numberSchema.requiresInteger() ? Type.INT : Type.DOUBLE;
     } else if (schema instanceof BooleanSchema) {
       return Type.BOOLEAN;
+    } else if (schema instanceof EmptySchema) {
+      return Type.ANY;
     } else {
       return Type.NULL;
     }
+  }
+
+  private static Schema resolveReferences(Schema schema) {
+    Set<Schema> seen = Collections.newSetFromMap(new IdentityHashMap<>());
+    while (schema instanceof ReferenceSchema && seen.add(schema)) {
+      Schema referred = ((ReferenceSchema) schema).getReferredSchema();
+      if (referred == null) {
+        break;
+      }
+      schema = referred;
+    }
+    return schema;
+  }
+
+  // Whether the transform walk transforms a value against this schema, rather than passing
+  // over it as it does a not, conditional, false or empty schema, or having nothing in it
+  // to walk, as with an array schema with no items or an object schema with no properties.
+  private static boolean isConcrete(Schema schema) {
+    return isConcrete(schema, Collections.newSetFromMap(new IdentityHashMap<>()));
+  }
+
+  private static boolean isConcrete(Schema schema, Set<Schema> seen) {
+    schema = resolveReferences(schema);
+    if (schema == null || schema instanceof EmptySchema || schema instanceof ReferenceSchema) {
+      return false;
+    }
+    if (schema instanceof NotSchema
+        || schema instanceof ConditionalSchema
+        || schema instanceof FalseSchema) {
+      return false;
+    }
+    if (schema instanceof ArraySchema) {
+      return ((ArraySchema) schema).getAllItemSchema() != null;
+    }
+    if (schema instanceof ObjectSchema) {
+      return !isMap((ObjectSchema) schema);
+    }
+    if (schema instanceof CombinedSchema) {
+      // Concrete if any part is; a schema that refers back to itself adds nothing
+      return seen.add(schema) && ((CombinedSchema) schema).getSubschemas().stream()
+          .anyMatch(s -> isConcrete(s, seen));
+    }
+    return true;
+  }
+
+  private static boolean isEmptySchema(Schema schema) {
+    return resolveReferences(schema) instanceof EmptySchema;
+  }
+
+  // Whether a part of a combined schema can be skipped. One with an empty schema nested in
+  // it cannot: that is still walked, so that it is rejected.
+  private static boolean hasNothingToWalk(Schema schema) {
+    return !isConcrete(schema)
+        && !reachesEmptySchema(schema, Collections.newSetFromMap(new IdentityHashMap<>()));
+  }
+
+  private static boolean reachesEmptySchema(Schema schema, Set<Schema> seen) {
+    schema = resolveReferences(schema);
+    if (schema instanceof EmptySchema) {
+      return true;
+    }
+    return schema instanceof CombinedSchema
+        && seen.add(schema)
+        && ((CombinedSchema) schema).getSubschemas().stream()
+            .anyMatch(s -> reachesEmptySchema(s, seen));
   }
 
   private static boolean isMap(final ObjectSchema objectSchema) {
@@ -1288,6 +1791,7 @@ public class JsonSchema implements ParsedSchema {
   }
 
   private void getInlineTagsRecursively(Set<String> tags, JsonNode node) {
+    JsonSchemaCancellation.throwIfInterrupted();
     tags.addAll(getInlineTags(node));
     node.forEach(n -> getInlineTagsRecursively(tags, n));
   }
@@ -1305,6 +1809,7 @@ public class JsonSchema implements ParsedSchema {
 
   private void getInlineTaggedEntitiesRecursively(Map<SchemaEntity, Set<String>> tags,
       Schema schema, String scope, boolean inField, Set<String> visited) {
+    JsonSchemaCancellation.throwIfInterrupted();
     if (schema instanceof CombinedSchema) {
       CombinedSchema combinedSchema = (CombinedSchema) schema;
       String scopedName = scope + JsonSchemaComparator.getCriterion(combinedSchema);
@@ -1362,6 +1867,7 @@ public class JsonSchema implements ParsedSchema {
 
   private void getInlineTaggedEntitiesRecursively(Map<SchemaEntity, Set<String>> tags,
       Map<String, Object> unprocessedProperties, String scope, Set<String> visited) {
+    JsonSchemaCancellation.throwIfInterrupted();
     Map<String, Object> defns = (Map<String, Object>) unprocessedProperties.get("definitions");
     if (defns != null) {
       for (Map.Entry<String, Object> entry : defns.entrySet()) {
@@ -1498,7 +2004,13 @@ public class JsonSchema implements ParsedSchema {
         }
 
         private void addArrayValue(ArrayNode arrayNode, Object value) {
-          if (value instanceof JsonNode) {
+          if (value == null) {
+            arrayNode.addNull();
+          } else if (value instanceof List) {
+            // A nested array comes back from the walk as a list
+            ArrayNode nested = arrayNode.addArray();
+            ((List<?>) value).forEach(v -> addArrayValue(nested, v));
+          } else if (value instanceof JsonNode) {
             arrayNode.add((JsonNode) value);
           } else if (value instanceof Boolean) {
             arrayNode.add((Boolean) value);
@@ -1575,61 +2087,70 @@ public class JsonSchema implements ParsedSchema {
 
   private static BeanPropertyWriter getBeanGetter(
       RuleContext ctx, Object message, String propertyName) {
-    Map<String, BeanPropertyWriter> props = beanGetters.computeIfAbsent(
-        message.getClass().getName(),
-        k -> {
-          try {
-            Map<String, BeanPropertyWriter> m = new HashMap<>();
-            JsonSerializer<?> ser = objectMapper.getSerializerProviderInstance()
-                .findValueSerializer(message.getClass());
-            Iterator<PropertyWriter> propIter = ser.properties();
-            while (propIter.hasNext()) {
-              PropertyWriter p = propIter.next();
-              if (p instanceof BeanPropertyWriter) {
-                m.put(p.getName(), (BeanPropertyWriter) p);
-              }
+    Map<String, BeanPropertyWriter> props;
+    try {
+      props = beanGetters.get(message.getClass().getName(), () -> {
+        try {
+          Map<String, BeanPropertyWriter> m = new HashMap<>();
+          JsonSerializer<?> ser = objectMapper.getSerializerProviderInstance()
+              .findValueSerializer(message.getClass());
+          Iterator<PropertyWriter> propIter = ser.properties();
+          while (propIter.hasNext()) {
+            PropertyWriter p = propIter.next();
+            if (p instanceof BeanPropertyWriter) {
+              m.put(p.getName(), (BeanPropertyWriter) p);
             }
-            return m;
-          } catch (Exception e) {
-            throw new IllegalArgumentException(
-                "Could not find JSON serializer for " + message.getClass(), e);
           }
-        });
+          return m;
+        } catch (Exception e) {
+          throw new IllegalArgumentException(
+              "Could not find JSON serializer for " + message.getClass(), e);
+        }
+      });
+    } catch (java.util.concurrent.ExecutionException e) {
+      throw new IllegalArgumentException(
+          "Could not get getters for " + message.getClass(), e);
+    }
     return props.get(propertyName);
   }
 
   private static SettableBeanProperty getBeanSetter(
       RuleContext ctx, Object message, String propertyName) {
-    Map<String, SettableBeanProperty> props = beanSetters.computeIfAbsent(
-        message.getClass().getName(),
-        k -> {
-          try {
-            Map<String, SettableBeanProperty> m = new HashMap<>();
-            JavaType type = objectMapper.constructType(message.getClass());
-            DeserializationContext ctxt = ((Impl) objectMapper.getDeserializationContext())
-                .createDummyInstance(objectMapper.getDeserializationConfig());
-            // Call findNonContextValueDeserializer instead of findRootValueDeserializer
-            // so we don't get a wrapping TypeDeserializer
-            JsonDeserializer<Object> deser = ctxt.findNonContextualValueDeserializer(type);
-            if (deser instanceof BeanDeserializer) {
-              Iterator<SettableBeanProperty> propIter = ((BeanDeserializer) deser).properties();
-              while (propIter.hasNext()) {
-                SettableBeanProperty p = propIter.next();
-                m.put(p.getName(), p);
-              }
+    Map<String, SettableBeanProperty> props;
+    try {
+      props = beanSetters.get(message.getClass().getName(), () -> {
+        try {
+          Map<String, SettableBeanProperty> m = new HashMap<>();
+          JavaType type = objectMapper.constructType(message.getClass());
+          DeserializationContext ctxt = ((Impl) objectMapper.getDeserializationContext())
+              .createDummyInstance(objectMapper.getDeserializationConfig());
+          // Call findNonContextValueDeserializer instead of findRootValueDeserializer
+          // so we don't get a wrapping TypeDeserializer
+          JsonDeserializer<Object> deser = ctxt.findNonContextualValueDeserializer(type);
+          if (deser instanceof BeanDeserializer) {
+            Iterator<SettableBeanProperty> propIter = ((BeanDeserializer) deser).properties();
+            while (propIter.hasNext()) {
+              SettableBeanProperty p = propIter.next();
+              m.put(p.getName(), p);
             }
-            return m;
-          } catch (Exception e) {
-            throw new IllegalArgumentException(
-                "Could not find JSON deserializer for " + message.getClass(), e);
           }
-        });
+          return m;
+        } catch (Exception e) {
+          throw new IllegalArgumentException(
+              "Could not find JSON deserializer for " + message.getClass(), e);
+        }
+      });
+    } catch (java.util.concurrent.ExecutionException e) {
+      throw new IllegalArgumentException(
+          "Could not get setters for " + message.getClass(), e);
+    }
     return props.get(propertyName);
   }
 
   private void modifySchemaTags(JsonNode node,
                                 Map<SchemaEntity, Set<String>> tagsToAddMap,
-                                Map<SchemaEntity, Set<String>> tagsToRemoveMap) {
+                                Map<SchemaEntity, Set<String>> tagsToRemoveMap,
+                                boolean addBeforeRemove) {
     Set<SchemaEntity> entityToModify = new LinkedHashSet<>(tagsToAddMap.keySet());
     entityToModify.addAll(tagsToRemoveMap.keySet());
 
@@ -1649,13 +2170,22 @@ public class JsonSchema implements ParsedSchema {
       Set<String> allTags = getInlineTags(fieldNodePtr);
 
       Set<String> tagsToAdd = tagsToAddMap.get(entity);
-      if (tagsToAdd != null && !tagsToAdd.isEmpty()) {
-        allTags.addAll(tagsToAdd);
-      }
-
       Set<String> tagsToRemove = tagsToRemoveMap.get(entity);
-      if (tagsToRemove != null && !tagsToRemove.isEmpty()) {
-        allTags.removeAll(tagsToRemove);
+
+      if (addBeforeRemove) {
+        if (tagsToAdd != null && !tagsToAdd.isEmpty()) {
+          allTags.addAll(tagsToAdd);
+        }
+        if (tagsToRemove != null && !tagsToRemove.isEmpty()) {
+          allTags.removeAll(tagsToRemove);
+        }
+      } else {
+        if (tagsToRemove != null && !tagsToRemove.isEmpty()) {
+          allTags.removeAll(tagsToRemove);
+        }
+        if (tagsToAdd != null && !tagsToAdd.isEmpty()) {
+          allTags.addAll(tagsToAdd);
+        }
       }
 
       if (allTags.isEmpty()) {

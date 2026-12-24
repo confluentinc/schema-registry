@@ -306,6 +306,22 @@ public class Context {
     }
   }
 
+  /**
+   * Returns whether an extension field has a full name that ends with the given name, in a
+   * scope: one that the name, written in an enclosing scope, would be found as.
+   */
+  public boolean hasExtendFieldInScope(final String name, final boolean isOriginal) {
+    String suffix = "." + name;
+    Map<String, ExtendFieldElementInfo> fields =
+        isOriginal ? originalExtendFields : updateExtendFields;
+    for (String fullName : fields.keySet()) {
+      if (fullName.endsWith(suffix)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   public boolean isCompatible() {
     boolean notCompatible = getDifferences().stream()
         .map(Difference::getType)

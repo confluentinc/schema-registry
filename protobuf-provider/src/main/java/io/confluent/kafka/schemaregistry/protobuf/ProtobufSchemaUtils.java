@@ -292,7 +292,17 @@ public class ProtobufSchemaUtils {
   protected static String toFormattedString(FormatContext ctx, ProtobufSchema schema) {
     if (ctx.normalize()) {
       ctx.collectTypeInfo(schema, true);
+      ctx.names = CapturingNames.of(schema.rawSchema(), schema.dependenciesWithLogicalTypes());
     }
+    return toString(ctx, schema.rawSchema());
+  }
+
+  // The text to compare schemas by, whatever version wrote them: a custom option name has no
+  // leading dot, and one that without the dot may be another extension is marked
+  protected static String toLookupString(ProtobufSchema schema) {
+    FormatContext ctx = new FormatContext(false, false);
+    ctx.collectTypeInfo(schema, true);
+    ctx.lookupOptionNames = true;
     return toString(ctx, schema.rawSchema());
   }
 
@@ -1204,6 +1214,8 @@ public class ProtobufSchemaUtils {
     private boolean ignoreExtensions;
     private boolean normalize;
     private NumberFormat numberFormat;
+    private CapturingNames names;
+    private boolean lookupOptionNames;
 
     public FormatContext(boolean ignoreExtensions, boolean normalize) {
       super();
@@ -1239,10 +1251,17 @@ public class ProtobufSchemaUtils {
       if (options.isEmpty()) {
         return options;
       }
+      if (lookupOptionNames) {
+        options = options.stream()
+            .map(o -> o.isParenthesized()
+                ? new OptionElement(lookupName(o.getName()), o.getKind(), o.getValue(), true)
+                : o)
+            .collect(Collectors.toList());
+      }
       if (ignoreExtensions) {
         // Remove custom options
         options = options.stream()
-            .filter(o -> !o.isParenthesized() || o.getName().startsWith(CONFLUENT_PREFIX))
+            .filter(o -> !o.isParenthesized() || unqualified(o).startsWith(CONFLUENT_PREFIX))
             .collect(Collectors.toList());
       }
       if (normalize) {
@@ -1252,6 +1271,10 @@ public class ProtobufSchemaUtils {
               if (o.isParenthesized()) {
                 String resolved = resolve(this::getExtendFieldForFullName, o.getName(), true);
                 if (resolved != null) {
+                  if (names != null) {
+                    // Keep a full name protoc might otherwise look up from an inner scope
+                    resolved = names.qualify(resolved);
+                  }
                   return transform(new OptionElement(
                       resolved,
                       o.getKind(),
@@ -1262,7 +1285,7 @@ public class ProtobufSchemaUtils {
               }
               return o;
             })
-            .sorted(Comparator.comparing(OptionElement::getName))
+            .sorted(Comparator.comparing(FormatContext::unqualified))
             .collect(Collectors.groupingBy(OptionElement::getName,
                 LinkedHashMap::new,  // deterministic order
                 Collectors.toList()))
@@ -1284,6 +1307,20 @@ public class ProtobufSchemaUtils {
             .collect(Collectors.toList());
       }
       return options;
+    }
+
+    // Written with no leading dot, a name that a scope holds as an extension may be that
+    // extension, not the one of its full name: "!" keeps it apart from the name with a dot
+    private String lookupName(String name) {
+      if (name.startsWith(".")) {
+        return name.substring(1);
+      }
+      return hasExtendFieldInScope(name, true) ? "!" + name : name;
+    }
+
+    private static String unqualified(OptionElement option) {
+      String name = option.getName();
+      return name.startsWith(".") ? name.substring(1) : name;
     }
 
     @SuppressWarnings("unchecked")
