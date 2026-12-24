@@ -101,6 +101,7 @@
         <proto-google-common-protos.version>2.22.1</proto-google-common-protos.version>
         <protoc.jar.maven.plugin.version>3.11.4</protoc.jar.maven.plugin.version>
         <okio.version>3.4.0</okio.version>
+        <re2.version>1.8</re2.version>
         <tink.version>1.15.0</tink.version>
         <tink.gcp.kms.version>1.10.0</tink.gcp.kms.version>
         <wire.version>6.4.7</wire.version>
@@ -293,6 +294,11 @@
                 <groupId>com.google.crypto.tink</groupId>
                 <artifactId>tink</artifactId>
                 <version>${tink.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.google.re2j</groupId>
+                <artifactId>re2j</artifactId>
+                <version>${re2.version}</version>
             </dependency>
             <dependency>
                 <groupId>software.amazon.awssdk</groupId>
