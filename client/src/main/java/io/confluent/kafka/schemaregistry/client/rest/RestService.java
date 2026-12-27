@@ -292,9 +292,13 @@ public class RestService implements Closeable, Configurable {
     // ensure retry executor is set for tests
     this.retryExecutor = new RetryExecutor(0, 0, 0);
     this.useApacheHttpClient = useApacheHttpClient;
-    // Bound the pool and the wait for a pooled connection even when configure() is never
-    // called. Zero disables the connection request timeout and leaves the pool unbounded.
+    // Bound timeouts, pool size, and pool wait even when configure() is never called.
+    // Zero disables the timeouts and leaves the pool limits at HttpClient defaults.
     // configure() and the setters still override these values.
+    this.httpConnectTimeoutMs =
+        SchemaRegistryClientConfig.HTTP_CONNECT_TIMEOUT_MS_DEFAULT;
+    this.httpReadTimeoutMs =
+        SchemaRegistryClientConfig.HTTP_READ_TIMEOUT_MS_DEFAULT;
     this.httpConnectionRequestTimeoutMs =
         SchemaRegistryClientConfig.HTTP_CONNECTION_REQUEST_TIMEOUT_MS_DEFAULT;
     this.httpClientPoolMaxTotalConnections =

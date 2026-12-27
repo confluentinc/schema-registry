@@ -107,20 +107,39 @@ public class RestServiceSaferDefaultsTest {
   @Test
   public void testApacheConstructorHasBoundedPoolDefaults() throws Exception {
     RestService restService = new RestService("http://localhost:8081", false, true);
+    assertEquals(800, restServiceField(restService, "httpConnectTimeoutMs"));
+    assertEquals(6000, restServiceField(restService, "httpReadTimeoutMs"));
     assertEquals(500, restServiceField(restService, "httpConnectionRequestTimeoutMs"));
     assertEquals(10, restServiceField(restService, "httpClientPoolMaxTotalConnections"));
     assertEquals(10, restServiceField(restService, "httpClientPoolMaxPerRouteConnections"));
 
     // Configuration and setter overrides still win over the constructor defaults.
     Map<String, Object> configs = new HashMap<>();
+    configs.put(SchemaRegistryClientConfig.HTTP_CONNECT_TIMEOUT_MS, "1200");
+    configs.put(SchemaRegistryClientConfig.HTTP_READ_TIMEOUT_MS, "9000");
     configs.put(SchemaRegistryClientConfig.HTTP_CONNECTION_REQUEST_TIMEOUT_MS, "1500");
     configs.put(SchemaRegistryClientConfig.HTTP_CLIENT_POOL_MAX_TOTAL_CONNECTIONS, "25");
     restService.configure(configs);
+    assertEquals(1200, restServiceField(restService, "httpConnectTimeoutMs"));
+    assertEquals(9000, restServiceField(restService, "httpReadTimeoutMs"));
     assertEquals(1500, restServiceField(restService, "httpConnectionRequestTimeoutMs"));
     assertEquals(25, restServiceField(restService, "httpClientPoolMaxTotalConnections"));
 
     restService.setHttpClientPoolMaxPerRouteConnections(7);
     assertEquals(7, restServiceField(restService, "httpClientPoolMaxPerRouteConnections"));
+  }
+
+  @Test
+  public void testLegacyConstructorsStayOnHttpUrlConnectionWithBoundedTimeouts()
+      throws Exception {
+    for (RestService restService : new RestService[] {
+        new RestService("http://localhost:8081"),
+        new RestService("http://localhost:8081", true)
+    }) {
+      assertNull(restService.getApacheHttpClient());
+      assertEquals(800, restServiceField(restService, "httpConnectTimeoutMs"));
+      assertEquals(6000, restServiceField(restService, "httpReadTimeoutMs"));
+    }
   }
 
   @Test
