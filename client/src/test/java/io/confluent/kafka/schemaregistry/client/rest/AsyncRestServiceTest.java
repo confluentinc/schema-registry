@@ -21,7 +21,9 @@ import static org.easymock.EasyMock.expect;
 import static org.easymock.EasyMock.replay;
 import static org.easymock.EasyMock.verify;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
@@ -63,6 +65,8 @@ import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import org.apache.hc.client5.http.impl.async.CloseableHttpAsyncClient;
+import org.apache.hc.client5.http.impl.async.HttpAsyncClients;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
@@ -73,6 +77,7 @@ public class AsyncRestServiceTest {
 
   private FakeSchemaRegistry registry;
   private AsyncRestService restService;
+  private CloseableHttpAsyncClient sharedClient;
 
   @Before
   public void setUp() throws IOException {
@@ -83,6 +88,9 @@ public class AsyncRestServiceTest {
   public void tearDown() throws IOException {
     if (restService != null) {
       restService.close();
+    }
+    if (sharedClient != null) {
+      sharedClient.close();
     }
     registry.close();
   }
@@ -522,6 +530,119 @@ public class AsyncRestServiceTest {
     restService = null;
   }
 
+  @Test
+  public void testInstancesShareSuppliedClientWithTheirOwnHeaders() throws Exception {
+    registry.enqueue(200, "{\"schema\": \"\\\"string\\\"\"}");
+    registry.enqueue(200, "{\"schema\": \"\\\"string\\\"\"}");
+    sharedClient = startedClient();
+    AsyncRestService first = newSharedRestService(Collections.emptyMap(),
+        Map.of("Authorization", "Bearer first", "target-sr-cluster", "lsrc-1"));
+    AsyncRestService second = newSharedRestService(Collections.emptyMap(),
+        Map.of("Authorization", "Bearer second", "target-sr-cluster", "lsrc-2"));
+
+    await(first.getId(1, null));
+    await(second.getId(1, null));
+
+    assertEquals(2, registry.requests.size());
+    RecordedRequest firstRequest = registry.requests.get(0);
+    RecordedRequest secondRequest = registry.requests.get(1);
+    assertEquals("Bearer first", firstRequest.headers.get("Authorization"));
+    assertEquals("lsrc-1", firstRequest.headers.get("target-sr-cluster"));
+    assertEquals("Bearer second", secondRequest.headers.get("Authorization"));
+    assertEquals("lsrc-2", secondRequest.headers.get("target-sr-cluster"));
+    // The same client port means the same pooled connection
+    assertEquals(firstRequest.clientPort, secondRequest.clientPort);
+  }
+
+  @Test
+  public void testCloseLeavesSuppliedClientOpenForOtherInstances() throws Exception {
+    registry.enqueue(200, "{\"schema\": \"\\\"string\\\"\"}");
+    sharedClient = startedClient();
+    AsyncRestService closed = newSharedRestService(Collections.emptyMap(), null);
+    AsyncRestService open = newSharedRestService(Collections.emptyMap(), null);
+
+    closed.close();
+
+    assertEquals("\"string\"", await(open.getId(1, null)).getSchemaString());
+  }
+
+  @Test
+  public void testCloseWithSuppliedClientClosesCredentialProvider() throws Exception {
+    registry.enqueue(200, "{\"schema\": \"\\\"string\\\"\"}");
+    sharedClient = startedClient();
+    Map<String, Object> configs = new HashMap<>();
+    configs.put(SchemaRegistryClientConfig.BEARER_AUTH_CREDENTIALS_SOURCE, "CUSTOM");
+    configs.put(SchemaRegistryClientConfig.BEARER_AUTH_CUSTOM_PROVIDER_CLASS,
+        CloseRecordingTokenProvider.class.getName());
+    CloseRecordingTokenProvider.closed = false;
+    AsyncRestService service = newSharedRestService(configs, null);
+    await(service.getId(1, null));
+    assertEquals("Bearer token", registry.onlyRequest().headers.get("Authorization"));
+    assertFalse(CloseRecordingTokenProvider.closed);
+
+    service.close();
+
+    assertTrue(CloseRecordingTokenProvider.closed);
+  }
+
+  @Test
+  public void testConfigsForBuildingTheClientAreIgnoredForSuppliedClient() throws Exception {
+    registry.enqueue(200, "{\"schema\": \"\\\"string\\\"\"}");
+    sharedClient = startedClient();
+    Map<String, Object> configs = retries(0);
+    // Requests would fail if they went through this proxy, as nothing listens there
+    configs.put(SchemaRegistryClientConfig.PROXY_HOST, "127.0.0.1");
+    configs.put(SchemaRegistryClientConfig.PROXY_PORT, unusedPort());
+
+    await(newSharedRestService(configs, null).getId(1, null));
+
+    assertEquals(1, registry.requests.size());
+  }
+
+  @Test
+  public void testRequestFailsIfSuppliedClientIsClosed() throws Exception {
+    sharedClient = startedClient();
+    AsyncRestService service = newSharedRestService(retries(3), null);
+    sharedClient.close();
+
+    awaitFailure(service.getId(1, null), IllegalStateException.class);
+
+    assertEquals(0, registry.requests.size());
+  }
+
+  @Test
+  public void testRequestFailsIfSuppliedClientIsNotStarted() throws Exception {
+    sharedClient = HttpAsyncClients.createDefault();
+    AsyncRestService service = newSharedRestService(retries(3), null);
+
+    CompletableFuture<SchemaString> future = service.getId(1, null);
+
+    IllegalStateException e = awaitFailure(future, IllegalStateException.class);
+    assertTrue(e.getMessage(), e.getMessage().contains("not running"));
+    assertFalse("must not look like a cancelled request", future.isCancelled());
+  }
+
+  @Test
+  public void testNullSuppliedClientIsRejected() {
+    assertThrows(NullPointerException.class,
+        () -> newSharedRestService(Collections.emptyMap(), null));
+  }
+
+  private static CloseableHttpAsyncClient startedClient() {
+    CloseableHttpAsyncClient client = HttpAsyncClients.custom()
+        .disableAutomaticRetries()
+        .disableCookieManagement()
+        .build();
+    client.start();
+    return client;
+  }
+
+  private AsyncRestService newSharedRestService(Map<String, ?> configs,
+                                                Map<String, String> httpHeaders) {
+    return new AsyncRestService(sharedClient, new UrlList(registry.url()), configs, httpHeaders,
+        ForkJoinPool.commonPool());
+  }
+
   private static Map<String, Object> retries(int maxRetries) {
     Map<String, Object> configs = new HashMap<>();
     configs.put(SchemaRegistryClientConfig.MAX_RETRIES_CONFIG, maxRetries);
@@ -574,17 +695,41 @@ public class AsyncRestServiceTest {
     }
   }
 
+  /**
+   * Records whether it was closed. Public, as the provider is created by class name.
+   */
+  public static class CloseRecordingTokenProvider implements BearerAuthCredentialProvider {
+    static volatile boolean closed;
+
+    @Override
+    public String getBearerToken(URL url) {
+      return "token";
+    }
+
+    @Override
+    public void configure(Map<String, ?> configs) {
+    }
+
+    @Override
+    public void close() {
+      closed = true;
+    }
+  }
+
   private static class RecordedRequest {
     final String method;
     final String uri;
     final Map<String, String> headers;
     final String body;
+    final int clientPort;
 
-    RecordedRequest(String method, String uri, Map<String, String> headers, String body) {
+    RecordedRequest(String method, String uri, Map<String, String> headers, String body,
+                    int clientPort) {
       this.method = method;
       this.uri = uri;
       this.headers = headers;
       this.body = body;
+      this.clientPort = clientPort;
     }
   }
 
@@ -634,7 +779,8 @@ public class AsyncRestServiceTest {
       String requestBody =
           new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
       requests.add(new RecordedRequest(exchange.getRequestMethod(),
-          exchange.getRequestURI().toString(), headers, requestBody));
+          exchange.getRequestURI().toString(), headers, requestBody,
+          exchange.getRemoteAddress().getPort()));
 
       CannedResponse response = responses.poll();
       if (response == null) {
