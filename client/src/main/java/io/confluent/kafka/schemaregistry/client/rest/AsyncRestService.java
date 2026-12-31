@@ -50,8 +50,10 @@ import java.nio.charset.StandardCharsets;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
@@ -84,8 +86,10 @@ import org.slf4j.LoggerFactory;
  * Apache HttpClient's async client. The async counterpart of {@link RestService}.
  *
  * <p>Unlike {@link RestService}, all configuration is supplied at construction and cannot be
- * changed afterwards, so the underlying client (and its I/O reactor threads) is built and
- * started once and only torn down by {@link #close()}.
+ * changed afterwards. By default the underlying client (and its I/O reactor threads) is built and
+ * started once and only torn down by {@link #close()}. Alternatively, many instances can share one
+ * client that the caller owns, and with it a connection pool: see
+ * {@link #AsyncRestService(CloseableHttpAsyncClient, UrlList, Map, Map, Executor)}.
  *
  * <p>Auth header resolution, response parsing, retries and URL failover run on the supplied
  * {@link Executor}, never on the calling thread or the HTTP client's I/O threads. Resolving auth
@@ -137,6 +141,7 @@ public class AsyncRestService implements Closeable {
   private final BearerAuthCredentialProvider bearerAuthCredentialProvider;
   private final Executor executor;
   private final CloseableHttpAsyncClient httpClient;
+  private final boolean ownsHttpClient;
 
   /**
    * Creates and starts the service, using the common fork-join pool to run callbacks.
@@ -166,6 +171,65 @@ public class AsyncRestService implements Closeable {
                           HostnameVerifier hostnameVerifier,
                           Map<String, String> httpHeaders,
                           Executor executor) {
+    this(baseUrls, configs, httpHeaders, executor,
+        () -> startHttpClient(configs, sslContext, hostnameVerifier), true);
+  }
+
+  /**
+   * Creates the service on an HTTP client that the caller owns, so that many instances, such as
+   * one per identity, can share its connections and I/O threads.
+   *
+   * <p>The client must already be started. It is used as is: the connect and read timeouts, proxy
+   * and TLS settings in {@code configs} are ignored, and must be set on the client's builder
+   * instead. The retry, auth and URL settings in {@code configs} still apply. When building the
+   * client:
+   * <ul>
+   *   <li>Call {@code disableAutomaticRetries()}, as the client otherwise resends a request itself,
+   *   including on a 429 or 503, in addition to the retries done here.</li>
+   *   <li>Call {@code disableCookieManagement()} if the instances have different identities, as
+   *   the client otherwise keeps one cookie store, and sends cookies set for one identity with the
+   *   requests of another.</li>
+   *   <li>Size its connection pool for all the instances together, as they share its limits. The
+   *   default is only 5 connections per host, and further requests wait for a free one.</li>
+   *   <li>Set a response timeout, as there is none by default, and a request to a server that
+   *   never responds may then never complete.</li>
+   * </ul>
+   *
+   * <p>The client is never closed or replaced here; if it isn't running, requests fail. The caller
+   * closes it once the futures of all outstanding requests have completed. The future of a request
+   * that is in flight when the client is closed may never complete, and a graceful close only waits
+   * a few seconds for such requests.
+   *
+   * @param httpClient   a started client, which {@link #close()} leaves open
+   * @param baseUrls     schema registry URLs to fail over between
+   * @param configs      client configs, without the {@code schema.registry.} prefix
+   * @param httpHeaders  extra headers to send on every request, or null
+   * @param executor     runs auth header resolution, response parsing, retries and failover
+   */
+  public AsyncRestService(CloseableHttpAsyncClient httpClient,
+                          UrlList baseUrls,
+                          Map<String, ?> configs,
+                          Map<String, String> httpHeaders,
+                          Executor executor) {
+    this(baseUrls, configs, httpHeaders, executor,
+        requireClient(httpClient), false);
+  }
+
+  // Checks for null now, not in the supplier, which is only called once the credential providers
+  // have been created, and would be leaked
+  private static Supplier<CloseableHttpAsyncClient> requireClient(
+      CloseableHttpAsyncClient httpClient) {
+    Objects.requireNonNull(httpClient, "httpClient");
+    return () -> httpClient;
+  }
+
+  // The client comes from a supplier so that none is built, and leaked, if the configs are invalid
+  private AsyncRestService(UrlList baseUrls,
+                           Map<String, ?> configs,
+                           Map<String, String> httpHeaders,
+                           Executor executor,
+                           Supplier<CloseableHttpAsyncClient> httpClientSupplier,
+                           boolean ownsHttpClient) {
     this.baseUrls = baseUrls;
     this.httpHeaders = httpHeaders;
     this.executor = executor;
@@ -200,9 +264,17 @@ public class AsyncRestService implements Closeable {
       baseUrls.randomizeIndex();
     }
 
-    this.httpClient = createHttpClient(configs, sslContext, hostnameVerifier);
+    this.httpClient = httpClientSupplier.get();
+    this.ownsHttpClient = ownsHttpClient;
+  }
+
+  private static CloseableHttpAsyncClient startHttpClient(Map<String, ?> configs,
+                                                          SSLContext sslContext,
+                                                          HostnameVerifier hostnameVerifier) {
+    CloseableHttpAsyncClient client = createHttpClient(configs, sslContext, hostnameVerifier);
     // Unlike the classic client, the async client must be started before it can send requests
-    this.httpClient.start();
+    client.start();
+    return client;
   }
 
   private static CloseableHttpAsyncClient createHttpClient(Map<String, ?> configs,
@@ -656,7 +728,13 @@ public class AsyncRestService implements Closeable {
         @Override
         public void failed(Exception e) {
           log.error("Failed to send HTTP request to endpoint: {}", requestUrl, e);
-          responseFuture.completeExceptionally(e);
+          // How the client reports that it was never started, which would otherwise look as if the
+          // request had been cancelled
+          responseFuture.completeExceptionally(
+              !ownsHttpClient && e instanceof CancellationException
+                  ? new IllegalStateException(
+                      "The supplied HTTP client is not running; start it before use", e)
+                  : e);
         }
 
         @Override
@@ -725,7 +803,12 @@ public class AsyncRestService implements Closeable {
   }
 
   /**
-   * Shuts down the I/O reactor threads. Requests still in flight are cancelled.
+   * Closes the credential provider and, unless the caller supplied it, the HTTP client along with
+   * its I/O reactor threads.
+   *
+   * <p>Call this once all outstanding requests have completed, and don't use the instance
+   * afterwards. The future of a request still in flight may never complete, and one that is
+   * retried would use the closed credential provider.
    */
   @Override
   public void close() throws IOException {
@@ -734,7 +817,9 @@ public class AsyncRestService implements Closeable {
         bearerAuthCredentialProvider.close();
       }
     } finally {
-      httpClient.close();
+      if (ownsHttpClient) {
+        httpClient.close();
+      }
     }
   }
 }
