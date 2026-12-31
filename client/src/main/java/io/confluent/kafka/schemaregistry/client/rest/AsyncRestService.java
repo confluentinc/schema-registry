@@ -189,6 +189,10 @@ public class AsyncRestService implements Closeable {
    *   <li>Call {@code disableCookieManagement()} if the instances have different identities, as
    *   the client otherwise keeps one cookie store, and sends cookies set for one identity with the
    *   requests of another.</li>
+   *   <li>Size its connection pool for all the instances together, as they share its limits. The
+   *   default is only 5 connections per host, and further requests wait for a free one.</li>
+   *   <li>Set a response timeout, as there is none by default, and a request to a server that
+   *   never responds may then never complete.</li>
    * </ul>
    *
    * <p>The client is never closed or replaced here; if it isn't running, requests fail. The caller
