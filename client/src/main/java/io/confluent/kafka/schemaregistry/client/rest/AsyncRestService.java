@@ -208,7 +208,15 @@ public class AsyncRestService implements Closeable {
                           Map<String, String> httpHeaders,
                           Executor executor) {
     this(baseUrls, configs, httpHeaders, executor,
-        () -> Objects.requireNonNull(httpClient, "httpClient"), false);
+        requireClient(httpClient), false);
+  }
+
+  // Checks for null now, not in the supplier, which is only called once the credential providers
+  // have been created, and would be leaked
+  private static Supplier<CloseableHttpAsyncClient> requireClient(
+      CloseableHttpAsyncClient httpClient) {
+    Objects.requireNonNull(httpClient, "httpClient");
+    return () -> httpClient;
   }
 
   // The client comes from a supplier so that none is built, and leaked, if the configs are invalid

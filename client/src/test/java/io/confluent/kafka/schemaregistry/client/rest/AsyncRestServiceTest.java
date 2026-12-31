@@ -623,9 +623,16 @@ public class AsyncRestServiceTest {
   }
 
   @Test
-  public void testNullSuppliedClientIsRejected() {
-    assertThrows(NullPointerException.class,
-        () -> newSharedRestService(Collections.emptyMap(), null));
+  public void testNullSuppliedClientIsRejectedBeforeCreatingCredentialProvider() {
+    Map<String, Object> configs = new HashMap<>();
+    configs.put(SchemaRegistryClientConfig.BEARER_AUTH_CREDENTIALS_SOURCE, "CUSTOM");
+    configs.put(SchemaRegistryClientConfig.BEARER_AUTH_CUSTOM_PROVIDER_CLASS,
+        CloseRecordingTokenProvider.class.getName());
+    CloseRecordingTokenProvider.configured = false;
+
+    assertThrows(NullPointerException.class, () -> newSharedRestService(configs, null));
+
+    assertFalse("the provider would never be closed", CloseRecordingTokenProvider.configured);
   }
 
   private static CloseableHttpAsyncClient startedClient() {
@@ -696,9 +703,10 @@ public class AsyncRestServiceTest {
   }
 
   /**
-   * Records whether it was closed. Public, as the provider is created by class name.
+   * Records whether it was configured and closed. Public, as the provider is created by class name.
    */
   public static class CloseRecordingTokenProvider implements BearerAuthCredentialProvider {
+    static volatile boolean configured;
     static volatile boolean closed;
 
     @Override
@@ -708,6 +716,7 @@ public class AsyncRestServiceTest {
 
     @Override
     public void configure(Map<String, ?> configs) {
+      configured = true;
     }
 
     @Override
