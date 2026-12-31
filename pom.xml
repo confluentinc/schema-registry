@@ -120,10 +120,6 @@
             <name>Confluent</name>
             <url>https://packages.confluent.io/maven/</url>
         </repository>
-        <repository>
-            <id>jitpack.io</id>
-            <url>https://jitpack.io</url>
-        </repository>
     </repositories>
 
     <dependencyManagement>
