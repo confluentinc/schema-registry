@@ -59,6 +59,7 @@ import org.apache.hc.client5.http.classic.methods.HttpDelete;
 import org.apache.hc.client5.http.classic.methods.HttpUriRequestBase;
 import org.apache.hc.client5.http.config.ConnectionConfig;
 import org.apache.hc.client5.http.config.RequestConfig;
+import org.apache.hc.client5.http.impl.DefaultHttpRequestRetryStrategy;
 import org.apache.hc.client5.http.impl.classic.CloseableHttpClient;
 import org.apache.hc.client5.http.impl.classic.CloseableHttpResponse;
 import org.apache.hc.client5.http.impl.classic.HttpClients;
@@ -66,9 +67,12 @@ import org.apache.hc.client5.http.impl.classic.HttpClientBuilder;
 import org.apache.hc.client5.http.impl.io.PoolingHttpClientConnectionManagerBuilder;
 import org.apache.hc.client5.http.ssl.SSLConnectionSocketFactory;
 import org.apache.hc.core5.http.HttpHost;
+import org.apache.hc.core5.http.HttpResponse;
 import org.apache.hc.core5.http.ParseException;
 import org.apache.hc.core5.http.io.entity.EntityUtils;
 import org.apache.hc.core5.http.io.entity.ByteArrayEntity;
+import org.apache.hc.core5.http.protocol.HttpContext;
+import org.apache.hc.core5.util.TimeValue;
 import org.apache.hc.core5.util.Timeout;
 import org.apache.kafka.common.Configurable;
 import org.apache.kafka.common.config.ConfigException;
@@ -88,6 +92,7 @@ import java.net.URI;
 import java.net.URISyntaxException;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.Collections;
@@ -365,7 +370,8 @@ public class RestService implements Closeable, Configurable {
     HttpClientBuilder httpClientBuilder = HttpClients.custom();
 
     httpClientBuilder
-        .setDefaultRequestConfig(requestConfig);
+        .setDefaultRequestConfig(requestConfig)
+        .setRetryStrategy(IoOnlyRetryStrategy.INSTANCE);
 
     PoolingHttpClientConnectionManagerBuilder connectionManagerBuilder =
         PoolingHttpClientConnectionManagerBuilder.create();
@@ -390,6 +396,26 @@ public class RestService implements Closeable, Configurable {
     return httpClientBuilder.build();
   }
 
+  /**
+   * The Apache client's default retry strategy without its retries of 429 and 503 responses,
+   * which would resend them unseen by {@link RetryExecutor}, waiting out any Retry-After
+   * uncapped. Its retry of idempotent requests after an I/O error (e.g. a stale pooled
+   * connection) is kept.
+   */
+  static final class IoOnlyRetryStrategy extends DefaultHttpRequestRetryStrategy {
+
+    static final IoOnlyRetryStrategy INSTANCE = new IoOnlyRetryStrategy();
+
+    private IoOnlyRetryStrategy() {
+      super(1, TimeValue.ofSeconds(1L)); // the no-arg constructor's defaults
+    }
+
+    @Override
+    public boolean retryRequest(HttpResponse response, int execCount, HttpContext context) {
+      return false;
+    }
+  }
+
   static boolean isNonEmpty(String s) {
     return s != null && !s.isEmpty();
   }
@@ -402,8 +428,10 @@ public class RestService implements Closeable, Configurable {
    * Converts an unsuccessful response to the exception it should fail with.
    *
    * @param responseBody the response body, or null if there was none
+   * @param retryAfter   the wait the response's Retry-After header requested, or null
    */
-  static RestClientException errorResponse(int responseCode, String responseBody) {
+  static RestClientException errorResponse(int responseCode, String responseBody,
+                                           Duration retryAfter) {
     ErrorMessage errorMessage;
     if (responseBody != null) {
       ErrorMessage parsed;
@@ -422,7 +450,7 @@ public class RestService implements Closeable, Configurable {
       errorMessage = new ErrorMessage(JSON_PARSE_ERROR_CODE, "Error");
     }
     return new RestClientException(errorMessage.getMessage(), responseCode,
-        errorMessage.getErrorCode());
+        errorMessage.getErrorCode(), retryAfter);
   }
 
   static Integer proxyPort(Map<String, ?> configs) {
@@ -542,7 +570,7 @@ public class RestService implements Closeable, Configurable {
               errorString = CharStreams.toString(new InputStreamReader(es, Charsets.UTF_8));
             }
           }
-          throw errorResponse(responseCode, errorString);
+          throw errorResponse(responseCode, errorString, RetryAfterHeader.from(connection));
         }
 
       } finally {
@@ -660,15 +688,17 @@ public class RestService implements Closeable, Configurable {
             || responseCode == HttpURLConnection.HTTP_ACCEPTED) {
           return null;
         } else {
+          Duration retryAfter = RetryAfterHeader.from(response);
           String responseBody;
           try {
             responseBody = EntityUtils.toString(response.getEntity());
           } catch (ParseException e) {
             throw new RestClientException(
-                "Error parsing response", responseCode, JSON_PARSE_ERROR_CODE);
+                "Error parsing response", responseCode, JSON_PARSE_ERROR_CODE, retryAfter);
           }
           // Unlike with HttpURLConnection, an empty body is treated as no body
-          throw errorResponse(responseCode, isNonEmpty(responseBody) ? responseBody : null);
+          throw errorResponse(
+              responseCode, isNonEmpty(responseBody) ? responseBody : null, retryAfter);
         }
       }
     } catch (IOException e) {

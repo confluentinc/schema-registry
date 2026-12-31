@@ -16,15 +16,30 @@
 
 package io.confluent.kafka.schemaregistry.client.rest.exceptions;
 
+import java.time.Duration;
+
 public class RestClientException extends Exception {
+
+  // As computed before retryAfter was added, to stay serialization-compatible
+  private static final long serialVersionUID = 4862598761130608676L;
 
   private final int status;
   private final int errorCode;
+  private final Duration retryAfter;
 
   public RestClientException(final String message, final int status, final int errorCode) {
+    this(message, status, errorCode, null);
+  }
+
+  /**
+   * @param retryAfter the wait the response's Retry-After header requested, or null
+   */
+  public RestClientException(final String message, final int status, final int errorCode,
+                             final Duration retryAfter) {
     super(message + "; error code: " + errorCode);
     this.status = status;
     this.errorCode = errorCode;
+    this.retryAfter = retryAfter;
   }
 
   public int getStatus() {
@@ -33,5 +48,12 @@ public class RestClientException extends Exception {
 
   public int getErrorCode() {
     return errorCode;
+  }
+
+  /**
+   * The wait the response's Retry-After header requested, or null if it had none usable.
+   */
+  public Duration getRetryAfter() {
+    return retryAfter;
   }
 }
