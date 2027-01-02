@@ -21,8 +21,10 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 
 import io.confluent.kafka.serializers.jackson.Jackson;
 import org.apache.kafka.common.errors.SerializationException;
+import org.apache.kafka.common.header.Headers;
 import org.apache.kafka.common.serialization.Deserializer;
 
+import java.nio.ByteBuffer;
 import java.util.Map;
 
 /**
@@ -71,12 +73,30 @@ public class KafkaJsonDeserializer<T> implements Deserializer<T> {
 
   @Override
   public T deserialize(String ignored, byte[] bytes) {
-    if (bytes == null || bytes.length == 0) {
+    return readValue(bytes, 0, bytes == null ? 0 : bytes.length);
+  }
+
+  @Override
+  public T deserialize(String topic, Headers headers, ByteBuffer data) {
+    // Subclasses may customize decoding through the byte-array methods.
+    if (getClass() != KafkaJsonDeserializer.class || data == null || !data.hasArray()) {
+      byte[] bytes = null;
+      if (data != null) {
+        bytes = new byte[data.remaining()];
+        data.duplicate().get(bytes);
+      }
+      return deserialize(topic, headers, bytes);
+    }
+    return readValue(data.array(), data.arrayOffset() + data.position(), data.remaining());
+  }
+
+  private T readValue(byte[] bytes, int offset, int length) {
+    if (length == 0) {
       return null;
     }
 
     try {
-      return objectMapper.readValue(bytes, type);
+      return objectMapper.readValue(bytes, offset, length, type);
     } catch (Exception e) {
       throw new SerializationException(e);
     }

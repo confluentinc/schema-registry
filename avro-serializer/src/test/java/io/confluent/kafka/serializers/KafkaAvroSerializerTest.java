@@ -16,6 +16,7 @@
 
 package io.confluent.kafka.serializers;
 
+import static org.junit.Assert.assertSame;
 import com.google.common.cache.Cache;
 import com.google.common.collect.ImmutableList;
 import io.confluent.kafka.example.ExtendedWidget;
@@ -35,6 +36,7 @@ import io.confluent.kafka.schemaregistry.client.rest.entities.requests.RegisterS
 
 import io.confluent.kafka.serializers.context.strategy.ContextNameStrategy;
 import io.confluent.kafka.serializers.schema.id.SchemaId;
+import io.confluent.kafka.serializers.schema.id.SchemaIdDeserializer;
 import io.confluent.kafka.serializers.subject.AssociatedNameStrategy;
 import io.confluent.kafka.serializers.subject.RecordNameStrategy;
 import java.lang.reflect.Field;
@@ -59,11 +61,13 @@ import org.apache.avro.*;
 import org.apache.avro.generic.GenericData;
 import org.apache.avro.generic.GenericRecord;
 import org.apache.avro.generic.IndexedRecord;
+import org.apache.avro.io.BinaryDecoder;
 import org.apache.avro.io.DatumReader;
 import org.apache.avro.reflect.ReflectData;
 import org.apache.avro.util.Utf8;
 import org.apache.kafka.common.errors.InvalidConfigurationException;
 import org.apache.kafka.common.errors.SerializationException;
+import org.apache.kafka.common.header.Headers;
 import org.apache.kafka.common.header.internals.RecordHeaders;
 import org.junit.Test;
 
@@ -93,6 +97,7 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
@@ -335,6 +340,92 @@ public class KafkaAvroSerializerTest {
           + "{\"name\":\"key\",\"type\":[\"null\",\"string\"],\"default\":null},"
           + "{\"name\":\"value\",\"type\":[\"null\",\"int\"],\"default\":null}],"
           + "\"connect.internal.type\":\"MapEntry\"}}");
+
+  @Test
+  public void customSchemaIdDeserializerReceivesFramedKey() {
+    IndexedRecord expected = createUserRecord();
+    avroSerializer.configure(new HashMap(defaultConfig), true);
+    RecordHeaders headers = new RecordHeaders();
+    byte[] frame = avroSerializer.serialize(topic, headers, expected);
+    byte[] fetch = new byte[frame.length + 7];
+    Arrays.fill(fetch, (byte) '!');
+    System.arraycopy(frame, 0, fetch, 4, frame.length);
+    ByteBuffer heap = ByteBuffer.wrap(fetch, 1, fetch.length - 1).slice();
+    heap.position(3).limit(3 + frame.length);
+    KafkaAvroDeserializer reader = new KafkaAvroDeserializer(
+        schemaRegistry, new HashMap(createDeserializerConfig()), true) {
+      @Override
+      protected SchemaIdDeserializer schemaIdDeserializer(boolean isKey) {
+        SchemaIdDeserializer delegate = super.schemaIdDeserializer(isKey);
+        return (t, k, h, bytes, id) -> {
+          assertArrayEquals(frame, bytes);
+          return delegate.deserialize(t, k, h, bytes, id);
+        };
+      }
+    };
+    try {
+      assertEquals(expected, reader.deserializeBuffer(topic, true, headers, heap, null));
+      assertArrayEquals(frame, (byte[]) AbstractKafkaSchemaSerDe.key());
+    } finally {
+      AbstractKafkaSchemaSerDe.clearKey();
+    }
+  }
+
+  @Test
+  public void subclassByteArrayOverrideHandlesBuffers() {
+    KafkaAvroDeserializer subclass = new KafkaAvroDeserializer(
+        schemaRegistry, new HashMap(createDeserializerConfig())) {
+      @Override
+      public Object deserialize(String topic, Headers headers, byte[] bytes) {
+        return bytes == null ? "null" : Arrays.toString(bytes);
+      }
+    };
+    ByteBuffer heap = ByteBuffer.wrap(new byte[] {9, 1, 2, 9}, 1, 2);
+    assertEquals("[1, 2]", subclass.deserialize(topic, null, heap));
+    assertEquals("[]", subclass.deserialize(topic, null, ByteBuffer.allocate(0)));
+    assertEquals("null", subclass.deserialize(topic, null, (ByteBuffer) null));
+  }
+
+  @Test
+  public void deserializeBoundedBuffers() {
+    RecordHeaders headers = new RecordHeaders();
+    IndexedRecord expected = createUserRecord();
+    byte[] frame = avroSerializer.serialize(topic, headers, expected);
+    byte[] fetch = new byte[frame.length + 7];
+    Arrays.fill(fetch, (byte) '!');
+    System.arraycopy(frame, 0, fetch, 4, frame.length);
+    ByteBuffer heap = ByteBuffer.wrap(fetch, 1, fetch.length - 1).slice();
+    heap.position(3).limit(3 + frame.length);
+    int prefixLength = headers.lastHeader(SchemaId.VALUE_SCHEMA_ID_HEADER) == null ? 5 : 0;
+    KafkaAvroDeserializer inspecting = new KafkaAvroDeserializer(
+        schemaRegistry, new HashMap(createDeserializerConfig())) {
+      @Override
+      protected BinaryDecoder getBinaryDecoder(byte[] bytes, int start, int length,
+          BinaryDecoder reuse) {
+        assertSame(fetch, bytes);
+        assertEquals(4 + prefixLength, start);
+        assertEquals(frame.length - prefixLength, length);
+        return super.getBinaryDecoder(bytes, start, length, reuse);
+      }
+    };
+    assertEquals(expected, inspecting.deserializeBuffer(topic, false, headers, heap, null));
+    assertEquals(3, heap.position());
+    assertEquals(3 + frame.length, heap.limit());
+    ByteBuffer direct = ByteBuffer.allocateDirect(fetch.length);
+    direct.put(fetch).position(4).limit(4 + frame.length);
+    for (ByteBuffer input : Arrays.asList(heap, heap.asReadOnlyBuffer(), direct)) {
+      int position = input.position();
+      int limit = input.limit();
+      assertEquals(expected, avroDeserializer.deserialize(topic, headers, input));
+      assertEquals(position, input.position());
+      assertEquals(limit, input.limit());
+    }
+    assertNull(avroDeserializer.deserialize(topic, headers, (ByteBuffer) null));
+    RuntimeException empty = assertThrows(RuntimeException.class,
+        () -> avroDeserializer.deserialize(topic, null, new byte[0]));
+    assertThrows(empty.getClass(),
+        () -> avroDeserializer.deserialize(topic, null, ByteBuffer.allocate(0)));
+  }
 
   @Test
   public void testKafkaAvroSerializer() {

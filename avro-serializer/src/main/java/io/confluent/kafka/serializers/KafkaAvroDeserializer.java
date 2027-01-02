@@ -17,6 +17,7 @@
 package io.confluent.kafka.serializers;
 
 import io.confluent.kafka.schemaregistry.ParsedSchema;
+import java.nio.ByteBuffer;
 import java.util.function.Function;
 import org.apache.avro.Schema;
 import org.apache.kafka.common.header.Headers;
@@ -26,6 +27,7 @@ import java.util.Map;
 
 import io.confluent.kafka.schemaregistry.client.SchemaRegistryClient;
 import io.confluent.kafka.serializers.provenance.ReaderSchema;
+import io.confluent.kafka.serializers.schema.id.SchemaIdDeserializer;
 import static io.confluent.kafka.serializers.KafkaAvroDeserializerConfig.SPECIFIC_AVRO_KEY_TYPE_CONFIG;
 import static io.confluent.kafka.serializers.KafkaAvroDeserializerConfig.SPECIFIC_AVRO_READER_CONFIG;
 import static io.confluent.kafka.serializers.KafkaAvroDeserializerConfig.SPECIFIC_AVRO_VALUE_TYPE_CONFIG;
@@ -102,6 +104,16 @@ public class KafkaAvroDeserializer extends AbstractKafkaAvroDeserializer
   @Override
   public Object deserialize(String topic, byte[] bytes) {
     return deserialize(topic, null, bytes);
+  }
+
+  @Override
+  public Object deserialize(String topic, Headers headers, ByteBuffer data) {
+    // Subclasses may customize decoding through the byte-array methods.
+    if (getClass() != KafkaAvroDeserializer.class || data == null || !data.hasArray()) {
+      byte[] bytes = data == null ? null : SchemaIdDeserializer.recordBytes(data);
+      return deserialize(topic, headers, bytes);
+    }
+    return deserializeBuffer(topic, isKey, headers, data, specificAvroReaderSchema);
   }
 
   @Override

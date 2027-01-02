@@ -19,6 +19,7 @@ package io.confluent.kafka.serializers.json;
 import com.google.common.annotations.VisibleForTesting;
 import io.confluent.kafka.schemaregistry.ParsedSchema;
 import io.confluent.kafka.serializers.DeserializerWithSchema;
+import java.nio.ByteBuffer;
 import java.util.function.Function;
 import org.apache.kafka.common.header.Headers;
 
@@ -27,6 +28,7 @@ import java.util.Map;
 
 import io.confluent.kafka.schemaregistry.client.SchemaRegistryClient;
 import io.confluent.kafka.serializers.provenance.ReaderSchema;
+import io.confluent.kafka.serializers.schema.id.SchemaIdDeserializer;
 
 /**
  * Generic JSON deserializer.
@@ -84,6 +86,16 @@ public class KafkaJsonSchemaDeserializer<T> extends AbstractKafkaJsonSchemaDeser
   @Override
   public T deserialize(String topic, byte[] data) {
     return deserialize(topic, null, data);
+  }
+
+  @Override
+  public T deserialize(String topic, Headers headers, ByteBuffer data) {
+    // Subclasses may customize decoding through the byte-array methods.
+    if (getClass() != KafkaJsonSchemaDeserializer.class || data == null || !data.hasArray()) {
+      byte[] bytes = data == null ? null : SchemaIdDeserializer.recordBytes(data);
+      return deserialize(topic, headers, bytes);
+    }
+    return (T) deserializeBuffer(false, topic, isKey, headers, data, null, false);
   }
 
   @Override
