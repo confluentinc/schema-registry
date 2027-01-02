@@ -16,6 +16,8 @@
 
 package io.confluent.kafka.serializers;
 
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import org.junit.Test;
 
 import java.util.Arrays;
@@ -27,6 +29,30 @@ import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 
 public class KafkaJsonDeserializerTest {
+
+  @Test
+  public void deserializeBoundedBuffers() {
+    KafkaJsonDeserializer<Object> deserializer = new KafkaJsonDeserializer<>();
+    deserializer.configure(new HashMap<>(), false);
+    byte[] frame = "123".getBytes(StandardCharsets.UTF_8);
+    Object expected = 123;
+    byte[] fetch = new byte[frame.length + 7];
+    Arrays.fill(fetch, (byte) '!');
+    System.arraycopy(frame, 0, fetch, 4, frame.length);
+    ByteBuffer heap = ByteBuffer.wrap(fetch, 1, fetch.length - 1).slice();
+    heap.position(3).limit(3 + frame.length);
+    ByteBuffer direct = ByteBuffer.allocateDirect(fetch.length);
+    direct.put(fetch).position(4).limit(4 + frame.length);
+    for (ByteBuffer input : Arrays.asList(heap, heap.asReadOnlyBuffer(), direct)) {
+      int position = input.position();
+      int limit = input.limit();
+      assertEquals(expected, deserializer.deserialize("topic", null, input));
+      assertEquals(position, input.position());
+      assertEquals(limit, input.limit());
+    }
+    assertNull(deserializer.deserialize("topic", null, (ByteBuffer) null));
+    assertNull(deserializer.deserialize("topic", null, ByteBuffer.allocate(0)));
+  }
 
   @Test
   public void deserializeNullOrEmpty() {

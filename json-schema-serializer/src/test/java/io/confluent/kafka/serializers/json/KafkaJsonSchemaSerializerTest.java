@@ -43,7 +43,9 @@ import io.confluent.kafka.serializers.subject.AssociatedNameStrategy;
 import io.confluent.kafka.serializers.subject.RecordNameStrategy;
 import io.confluent.kafka.serializers.subject.TopicNameStrategy;
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.time.LocalDate;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 
@@ -124,6 +126,32 @@ public class KafkaJsonSchemaSerializerTest {
 
   private <T> KafkaJsonSchemaDeserializer<T> getDeserializer(Class<T> cls) {
     return new KafkaJsonSchemaDeserializer<>(schemaRegistry, new HashMap(config), cls);
+  }
+
+  @Test
+  public void deserializeBoundedBuffers() {
+    RecordHeaders headers = new RecordHeaders();
+    Object expected = true;
+    byte[] frame = serializer.serialize(topic, headers, expected);
+    byte[] fetch = new byte[frame.length + 7];
+    Arrays.fill(fetch, (byte) '!');
+    System.arraycopy(frame, 0, fetch, 4, frame.length);
+    ByteBuffer heap = ByteBuffer.wrap(fetch, 1, fetch.length - 1).slice();
+    heap.position(3).limit(3 + frame.length);
+    ByteBuffer direct = ByteBuffer.allocateDirect(fetch.length);
+    direct.put(fetch).position(4).limit(4 + frame.length);
+    for (ByteBuffer input : Arrays.asList(heap, heap.asReadOnlyBuffer(), direct)) {
+      int position = input.position();
+      int limit = input.limit();
+      assertEquals(expected, deserializer.deserialize(topic, headers, input));
+      assertEquals(position, input.position());
+      assertEquals(limit, input.limit());
+    }
+    assertNull(deserializer.deserialize(topic, headers, (ByteBuffer) null));
+    RuntimeException empty = assertThrows(RuntimeException.class,
+        () -> deserializer.deserialize(topic, null, new byte[0]));
+    assertThrows(empty.getClass(),
+        () -> deserializer.deserialize(topic, null, ByteBuffer.allocate(0)));
   }
 
   @Test

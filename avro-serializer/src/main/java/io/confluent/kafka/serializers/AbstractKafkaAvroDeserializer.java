@@ -316,6 +316,12 @@ public abstract class AbstractKafkaAvroDeserializer extends AbstractKafkaSchemaS
 
   protected Object deserialize(String topic, Boolean isKey, Headers headers,
       byte[] payload, Schema readerSchema) throws SerializationException {
+    return deserializeBuffer(topic, isKey, headers,
+        payload == null ? null : ByteBuffer.wrap(payload), readerSchema);
+  }
+
+  protected Object deserializeBuffer(String topic, Boolean isKey, Headers headers,
+      ByteBuffer payload, Schema readerSchema) throws SerializationException {
     if (schemaRegistry == null) {
       throw new InvalidConfigurationException(
           "SchemaRegistryClient not found. You need to configure the deserializer "
@@ -325,7 +331,8 @@ public abstract class AbstractKafkaAvroDeserializer extends AbstractKafkaSchemaS
       return null;
     }
 
-    DeserializationContext context = new DeserializationContext(topic, isKey, headers, payload);
+    DeserializationContext context =
+        new DeserializationContext(topic, isKey, headers, payload, false);
     return context.read(context.schemaFromRegistry(), readerOf(readerSchema));
   }
 
@@ -427,7 +434,8 @@ public abstract class AbstractKafkaAvroDeserializer extends AbstractKafkaSchemaS
     // schema registry's ordering (which is implicit by auto-registration time rather than
     // explicit from the Connector).
     DeserializationContext context =
-        new DeserializationContext(topic, isKey, headers, payload, includeRuleResults);
+        new DeserializationContext(topic, isKey, headers, ByteBuffer.wrap(payload),
+            includeRuleResults);
     AvroSchema schema = context.schemaForDeserialize();
     AvroSchema readerAvroSchema = writerToReaderSchemaFunc != null
         ? readerOf((AvroSchema) writerToReaderSchemaFunc.apply(schema))
@@ -702,7 +710,8 @@ public abstract class AbstractKafkaAvroDeserializer extends AbstractKafkaSchemaS
     private final String topic;
     private final boolean isKey;
     private final Headers headers;
-    private final byte[] payload;
+    private final ByteBuffer record;
+    private byte[] payload;
     private final ByteBuffer buffer;
     private final SchemaId schemaId;
     private AvroSchema readerSchema;
@@ -710,25 +719,28 @@ public abstract class AbstractKafkaAvroDeserializer extends AbstractKafkaSchemaS
     private String subject;
 
     DeserializationContext(
-        final String topic, final Boolean key, Headers headers, final byte[] payload) {
-      this(topic, key, headers, payload, false);
-    }
-
-    DeserializationContext(
-        final String topic, final Boolean key, Headers headers, final byte[] payload,
+        final String topic, final Boolean key, Headers headers, final ByteBuffer record,
         boolean includeRuleResults) {
       this.topic = topic;
       this.isKey = key != null ? key : AbstractKafkaAvroDeserializer.this.isKey;
       this.headers = headers;
-      this.payload = payload;
+      this.record = record;
+      if (record.remaining() == record.array().length) {
+        this.payload = record.array();
+      }
       this.ruleResults = includeRuleResults ? new ArrayList<>() : null;
       SchemaId schemaId = new SchemaId(AvroSchema.TYPE);
       try (SchemaIdDeserializer schemaIdDeserializer = schemaIdDeserializer(isKey)) {
-        ByteBuffer buffer = schemaIdDeserializer.deserialize(
-            topic, isKey, headers, payload, schemaId);
+        ByteBuffer buffer = payload != null
+            ? schemaIdDeserializer.deserialize(topic, isKey, headers, payload, schemaId)
+            : schemaIdDeserializer.deserializeBuffer(
+                topic, isKey, headers, record.slice(), schemaId);
         this.schemaId = schemaId;
         AvroSchema schema = schemaFromRegistry();
         String subjectName = getSubject();
+        if (schema.ruleSet() != null && !schema.ruleSet().getEncodingRules().isEmpty()) {
+          originalPayload();
+        }
         Object buf = executeRules(
             subjectName, topic, headers, payload, RulePhase.ENCODING, RuleMode.READ, null,
             schema, buffer, ruleResults
@@ -738,6 +750,13 @@ public abstract class AbstractKafkaAvroDeserializer extends AbstractKafkaSchemaS
         throw new SerializationException(
             "Error deserializing Avro message for id " + schemaId, e);
       }
+    }
+
+    private byte[] originalPayload() {
+      if (payload == null) {
+        payload = SchemaIdDeserializer.recordBytes(record);
+      }
+      return payload;
     }
 
     AvroSchema schemaFromRegistry() {
@@ -957,7 +976,8 @@ public abstract class AbstractKafkaAvroDeserializer extends AbstractKafkaSchemaS
 
             // Next apply domain rules
             result = executeRules(
-                getSubject(), topic, headers, payload, RulePhase.DOMAIN, RuleMode.READ, null,
+                getSubject(), topic, headers, originalPayload(),
+                RulePhase.DOMAIN, RuleMode.READ, null,
                 readerAvroSchema, result, ruleResults
             );
             if (rawVariants) {
@@ -977,7 +997,7 @@ public abstract class AbstractKafkaAvroDeserializer extends AbstractKafkaSchemaS
         throw toDeserializationException(e, "Error deserializing Avro message for id "
             + schemaId);
       } finally {
-        postOp(payload);
+        postOp(AbstractKafkaAvroDeserializer.this.isKey ? originalPayload() : payload);
       }
     }
   }

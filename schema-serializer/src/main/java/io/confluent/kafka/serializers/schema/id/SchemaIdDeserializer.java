@@ -45,6 +45,21 @@ public interface SchemaIdDeserializer extends Configurable, Closeable {
       String topic, boolean isKey, Headers headers, byte[] payload, SchemaId schemaId)
       throws SerializationException;
 
+  /** Reads the schema ID from a private cursor bounded to the serialized record. */
+  default ByteBuffer deserializeBuffer(
+      String topic, boolean isKey, Headers headers, ByteBuffer payload, SchemaId schemaId) {
+    return deserialize(topic, isKey, headers, recordBytes(payload), schemaId);
+  }
+
+  static byte[] recordBytes(ByteBuffer record) {
+    if (record.hasArray() && record.remaining() == record.array().length) {
+      return record.array();
+    }
+    byte[] bytes = new byte[record.remaining()];
+    record.duplicate().get(bytes);
+    return bytes;
+  }
+
   default void close() throws IOException {
   }
 }

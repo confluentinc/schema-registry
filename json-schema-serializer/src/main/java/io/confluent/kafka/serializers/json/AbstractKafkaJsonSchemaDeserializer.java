@@ -157,6 +157,15 @@ public abstract class AbstractKafkaJsonSchemaDeserializer<T> extends AbstractKaf
       Function<ParsedSchema, ParsedSchema> writerToReaderSchemaFunc,
       boolean includeRuleResults
   ) throws SerializationException, InvalidConfigurationException {
+    return deserializeBuffer(includeSchemaAndVersion, topic, key, headers,
+        payload == null ? null : ByteBuffer.wrap(payload), writerToReaderSchemaFunc,
+        includeRuleResults);
+  }
+
+  protected Object deserializeBuffer(
+      boolean includeSchemaAndVersion, String topic, Boolean key, Headers headers, ByteBuffer record,
+      Function<ParsedSchema, ParsedSchema> writerToReaderSchemaFunc, boolean includeRuleResults
+  ) throws SerializationException, InvalidConfigurationException {
     if (schemaRegistry == null) {
       throw new InvalidConfigurationException(
           "SchemaRegistryClient not found. You need to configure the deserializer "
@@ -164,22 +173,31 @@ public abstract class AbstractKafkaJsonSchemaDeserializer<T> extends AbstractKaf
     }
     // Even if the caller requests schema & version, if the payload is null we cannot include it.
     // The caller must handle this case.
-    if (payload == null) {
+    if (record == null) {
       return null;
     }
 
+    byte[] payload = record.remaining() == record.array().length ? record.array() : null;
+    if (this.isKey && payload == null) {
+      payload = SchemaIdDeserializer.recordBytes(record);
+    }
     boolean isKey = key != null ? key : this.isKey;
     SchemaId schemaId = new SchemaId(JsonSchema.TYPE);
     List<RuleResult> ruleResults = includeRuleResults ? new ArrayList<>() : null;
     try (SchemaIdDeserializer schemaIdDeserializer = schemaIdDeserializer(isKey)) {
-      ByteBuffer buffer =
-          schemaIdDeserializer.deserialize(topic, isKey, headers, payload, schemaId);
+      ByteBuffer buffer = payload != null
+          ? schemaIdDeserializer.deserialize(topic, isKey, headers, payload, schemaId)
+          : schemaIdDeserializer.deserializeBuffer(topic, isKey, headers, record.slice(), schemaId);
       String subject = strategyUsesSchema(isKey)
           ? getContextName(topic) : subjectName(topic, isKey, null);
       JsonSchema schema = (JsonSchema) getSchemaBySchemaId(subject, schemaId);
       if (subject == null || strategyUsesSchema(isKey)) {
         subject = subjectName(topic, isKey, schema);
         schema = schemaForDeserialize(schemaId, schema, subject, isKey);
+      }
+      if (payload == null && schema.ruleSet() != null
+          && !schema.ruleSet().getEncodingRules().isEmpty()) {
+        payload = SchemaIdDeserializer.recordBytes(record);
       }
       Object buf = executeRules(
           subject, topic, headers, payload, RulePhase.ENCODING, RuleMode.READ, null,
@@ -230,6 +248,9 @@ public abstract class AbstractKafkaJsonSchemaDeserializer<T> extends AbstractKaf
       if (schema.ruleSet() != null && schema.ruleSet().hasRules(RulePhase.DOMAIN, RuleMode.READ)) {
         if (jsonNode == null) {
           jsonNode = objectMapper.readValue(buffer.array(), start, length, JsonNode.class);
+        }
+        if (payload == null) {
+          payload = SchemaIdDeserializer.recordBytes(record);
         }
         jsonNode = (JsonNode) executeRules(
             subject, topic, headers, payload, RulePhase.DOMAIN, RuleMode.READ, null,

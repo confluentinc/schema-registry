@@ -29,6 +29,20 @@ public class PrefixSchemaIdDeserializer implements SchemaIdDeserializer {
   public ByteBuffer deserialize(
       String topic, boolean isKey, Headers headers, byte[] payload, SchemaId schemaId)
       throws SerializationException {
-    return schemaId.fromBytes(ByteBuffer.wrap(payload));
+    return decode(ByteBuffer.wrap(payload), schemaId);
+  }
+
+  @Override
+  public ByteBuffer deserializeBuffer(
+      String topic, boolean isKey, Headers headers, ByteBuffer payload, SchemaId schemaId) {
+    // Subclasses may implement custom framing through the original byte-array method.
+    if (getClass() != PrefixSchemaIdDeserializer.class) {
+      return SchemaIdDeserializer.super.deserializeBuffer(topic, isKey, headers, payload, schemaId);
+    }
+    return decode(payload, schemaId);
+  }
+
+  private ByteBuffer decode(ByteBuffer payload, SchemaId schemaId) {
+    return schemaId.fromBytes(payload);
   }
 }

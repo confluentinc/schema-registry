@@ -67,6 +67,20 @@ public class ConfigSchemaIdDeserializer implements SchemaIdDeserializer {
   public ByteBuffer deserialize(
       String topic, boolean isKey, Headers headers, byte[] payload, SchemaId schemaId)
       throws SerializationException {
+    return decode(ByteBuffer.wrap(payload), schemaId);
+  }
+
+  @Override
+  public ByteBuffer deserializeBuffer(
+      String topic, boolean isKey, Headers headers, ByteBuffer payload, SchemaId schemaId) {
+    // Subclasses may implement custom framing through the original byte-array method.
+    if (getClass() != ConfigSchemaIdDeserializer.class) {
+      return SchemaIdDeserializer.super.deserializeBuffer(topic, isKey, headers, payload, schemaId);
+    }
+    return decode(payload, schemaId);
+  }
+
+  private ByteBuffer decode(ByteBuffer payload, SchemaId schemaId) {
     if (id != null) {
       schemaId.setId(id);
     }
@@ -76,6 +90,6 @@ public class ConfigSchemaIdDeserializer implements SchemaIdDeserializer {
     if (messageIndexes != null) {
       schemaId.setMessageIndexes(messageIndexes);
     }
-    return ByteBuffer.wrap(payload);
+    return payload;
   }
 }
