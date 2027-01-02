@@ -163,8 +163,9 @@ public abstract class AbstractKafkaJsonSchemaDeserializer<T> extends AbstractKaf
   }
 
   protected Object deserializeBuffer(
-      boolean includeSchemaAndVersion, String topic, Boolean key, Headers headers, ByteBuffer record,
-      Function<ParsedSchema, ParsedSchema> writerToReaderSchemaFunc, boolean includeRuleResults
+      boolean includeSchemaAndVersion, String topic, Boolean key, Headers headers,
+      ByteBuffer record, Function<ParsedSchema, ParsedSchema> writerToReaderSchemaFunc,
+      boolean includeRuleResults
   ) throws SerializationException, InvalidConfigurationException {
     if (schemaRegistry == null) {
       throw new InvalidConfigurationException(
@@ -262,36 +263,7 @@ public abstract class AbstractKafkaJsonSchemaDeserializer<T> extends AbstractKaf
         jsonNode = validateJson(jsonNode, buffer, start, length, schema);
       }
 
-      Object value;
-      if (type != null && !Object.class.equals(type)) {
-        value = jsonNode != null
-            ? objectMapper.convertValue(jsonNode, type)
-            : objectMapper.readValue(buffer.array(), start, length, type);
-      } else {
-        String typeName;
-        if (schema.has("oneOf") || schema.has("anyOf") || schema.has("allOf")) {
-          if (jsonNode == null) {
-            jsonNode = objectMapper.readValue(buffer.array(), start, length, JsonNode.class);
-          }
-          typeName = getTypeName(schema.rawSchema(), jsonNode);
-        } else {
-          typeName = schema.getString(typeProperty);
-        }
-        if (typeName != null) {
-          value = jsonNode != null
-              ? deriveType(jsonNode, typeName)
-              : deriveType(buffer, length, start, typeName);
-        } else if (Object.class.equals(type)) {
-          value = jsonNode != null
-              ? objectMapper.convertValue(jsonNode, type)
-              : objectMapper.readValue(buffer.array(), start, length, type);
-        } else {
-          // Return JsonNode if type is null
-          value = jsonNode != null
-              ? jsonNode
-              : objectMapper.readTree(new ByteArrayInputStream(buffer.array(), start, length));
-        }
-      }
+      Object value = toValue(jsonNode, buffer, start, length, schema);
 
       if (includeSchemaAndVersion) {
         // Annotate the schema with the version. Note that we only do this if the schema +
@@ -326,6 +298,42 @@ public abstract class AbstractKafkaJsonSchemaDeserializer<T> extends AbstractKaf
     } finally {
       postOp(payload);
     }
+  }
+
+  private Object toValue(
+      JsonNode jsonNode, ByteBuffer buffer, int start, int length, JsonSchema schema
+  ) throws IOException {
+    Object value;
+    if (type != null && !Object.class.equals(type)) {
+      value = jsonNode != null
+          ? objectMapper.convertValue(jsonNode, type)
+          : objectMapper.readValue(buffer.array(), start, length, type);
+    } else {
+      String typeName;
+      if (schema.has("oneOf") || schema.has("anyOf") || schema.has("allOf")) {
+        if (jsonNode == null) {
+          jsonNode = objectMapper.readValue(buffer.array(), start, length, JsonNode.class);
+        }
+        typeName = getTypeName(schema.rawSchema(), jsonNode);
+      } else {
+        typeName = schema.getString(typeProperty);
+      }
+      if (typeName != null) {
+        value = jsonNode != null
+            ? deriveType(jsonNode, typeName)
+            : deriveType(buffer, length, start, typeName);
+      } else if (Object.class.equals(type)) {
+        value = jsonNode != null
+            ? objectMapper.convertValue(jsonNode, type)
+            : objectMapper.readValue(buffer.array(), start, length, type);
+      } else {
+        // Return JsonNode if type is null
+        value = jsonNode != null
+            ? jsonNode
+            : objectMapper.readTree(new ByteArrayInputStream(buffer.array(), start, length));
+      }
+    }
+    return value;
   }
 
   private String getTypeName(Schema schema, JsonNode jsonNode) {
