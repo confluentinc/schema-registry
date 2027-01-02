@@ -78,12 +78,13 @@ public class KafkaJsonDeserializer<T> implements Deserializer<T> {
 
   @Override
   public T deserialize(String topic, Headers headers, ByteBuffer data) {
-    if (data == null || !data.hasRemaining()) {
-      return null;
-    }
-    if (!data.hasArray()) {
-      byte[] bytes = new byte[data.remaining()];
-      data.duplicate().get(bytes);
+    // Subclasses may customize decoding through the byte-array methods.
+    if (getClass() != KafkaJsonDeserializer.class || data == null || !data.hasArray()) {
+      byte[] bytes = null;
+      if (data != null) {
+        bytes = new byte[data.remaining()];
+        data.duplicate().get(bytes);
+      }
       return deserialize(topic, headers, bytes);
     }
     return readValue(data.array(), data.arrayOffset() + data.position(), data.remaining());

@@ -54,6 +54,7 @@ import org.apache.kafka.common.errors.InvalidConfigurationException;
 import org.apache.kafka.common.errors.SerializationException;
 import org.apache.kafka.common.errors.ThrottlingQuotaExceededException;
 import org.apache.kafka.common.errors.TimeoutException;
+import org.apache.kafka.common.header.Headers;
 import org.apache.kafka.common.header.internals.RecordHeaders;
 import org.junit.Test;
 
@@ -126,6 +127,21 @@ public class KafkaJsonSchemaSerializerTest {
 
   private <T> KafkaJsonSchemaDeserializer<T> getDeserializer(Class<T> cls) {
     return new KafkaJsonSchemaDeserializer<>(schemaRegistry, new HashMap(config), cls);
+  }
+
+  @Test
+  public void subclassByteArrayOverrideHandlesBuffers() {
+    KafkaJsonSchemaDeserializer<Object> subclass =
+        new KafkaJsonSchemaDeserializer<Object>(schemaRegistry, new HashMap(config)) {
+          @Override
+          public Object deserialize(String topic, Headers headers, byte[] bytes) {
+            return bytes == null ? "null" : Arrays.toString(bytes);
+          }
+        };
+    ByteBuffer heap = ByteBuffer.wrap(new byte[] {9, 1, 2, 9}, 1, 2);
+    assertEquals("[1, 2]", subclass.deserialize(topic, null, heap));
+    assertEquals("[]", subclass.deserialize(topic, null, ByteBuffer.allocate(0)));
+    assertEquals("null", subclass.deserialize(topic, null, (ByteBuffer) null));
   }
 
   @Test

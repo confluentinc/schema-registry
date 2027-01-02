@@ -67,6 +67,7 @@ import org.apache.avro.reflect.ReflectData;
 import org.apache.avro.util.Utf8;
 import org.apache.kafka.common.errors.InvalidConfigurationException;
 import org.apache.kafka.common.errors.SerializationException;
+import org.apache.kafka.common.header.Headers;
 import org.apache.kafka.common.header.internals.RecordHeaders;
 import org.junit.Test;
 
@@ -363,11 +364,26 @@ public class KafkaAvroSerializerTest {
       }
     };
     try {
-      assertEquals(expected, reader.deserialize(topic, headers, heap));
+      assertEquals(expected, reader.deserializeBuffer(topic, true, headers, heap, null));
       assertArrayEquals(frame, (byte[]) AbstractKafkaSchemaSerDe.key());
     } finally {
       AbstractKafkaSchemaSerDe.clearKey();
     }
+  }
+
+  @Test
+  public void subclassByteArrayOverrideHandlesBuffers() {
+    KafkaAvroDeserializer subclass = new KafkaAvroDeserializer(
+        schemaRegistry, new HashMap(createDeserializerConfig())) {
+      @Override
+      public Object deserialize(String topic, Headers headers, byte[] bytes) {
+        return bytes == null ? "null" : Arrays.toString(bytes);
+      }
+    };
+    ByteBuffer heap = ByteBuffer.wrap(new byte[] {9, 1, 2, 9}, 1, 2);
+    assertEquals("[1, 2]", subclass.deserialize(topic, null, heap));
+    assertEquals("[]", subclass.deserialize(topic, null, ByteBuffer.allocate(0)));
+    assertEquals("null", subclass.deserialize(topic, null, (ByteBuffer) null));
   }
 
   @Test
@@ -392,7 +408,7 @@ public class KafkaAvroSerializerTest {
         return super.getBinaryDecoder(bytes, start, length, reuse);
       }
     };
-    assertEquals(expected, inspecting.deserialize(topic, headers, heap));
+    assertEquals(expected, inspecting.deserializeBuffer(topic, false, headers, heap, null));
     assertEquals(3, heap.position());
     assertEquals(3 + frame.length, heap.limit());
     ByteBuffer direct = ByteBuffer.allocateDirect(fetch.length);

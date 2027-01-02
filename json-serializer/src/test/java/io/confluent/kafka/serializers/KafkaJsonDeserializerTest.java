@@ -31,6 +31,20 @@ import static org.junit.Assert.assertNull;
 public class KafkaJsonDeserializerTest {
 
   @Test
+  public void subclassByteArrayOverrideHandlesBuffers() {
+    KafkaJsonDeserializer<Object> subclass = new KafkaJsonDeserializer<Object>() {
+      @Override
+      public Object deserialize(String topic, byte[] bytes) {
+        return bytes == null ? "null" : Arrays.toString(bytes);
+      }
+    };
+    ByteBuffer heap = ByteBuffer.wrap(new byte[] {9, 1, 2, 9}, 1, 2);
+    assertEquals("[1, 2]", subclass.deserialize("topic", null, heap));
+    assertEquals("[]", subclass.deserialize("topic", null, ByteBuffer.allocate(0)));
+    assertEquals("null", subclass.deserialize("topic", null, (ByteBuffer) null));
+  }
+
+  @Test
   public void deserializeBoundedBuffers() {
     KafkaJsonDeserializer<Object> deserializer = new KafkaJsonDeserializer<>();
     deserializer.configure(new HashMap<>(), false);

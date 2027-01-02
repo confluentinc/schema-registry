@@ -90,7 +90,8 @@ public class KafkaJsonSchemaDeserializer<T> extends AbstractKafkaJsonSchemaDeser
 
   @Override
   public T deserialize(String topic, Headers headers, ByteBuffer data) {
-    if (data == null || !data.hasArray()) {
+    // Subclasses may customize decoding through the byte-array methods.
+    if (getClass() != KafkaJsonSchemaDeserializer.class || data == null || !data.hasArray()) {
       byte[] bytes = data == null ? null : SchemaIdDeserializer.recordBytes(data);
       return deserialize(topic, headers, bytes);
     }

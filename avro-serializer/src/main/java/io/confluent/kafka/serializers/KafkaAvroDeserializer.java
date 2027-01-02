@@ -108,7 +108,8 @@ public class KafkaAvroDeserializer extends AbstractKafkaAvroDeserializer
 
   @Override
   public Object deserialize(String topic, Headers headers, ByteBuffer data) {
-    if (data == null || !data.hasArray()) {
+    // Subclasses may customize decoding through the byte-array methods.
+    if (getClass() != KafkaAvroDeserializer.class || data == null || !data.hasArray()) {
       byte[] bytes = data == null ? null : SchemaIdDeserializer.recordBytes(data);
       return deserialize(topic, headers, bytes);
     }
